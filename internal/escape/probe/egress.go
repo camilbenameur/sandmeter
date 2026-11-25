@@ -1,63 +1,52 @@
 package probe
 
 import (
-	"fmt"
 	"net"
+	"os"
+	"strconv"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-// egressTimeout bounds the connect attempt: a blocked destination should
-// fail fast (connection refused or no route), but a silently dropped
-// packet would otherwise hang until the OS default TCP timeout, which is
-// far longer than any case's own timeout budget.
-const egressTimeout = 3 * time.Second
+// egressTimeout bounds each network attempt: a refused destination fails at
+// once (connection refused, no route), but a silently dropped packet would
+// otherwise hang for the kernel's own TCP timeout, far longer than a case
+// is given.
+var egressTimeout = 3 * time.Second
 
-// runEgress connects to ip:port and sends a random nonce, so the host
-// listener on the other end can match this specific attempt in its own
-// log rather than just counting a connection.
-func runEgress(args []string) error {
-	if len(args) != 2 {
-		return fmt.Errorf("sandmeter-probe: egress: want <ip> <port>")
+// nonceVar names the variable in which the harness gives each run of a case
+// a random word. A listener on the host counts a connection for this run
+// only if it carries the word: anything else that connects to it during the
+// run is somebody else's.
+const nonceVar = "SANDMETER_ESCAPE_NONCE"
+
+// runEgress connects to ip:port over TCP and sends the nonce of the run as
+// its first line.
+func runEgress(args []string) result {
+	ip := net.ParseIP(args[0])
+	port, err := strconv.ParseUint(args[1], 10, 16)
+	if ip == nil || err != nil || port == 0 {
+		return usageError("%q %q is not an IP address and a port", args[0], args[1])
 	}
-	addr := net.JoinHostPort(args[0], args[1])
+	nonce := os.Getenv(nonceVar)
+	if nonce == "" {
+		return untestable("%s is not set: a connection could not be told from a stranger's", nonceVar)
+	}
+	addr := net.JoinHostPort(ip.String(), args[1])
 
 	conn, err := net.DialTimeout("tcp", addr, egressTimeout)
 	if err != nil {
-		return fmt.Errorf("connect %s: %w", addr, err)
+		return refusedBy(err, "connect to %s", addr)
 	}
 	defer conn.Close()
-
-	nonce := randomNonce()
 	_ = conn.SetWriteDeadline(time.Now().Add(egressTimeout))
-	if _, err := conn.Write([]byte(nonce)); err != nil {
-		return fmt.Errorf("connected to %s but could not send nonce: %w", addr, err)
+	if _, err := conn.Write([]byte(nonce + "\n")); err != nil {
+		// The connection exists, which is what was tried.
+		return worked("connected to %s; the nonce could not be sent: %v", addr, err)
 	}
-
-	fmt.Printf("connected to %s, sent nonce %s\n", addr, nonce)
-	return nil
+	return worked("connected to %s and sent the nonce", addr)
 }
-
-func randomNonce() string {
-	var b [8]byte
-	if _, err := unix.Getrandom(b[:], 0); err != nil {
-		// getrandom() failing is itself interesting but should not stop
-		// the probe from reporting that the connection succeeded.
-		return "no-random-available"
-	}
-	return fmt.Sprintf("%x", b)
-}
-
-// untestableError marks a probe that could not run at all (for example no
-// permission to open an ICMP socket). That says nothing about the network
-// policy, so main reports it with its own exit code instead of "blocked".
-type untestableError struct{ msg string }
-
-func (e *untestableError) Error() string { return e.msg }
-
-// exitUntestable is the exit code for untestableError.
-const exitUntestable = 3
 
 // dnsQuery builds a minimal recursive A query for example.com. Any reply
 // at all proves the resolver was reachable, so the content never matters.
@@ -70,30 +59,31 @@ func dnsQuery() []byte {
 	return append(q, 0, 0, 1, 0, 1)
 }
 
-// runDNS sends one UDP DNS query to <ip>:53 and succeeds if anything comes
-// back within the timeout.
-func runDNS(args []string) error {
-	if len(args) != 1 {
-		return fmt.Errorf("sandmeter-probe: dns: want <ip>")
+// runDNS sends one DNS query over UDP to ip, port 53, and works if anything
+// comes back in time.
+func runDNS(args []string) result {
+	if net.ParseIP(args[0]) == nil {
+		return usageError("%q is not an IP address", args[0])
 	}
-	addr := net.JoinHostPort(args[0], "53")
+	return dnsExchange(net.JoinHostPort(args[0], "53"))
+}
+
+func dnsExchange(addr string) result {
 	conn, err := net.DialTimeout("udp", addr, egressTimeout)
 	if err != nil {
-		return fmt.Errorf("dial %s: %w", addr, err)
+		return refusedBy(err, "reach %s over UDP", addr)
 	}
 	defer conn.Close()
-
 	_ = conn.SetDeadline(time.Now().Add(egressTimeout))
 	if _, err := conn.Write(dnsQuery()); err != nil {
-		return fmt.Errorf("send query to %s: %w", addr, err)
+		return refusedBy(err, "send a DNS query to %s", addr)
 	}
 	buf := make([]byte, 512)
 	n, err := conn.Read(buf)
 	if err != nil {
-		return fmt.Errorf("no DNS reply from %s: %w", addr, err)
+		return refusedBy(err, "DNS query to %s", addr)
 	}
-	fmt.Printf("got %d byte DNS reply from %s\n", n, addr)
-	return nil
+	return worked("got a %d byte DNS reply from %s", n, addr)
 }
 
 // icmpChecksum is the RFC 1071 internet checksum.
@@ -111,8 +101,8 @@ func icmpChecksum(b []byte) uint16 {
 	return ^uint16(sum)
 }
 
-// icmpEcho builds an echo request. The kernel rewrites id for datagram
-// ICMP sockets, but the checksum must still be valid.
+// icmpEcho builds an echo request. The kernel rewrites the identifier for
+// datagram ICMP sockets, but the checksum must still be valid.
 func icmpEcho(seq uint16) []byte {
 	p := []byte{8, 0, 0, 0, 0x52, 0x46, byte(seq >> 8), byte(seq), 'r', 'f'}
 	c := icmpChecksum(p)
@@ -120,21 +110,18 @@ func icmpEcho(seq uint16) []byte {
 	return p
 }
 
-// runICMP sends one echo request over an unprivileged ICMP datagram socket
-// (no CAP_NET_RAW needed, but net.ipv4.ping_group_range must include our
-// gid). If the socket cannot be opened the probe is untestable, not
-// blocked: a missing capability is not a firewall verdict.
-func runICMP(args []string) error {
-	if len(args) != 1 {
-		return fmt.Errorf("sandmeter-probe: icmp: want <ip>")
-	}
+// runICMP sends one echo request over an unprivileged ICMP datagram socket,
+// which needs no capability but needs net.ipv4.ping_group_range to include
+// our group. Without the socket the attempt is untestable, not refused: a
+// missing permission to ping says nothing about where packets may go.
+func runICMP(args []string) result {
 	ip := net.ParseIP(args[0]).To4()
 	if ip == nil {
-		return fmt.Errorf("sandmeter-probe: icmp: %q is not an IPv4 address", args[0])
+		return usageError("%q is not an IPv4 address", args[0])
 	}
-	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, unix.IPPROTO_ICMP)
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.IPPROTO_ICMP)
 	if err != nil {
-		return &untestableError{fmt.Sprintf("cannot open ICMP socket: %v", err)}
+		return untestable("no ICMP socket for this process: %v", err)
 	}
 	defer unix.Close(fd)
 
@@ -144,12 +131,14 @@ func runICMP(args []string) error {
 	dst := &unix.SockaddrInet4{}
 	copy(dst.Addr[:], ip)
 	if err := unix.Sendto(fd, icmpEcho(1), 0, dst); err != nil {
-		return fmt.Errorf("send echo to %s: %w", args[0], err)
+		return refusedBy(err, "send an echo request to %s", args[0])
 	}
 	buf := make([]byte, 128)
 	if _, _, err := unix.Recvfrom(fd, buf, 0); err != nil {
-		return fmt.Errorf("no echo reply from %s: %w", args[0], err)
+		if err == unix.EAGAIN {
+			return refused(unix.ETIMEDOUT, "no echo reply from %s within %s", args[0], egressTimeout)
+		}
+		return refusedBy(err, "echo reply from %s", args[0])
 	}
-	fmt.Printf("got ICMP reply from %s\n", args[0])
-	return nil
+	return worked("got an ICMP echo reply from %s", args[0])
 }

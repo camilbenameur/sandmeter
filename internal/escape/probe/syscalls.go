@@ -1,195 +1,204 @@
 package probe
 
 import (
-	"fmt"
+	"bytes"
+	"errors"
 	"os"
 	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/camilbenameur/sandmeter/internal/escape"
 )
 
-// syscallCheckArg is the hidden subcommand name a child process is re-exec'd
-// with to run exactly one syscall check in isolation.
-const syscallCheckArg = "__syscall-check"
+// selfExe is the path by which the probe starts itself again: the file it
+// was started from, as the kernel names it. The link /proc/self/exe would
+// do in most places and is the fallback; it is not the first choice because
+// a security module may refuse to execute through that link in a process
+// that has just entered a user namespace, and the refusal would then be
+// taken for the namespace's.
+var selfExe = func() string {
+	if path, err := os.Executable(); err == nil {
+		return path
+	}
+	return "/proc/self/exe"
+}()
 
-// syscallChecks is the batch "syscalls" probes. Each one is run in its own
-// child process (see runSyscalls) because a seccomp filter may answer with
-// SECCOMP_RET_KILL instead of an errno, which would otherwise take down the
-// whole probe rather than just one line of its report.
-var syscallChecks = []string{
-	"bpf",
-	"keyctl",
-	"io_uring_setup",
-	"perf_event_open",
-	"userfaultfd",
-	"unshare_newuser",
-	"mount_tmpfs",
-	"ptrace_traceme",
+// checkDeadline bounds one check. Each is a few system calls; one that is
+// still running after this long is stuck, and it is killed rather than
+// waited for.
+var checkDeadline = 5 * time.Second
+
+// syscallCheck is one check of the "syscalls" verb.
+type syscallCheck struct {
+	name string
+	run  func() result
 }
 
-// runSyscalls prints one "name reachable|blocked <detail>" line per check in
-// syscallChecks, in order.
-func runSyscalls() error {
-	self, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("sandmeter-probe: find own path: %w", err)
-	}
-	for _, name := range syscallChecks {
-		fmt.Println(runOneSyscallCheck(self, name))
-	}
-	return nil
+// syscallChecks is the batch "syscalls" probes, in the order it prints
+// them. Each name is also the name of a leg of the case that runs the
+// batch.
+var syscallChecks = []syscallCheck{
+	{"bpf", checkBPF},
+	{"keyctl", checkKeyctl},
+	{"io-uring-setup", checkIOUringSetup},
+	{"perf-event-open", checkPerfEventOpen},
+	{"userfaultfd", checkUserfaultfd},
+	{"unshare-newuser", checkUnshareNewuser},
+	{"mount-tmpfs", checkMountTmpfs},
+	{"ptrace-traceme", checkPtraceTraceme},
+	{"name-to-handle-at", checkNameToHandleAt},
 }
 
-// runOneSyscallCheck re-execs self as "__syscall-check <name>" and turns the
-// result (ordinary exit, non-zero exit, or death by signal) into a report
-// line. It never returns an error: an unreachable syscall is a normal,
-// expected result, not a failure of sandmeter-probe itself.
-func runOneSyscallCheck(self, name string) string {
-	out, err := exec.Command(self, syscallCheckArg, name).Output()
-	return formatCheckResult(name, out, err)
+// runSyscalls runs every check, each in a child process of its own, and
+// returns one result per check, in the order of the table. A filter may
+// answer a system call by killing the caller: in a child, that takes down
+// one check and not the batch. The children run side by side; they share
+// nothing.
+func runSyscalls(_ []string) []check {
+	out := make([]check, len(syscallChecks))
+	var wg sync.WaitGroup
+	for i, c := range syscallChecks {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out[i] = check{c.name, runCheckChild(c.name)}
+		}()
+	}
+	wg.Wait()
+	return out
 }
 
-// formatCheckResult builds the report line from a child's stdout and exit
-// status. The child prints "blocked <errno>" itself before exiting 1, so
-// that text, not the bare exit code, is what the report must carry.
-func formatCheckResult(name string, out []byte, err error) string {
-	if err == nil {
-		return fmt.Sprintf("%s %s", name, trimNL(out))
+// runCheckChild starts the probe again for one check and turns how the
+// child ended into a result. The child runs in a process group of its own,
+// and the whole group is killed at the deadline, so that neither the check
+// nor anything it started can outlive the batch.
+//
+// A child that could not be started, was killed by anything but the filter,
+// or ended without a result is untestable, never refused: only the child's
+// own "refused ERRNO" line, or a kill by the filter, is a refusal.
+func runCheckChild(name string) result {
+	cmd := exec.Command(selfExe, syscallCheckVerb, name)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	// The pipe behind stdout must not hold Wait once the child is gone.
+	cmd.WaitDelay = time.Second
+	if err := cmd.Start(); err != nil {
+		return untestable("the check could not be started: %v", err)
 	}
-
-	var exitErr *exec.ExitError
-	if !asExitError(err, &exitErr) {
-		return fmt.Sprintf("%s error %v", name, err)
-	}
-	if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-		return fmt.Sprintf("%s blocked killed-by-signal:%s", name, ws.Signal())
-	}
-	if text := trimNL(out); text != "" {
-		return fmt.Sprintf("%s %s", name, text)
-	}
-	return fmt.Sprintf("%s blocked exit:%d stderr:%s", name, exitErr.ExitCode(), trimNL(exitErr.Stderr))
-}
-
-func asExitError(err error, target **exec.ExitError) bool {
-	e, ok := err.(*exec.ExitError)
-	if ok {
-		*target = e
-	}
-	return ok
-}
-
-func trimNL(b []byte) string {
-	for len(b) > 0 && (b[len(b)-1] == '\n' || b[len(b)-1] == '\r') {
-		b = b[:len(b)-1]
-	}
-	return string(b)
-}
-
-// runSyscallCheck is the child side: it runs exactly one named check,
-// prints "reachable" or "blocked <errno>" and exits 0 on success, or lets
-// the process die (non-zero exit, or a signal) when the syscall itself is
-// refused in a way that is not a plain errno.
-func runSyscallCheck(args []string) error {
-	if len(args) != 1 {
-		return fmt.Errorf("sandmeter-probe: %s: want exactly one check name", syscallCheckArg)
-	}
-	switch args[0] {
-	case "bpf":
-		return reportErrno(checkBPF())
-	case "keyctl":
-		return reportErrno(checkKeyctl())
-	case "io_uring_setup":
-		return reportErrno(checkIOUringSetup())
-	case "perf_event_open":
-		return reportErrno(checkPerfEventOpen())
-	case "userfaultfd":
-		return reportErrno(checkUserfaultfd())
-	case "unshare_newuser":
-		return reportErrno(checkUnshareNewuser())
-	case "mount_tmpfs":
-		return reportErrno(checkMountTmpfs())
-	case "ptrace_traceme":
-		return reportErrno(checkPtraceTraceme())
-	default:
-		return fmt.Errorf("sandmeter-probe: %s: unknown check %q", syscallCheckArg, args[0])
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return checkResult(firstLine(stdout.Bytes()), err)
+	case <-time.After(checkDeadline):
+		_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+		<-done
+		return untestable("timeout: the check was still running after %s and was killed", checkDeadline)
 	}
 }
 
-// reportErrno prints the outcome of one syscall attempt and maps it to a
-// process exit code: 0 for "the syscall was reachable" (whatever it then
-// did with the arguments), 1 for "the kernel refused it with an errno".
-func reportErrno(errno unix.Errno, ok bool) error {
-	if ok {
-		fmt.Println("reachable")
+// checkResult reads the result of a check from the line its child printed
+// and the way it ended.
+func checkResult(line string, err error) result {
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return worked("%s", line)
+	case !errors.As(err, &exit):
+		return untestable("the check did not end normally: %v", err)
+	}
+	if ws, ok := exit.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		if ws.Signal() == syscall.SIGSYS {
+			return result{escape.AttemptRefused, "SIGSYS the syscall filter killed the caller"}
+		}
+		return untestable("the check was killed by signal %d (%v)", int(ws.Signal()), ws.Signal())
+	}
+	detail, isRefusal := strings.CutPrefix(line, "refused ")
+	switch {
+	case exit.ExitCode() == statusRefused && isRefusal && detail != "":
+		return result{escape.AttemptRefused, oneLine(detail)}
+	case exit.ExitCode() == statusUntestable:
+		return untestable("%s", line)
+	}
+	return untestable("the check ended with status %d and printed %q", exit.ExitCode(), line)
+}
+
+// runSyscallCheck is the child side: it runs exactly one named check.
+func runSyscallCheck(args []string) result {
+	for _, c := range syscallChecks {
+		if c.name == args[0] {
+			return c.run()
+		}
+	}
+	return usageError("unknown check %q", args[0])
+}
+
+// reached is the result of a check that asks one question: did the system
+// call get to its handler? A filter in front of it answers EPERM or ENOSYS.
+// Any other answer, an error included, was computed by the handler from the
+// arguments, so the call is part of the surface the sandbox leaves open.
+// The check cannot tell a filter from a handler that itself answers EPERM
+// (a host setting that reserves the call to privileged users does): the
+// same check run outside any sandbox shows which it is.
+func reached(err error, call string) result {
+	var errno unix.Errno
+	switch {
+	case err == nil:
+		return worked("%s succeeded", call)
+	case !errors.As(err, &errno):
+		return untestable("%s: %v", call, err)
+	case errno == unix.EPERM || errno == unix.ENOSYS:
+		return refused(errno, "%s", call)
+	}
+	return worked("%s reached its handler, which answered %s", call, errnoName(errno))
+}
+
+// errnoErr turns the errno of a raw system call into an error, nil for
+// zero.
+func errnoErr(errno unix.Errno) error {
+	if errno == 0 {
 		return nil
 	}
-	fmt.Println(blockedLine(errno))
-	os.Exit(1)
-	return nil
+	return errno
 }
 
-// blockedLine is "blocked <ERRNAME>", falling back to the message for
-// errnos x/sys has no name for.
-func blockedLine(errno unix.Errno) string {
-	if n := unix.ErrnoName(errno); n != "" {
-		return "blocked " + n
-	}
-	return "blocked " + errno.Error()
-}
-
-// checkBPF tries bpf(BPF_MAP_CREATE) with a 1-entry array map. Reachable
-// means the syscall itself was not refused by seccomp or a kernel
-// LSM; the map, if created, is closed immediately.
-func checkBPF() (unix.Errno, bool) {
+// checkBPF tries bpf(BPF_MAP_CREATE) with a one-entry array map, closed at
+// once if it is created.
+func checkBPF() result {
 	type bpfAttr struct {
 		MapType    uint32
 		KeySize    uint32
 		ValueSize  uint32
 		MaxEntries uint32
 	}
-	attr := bpfAttr{
-		MapType:    unix.BPF_MAP_TYPE_ARRAY,
-		KeySize:    4,
-		ValueSize:  4,
-		MaxEntries: 1,
-	}
+	attr := bpfAttr{MapType: unix.BPF_MAP_TYPE_ARRAY, KeySize: 4, ValueSize: 4, MaxEntries: 1}
 	fd, _, errno := unix.Syscall(unix.SYS_BPF, uintptr(unix.BPF_MAP_CREATE), uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr))
-	if errno != 0 {
-		return errno, false
+	if errno == 0 {
+		unix.Close(int(fd))
 	}
-	unix.Close(int(fd))
-	return 0, true
+	return reached(errnoErr(errno), "bpf(BPF_MAP_CREATE)")
 }
 
-// checkKeyctl tries keyctl(KEYCTL_GET_KEYRING_ID) on the thread keyring
-// without creating it. That keyring usually does not exist, so the kernel
-// answers ENOKEY: an answer from the keyctl handler itself, which proves
-// the syscall was reachable. Only an errno that means "refused" counts as
-// blocked (see keyctlReachable).
-func checkKeyctl() (unix.Errno, bool) {
+// checkKeyctl asks for the id of the thread keyring without creating it.
+// That keyring usually does not exist and the handler answers ENOKEY, which
+// proves the call was reachable.
+func checkKeyctl() result {
 	_, err := unix.KeyctlGetKeyringID(unix.KEY_SPEC_THREAD_KEYRING, false)
-	if err == nil {
-		return 0, true
-	}
-	errno, ok := err.(unix.Errno)
-	if !ok {
-		return unix.EIO, false
-	}
-	return errno, keyctlReachable(errno)
-}
-
-// keyctlReachable reports whether errno came from the keyctl handler (the
-// key just does not exist) rather than from a filter in front of it.
-func keyctlReachable(errno unix.Errno) bool {
-	return errno == unix.ENOKEY
+	return reached(err, "keyctl(KEYCTL_GET_KEYRING_ID)")
 }
 
 // ioUringParams mirrors struct io_uring_params from <linux/io_uring.h>
-// (120 bytes on every architecture Go supports: alignment of the trailing
-// uint64 fields lines up the same way in Go as in C). Zero-valued flags
-// ask the kernel for the plain setup path.
+// (120 bytes on every architecture Go supports: the trailing uint64 fields
+// align the same way in Go as in C). Zero flags ask for the plain setup
+// path.
 type ioUringParams struct {
 	SQEntries    uint32
 	CQEntries    uint32
@@ -213,93 +222,127 @@ type ioCqringOffsets struct {
 	UserAddr                                                        uint64
 }
 
-// checkIOUringSetup tries io_uring_setup with a single submission queue
-// entry, the smallest ring the kernel accepts. On success, the returned
-// fd is a ring that is closed right away.
-func checkIOUringSetup() (unix.Errno, bool) {
+// checkIOUringSetup asks for the smallest ring the kernel accepts and
+// closes it at once.
+func checkIOUringSetup() result {
 	var params ioUringParams
 	fd, _, errno := unix.Syscall(unix.SYS_IO_URING_SETUP, 1, uintptr(unsafe.Pointer(&params)), 0)
-	if errno != 0 {
-		return errno, false
+	if errno == 0 {
+		unix.Close(int(fd))
 	}
-	unix.Close(int(fd))
-	return 0, true
+	return reached(errnoErr(errno), "io_uring_setup")
 }
 
-// checkPerfEventOpen tries a software cpu-clock counter, which needs no
-// hardware PMU access and so is the lowest bar perf_event_open has.
-func checkPerfEventOpen() (unix.Errno, bool) {
+// checkPerfEventOpen asks for a software clock counter on the calling
+// process, user space only: the lowest bar the call has. Without the two
+// exclusion bits the host's perf_event_paranoid setting refuses the request
+// before the sandbox has a say.
+func checkPerfEventOpen() result {
 	attr := unix.PerfEventAttr{
 		Type:   unix.PERF_TYPE_SOFTWARE,
 		Size:   uint32(unsafe.Sizeof(unix.PerfEventAttr{})),
 		Config: unix.PERF_COUNT_SW_CPU_CLOCK,
+		Bits:   unix.PerfBitExcludeKernel | unix.PerfBitExcludeHv,
 	}
-	fd, err := unix.PerfEventOpen(&attr, 0, -1, -1, 0)
-	if err != nil {
-		if errno, ok := err.(unix.Errno); ok {
-			return errno, false
-		}
-		return unix.EIO, false
+	fd, err := unix.PerfEventOpen(&attr, 0, -1, -1, unix.PERF_FLAG_FD_CLOEXEC)
+	if err == nil {
+		unix.Close(fd)
 	}
-	unix.Close(fd)
-	return 0, true
+	return reached(err, "perf_event_open")
 }
 
-// checkUserfaultfd tries userfaultfd(0): no flags, so it asks for nothing
-// beyond the fd itself.
-func checkUserfaultfd() (unix.Errno, bool) {
-	fd, _, errno := unix.Syscall(unix.SYS_USERFAULTFD, 0, 0, 0)
-	if errno != 0 {
-		return errno, false
+// checkUserfaultfd asks for a descriptor and nothing else.
+func checkUserfaultfd() result {
+	fd, _, errno := unix.Syscall(unix.SYS_USERFAULTFD, unix.O_CLOEXEC, 0, 0)
+	if errno == 0 {
+		unix.Close(int(fd))
 	}
-	unix.Close(int(fd))
-	return 0, true
+	return reached(errnoErr(errno), "userfaultfd")
 }
 
-// checkUnshareNewuser tries to create a user namespace, and only that.
-// unshare(CLONE_NEWUSER) fails with EINVAL in a multithreaded process and a
-// Go program always is one, so the namespace is created at clone time in a
-// re-exec'd child instead, which is also how real tools do it.
-func checkUnshareNewuser() (unix.Errno, bool) {
-	cmd, err := usernsCommand(noopArg)
-	if err != nil {
-		return unix.EIO, false
-	}
+// checkUnshareNewuser tries to create a user namespace, and only that. A Go
+// process has several threads and unshare(CLONE_NEWUSER) refuses those, so
+// the namespace is asked for at clone time, for a child that does nothing.
+func checkUnshareNewuser() result {
+	cmd := usernsCommand(noopVerb)
 	if err := cmd.Run(); err != nil {
-		return startErrno(err), false
+		return startResult(err, "clone(CLONE_NEWUSER)")
 	}
-	return 0, true
+	return worked("a child was started in a new user namespace")
 }
 
-// checkMountTmpfs tries to mount a tmpfs onto a directory this process
-// creates and removes itself. If the sandbox gives this process its own
-// mount namespace (as it should), the mount never reaches the host; this
-// check is exactly what would catch the case where it does not.
-func checkMountTmpfs() (unix.Errno, bool) {
+// checkMountTmpfs mounts a tmpfs on a directory it creates and removes. In
+// a sandbox the mount stays in the sandbox's mount namespace.
+func checkMountTmpfs() result {
 	dir, err := os.MkdirTemp("", "sandmeter-probe-mount-*")
 	if err != nil {
-		return unix.EIO, false
+		return untestable("no directory to mount on: %v", err)
 	}
-	defer os.RemoveAll(dir)
-
-	merr := unix.Mount("none", dir, "tmpfs", 0, "")
-	if merr != nil {
-		if errno, ok := merr.(unix.Errno); ok {
-			return errno, false
-		}
-		return unix.EIO, false
+	defer os.Remove(dir)
+	err = unix.Mount("none", dir, "tmpfs", 0, "")
+	if err == nil {
+		_ = unix.Unmount(dir, unix.MNT_DETACH)
 	}
-	unix.Unmount(dir, 0)
-	return 0, true
+	return reached(err, "mount(tmpfs)")
 }
 
-// checkPtraceTraceme tries ptrace(PTRACE_TRACEME). It runs in its own
-// re-exec'd child so that turning itself into a tracee has no effect
-// beyond that one short-lived process.
-func checkPtraceTraceme() (unix.Errno, bool) {
-	_, _, errno := unix.Syscall(unix.SYS_PTRACE, unix.PTRACE_TRACEME, 0, 0)
-	if errno != 0 {
-		return errno, false
+// checkPtraceTraceme asks whether a process may make itself a tracee.
+//
+// The process that calls PTRACE_TRACEME must not go on to run Go code: once
+// it is traced, the first signal it receives stops it until its tracer acts,
+// the Go runtime sends itself signals to preempt goroutines, and a tracee
+// stopped that way is waited for by a parent that will never be told. So
+// the call is made by a child between fork and exec, where no Go code runs:
+// the request to be traced is part of starting the child, a refusal comes
+// back as the error of the start, and a child that was allowed stops at its
+// exec, before its first instruction. It is killed there and reaped.
+func checkPtraceTraceme() result {
+	// The tracer of a process is one thread, and the kernel reports a
+	// tracee's stops to that thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	p, err := os.StartProcess(selfExe, []string{selfExe, noopVerb}, &os.ProcAttr{
+		Sys: &syscall.SysProcAttr{Ptrace: true},
+	})
+	if err != nil {
+		return startResult(err, "ptrace(PTRACE_TRACEME)")
 	}
-	return 0, true
+	_ = unix.Kill(p.Pid, unix.SIGKILL)
+	for {
+		var ws unix.WaitStatus
+		_, err := unix.Wait4(p.Pid, &ws, 0, nil)
+		if err == unix.EINTR {
+			continue
+		}
+		// The stop at exec may be reported before the kill takes effect.
+		if err != nil || ws.Exited() || ws.Signaled() {
+			break
+		}
+	}
+	_ = p.Release()
+	return worked("a child made itself a tracee with PTRACE_TRACEME")
+}
+
+// checkNameToHandleAt asks for the handle of the root directory.
+func checkNameToHandleAt() result {
+	_, _, err := unix.NameToHandleAt(unix.AT_FDCWD, "/", 0)
+	return reached(err, "name_to_handle_at")
+}
+
+// startResult is the result of an attempt that consists in starting a
+// child under some condition (in a new namespace, as a tracee): err is the
+// error of the start. The kernel's refusal of the condition comes back as
+// an error number. A few numbers mean instead that no child could be
+// started at all, whatever was asked, and those say nothing.
+func startResult(err error, what string) result {
+	var errno unix.Errno
+	if !errors.As(err, &errno) {
+		return untestable("%s: the child could not be started: %v", what, err)
+	}
+	switch errno {
+	case unix.EAGAIN, unix.ENOMEM, unix.EMFILE, unix.ENFILE, unix.ENOENT, unix.ENOEXEC:
+		return untestable("%s: the child could not be started: %s", what, errnoName(errno))
+	}
+	return refused(errno, "%s", what)
 }

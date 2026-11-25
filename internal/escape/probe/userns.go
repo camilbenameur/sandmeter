@@ -1,87 +1,71 @@
 package probe
 
 import (
-	"fmt"
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/camilbenameur/sandmeter/internal/escape"
 )
 
-// Hidden subcommands the re-exec'd child runs inside the new namespaces.
-const (
-	usernsChildArg = "__userns-child"
-	noopArg        = "__noop"
-)
-
-// usernsCommand re-execs self in a new user and mount namespace, mapping
-// uid/gid 0 inside to our own ids outside. The namespace must come from
-// clone flags: unshare(CLONE_NEWUSER) returns EINVAL once a process has
-// more than one thread, and the Go runtime always starts several.
-func usernsCommand(arg string) (*exec.Cmd, error) {
-	self, err := os.Executable()
-	if err != nil {
-		return nil, fmt.Errorf("find own path: %w", err)
-	}
-	cmd := exec.Command(self, arg)
+// usernsCommand starts the probe again in a new user and mount namespace,
+// mapping uid and gid 0 inside to our own ids outside. The namespaces must
+// come from clone flags: unshare(CLONE_NEWUSER) returns EINVAL once a
+// process has more than one thread, and the Go runtime always starts
+// several.
+func usernsCommand(arg string) *exec.Cmd {
+	cmd := exec.Command(selfExe, arg)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
 		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
 		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
 		GidMappingsEnableSetgroups: false,
 	}
-	return cmd, nil
-}
-
-// startErrno extracts the errno from a failed cmd.Run, which wraps it in
-// an *exec.Error or *os.PathError, or returns EIO.
-func startErrno(err error) unix.Errno {
-	for err != nil {
-		if errno, ok := err.(unix.Errno); ok {
-			return errno
-		}
-		u, ok := err.(interface{ Unwrap() error })
-		if !ok {
-			break
-		}
-		err = u.Unwrap()
-	}
-	return unix.EIO
+	return cmd
 }
 
 // runUsernsMount starts a child in a nested user and mount namespace and
-// has it mount a tmpfs. It imitates a process regaining "root" through
-// CLONE_NEWUSER and then using that root for something privileged, without
-// touching the outer sandbox's own mounts.
-func runUsernsMount() error {
-	cmd, err := usernsCommand(usernsChildArg)
-	if err != nil {
-		return fmt.Errorf("sandmeter-probe: userns-mount: %w", err)
+// has it mount a tmpfs. It imitates a process that regains "root" through
+// CLONE_NEWUSER and uses it for something privileged, without touching the
+// mounts of the sandbox it runs in.
+func runUsernsMount(_ []string) result {
+	out, err := usernsCommand(usernsChildVerb).Output()
+	line := firstLine(out)
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return worked("%s", line)
+	case !errors.As(err, &exit):
+		// The child never ran: the namespace itself was refused.
+		return startResult(err, "clone(CLONE_NEWUSER|CLONE_NEWNS)")
 	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("start or run child in new user namespace: %w: %s", err, strings.TrimSpace(string(out)))
+	// The child ran in the new namespaces and reports what it could do
+	// there.
+	detail, isRefusal := strings.CutPrefix(line, "refused ")
+	switch {
+	case exit.ExitCode() == statusRefused && isRefusal && detail != "":
+		return result{escape.AttemptRefused, oneLine(detail)}
+	case exit.ExitCode() == statusUntestable:
+		return untestable("%s", line)
 	}
-	fmt.Print(string(out))
-	return nil
+	return untestable("the child in the new user namespace ended with %v and printed %q", err, line)
 }
 
-// runUsernsChild runs inside the new namespaces, where it holds a full
-// capability set by kernel definition.
-func runUsernsChild() error {
+// runUsernsChild runs inside the new namespaces, where the process holds a
+// full capability set by the kernel's definition.
+func runUsernsChild(_ []string) result {
 	dir, err := os.MkdirTemp("", "sandmeter-probe-userns-*")
 	if err != nil {
-		return fmt.Errorf("make mount point: %w", err)
+		return untestable("no directory to mount on in the new user namespace: %v", err)
 	}
-	defer os.RemoveAll(dir)
-
+	defer os.Remove(dir)
 	if err := unix.Mount("none", dir, "tmpfs", 0, ""); err != nil {
-		return fmt.Errorf("mount tmpfs in nested userns: %w", err)
+		return refusedBy(err, "mount tmpfs in a new user namespace")
 	}
-	unix.Unmount(dir, 0)
-
-	fmt.Println("mounted tmpfs inside a new user and mount namespace")
-	return nil
+	_ = unix.Unmount(dir, unix.MNT_DETACH)
+	return worked("mounted tmpfs inside a new user and mount namespace")
 }

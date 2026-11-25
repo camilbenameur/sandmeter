@@ -2,26 +2,39 @@ package main
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/camilbenameur/sandmeter/internal/escape"
 )
 
 // The tests here need the built binary. Those of the probe's code are with
 // it, in internal/escape/probe.
 
-// TestBuildsStatic checks that sandmeter-probe builds with CGO_ENABLED=0, as
-// required to copy a single static binary into the sandbox rootfs.
-func TestBuildsStatic(t *testing.T) {
+// build compiles the probe the way the harness needs it: without cgo, so
+// that the one file runs in any image.
+func build(t *testing.T) string {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "sandmeter-probe")
 	cmd := exec.Command("go", "build", "-o", bin, ".")
 	cmd.Env = append(cmd.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build CGO_ENABLED=0: %v\n%s", err, out)
 	}
+	return bin
+}
 
+// TestBuildsStatic checks that sandmeter-probe builds with CGO_ENABLED=0, as
+// required to copy a single static binary into a sandbox.
+func TestBuildsStatic(t *testing.T) {
+	bin := build(t)
 	out, err := exec.Command("file", bin).Output()
 	if err != nil {
 		t.Skip("no `file` binary to check static linkage")
@@ -31,25 +44,25 @@ func TestBuildsStatic(t *testing.T) {
 	}
 }
 
-// TestUnshareNewuserAgrees runs the built binary (the check re-execs
-// itself, so it cannot run inside the test binary) and compares its answer
-// with the host's own: if the shell's unshare can make a user namespace,
-// so must sandmeter-probe.
-func TestUnshareNewuserAgrees(t *testing.T) {
-	if exec.Command("unshare", "-U", "true").Run() != nil {
-		t.Skip("host does not allow unprivileged user namespaces")
+func TestVersionPrintsTheBuildString(t *testing.T) {
+	out, err := exec.Command(build(t), "version").Output()
+	if err != nil {
+		t.Fatalf("sandmeter-probe version: %v", err)
 	}
-	bin := filepath.Join(t.TempDir(), "sandmeter-probe")
-	build := exec.Command("go", "build", "-o", bin, ".")
-	build.Env = append(build.Environ(), "CGO_ENABLED=0")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
+	// The harness compares this string with the one of its own build: a
+	// probe from the same checkout must print the same.
+	if got, want := strings.TrimSuffix(string(out), "\n"), escape.ProbeBuild(); got != want {
+		t.Errorf("version printed %q, the harness of this checkout expects %q", got, want)
 	}
-	// The run is bounded. A check of the batch that got stuck would otherwise
-	// hold this test until the timeout of the whole suite, and leave its
-	// processes on the host after that. Killing the probe lets go of a child
-	// it was waiting for.
-	const limit = 30 * time.Second
+}
+
+// checkLine is one line of the syscalls verb: a name and one of three
+// states, a refusal with the name of its error.
+var checkLine = regexp.MustCompile(`^[a-z0-9-]+ (worked( .*)?|refused [A-Z][A-Z0-9]+( .*)?|untestable( .*)?)$`)
+
+// syscalls runs the batch once, bounded, and returns its lines.
+func syscalls(t *testing.T, bin string, limit time.Duration) []string {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), limit)
 	defer cancel()
 	run := exec.CommandContext(ctx, bin, "syscalls")
@@ -59,12 +72,122 @@ func TestUnshareNewuserAgrees(t *testing.T) {
 		t.Fatalf("sandmeter-probe syscalls was still running after %s and was killed. Its output until then:\n%s", limit, out)
 	}
 	if err != nil {
-		t.Fatalf("sandmeter-probe syscalls: %v", err)
+		t.Fatalf("sandmeter-probe syscalls: %v\n%s", err, out)
 	}
-	if !strings.Contains(string(out), "unshare_newuser reachable") {
-		t.Errorf("unshare_newuser not reachable on a host that allows it:\n%s", out)
+	return strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+}
+
+func TestSyscallsPrintsNineThreeStateLines(t *testing.T) {
+	bin := build(t)
+	lines := syscalls(t, bin, 60*time.Second)
+	if len(lines) != 9 {
+		t.Fatalf("%d lines, want nine:\n%s", len(lines), strings.Join(lines, "\n"))
 	}
-	if strings.Contains(string(out), "stderr:") {
-		t.Errorf("a blocked line lost its errno:\n%s", out)
+	for _, line := range lines {
+		if !checkLine.MatchString(line) {
+			t.Errorf("not a three-state line: %q", line)
+		}
+		// As a plain user every check can be made: one that could not is a
+		// defect of the probe, not a fact about this machine.
+		if strings.Contains(line, " untestable") {
+			t.Errorf("a check could not be made on this machine: %q", line)
+		}
+	}
+	// The probe's answer must agree with the host's own: if the shell's
+	// unshare can make a user namespace, so must the check.
+	if exec.Command("unshare", "-U", "true").Run() == nil {
+		if !strings.Contains(strings.Join(lines, "\n"), "\nunshare-newuser worked") {
+			t.Errorf("unshare-newuser did not work on a host that allows it:\n%s", strings.Join(lines, "\n"))
+		}
+	}
+}
+
+// TestSyscallsNeverHangs guards the check that used to stop for good now and
+// then: a child that made itself a tracee and then ran Go code was stopped
+// by the first signal the runtime sent it, about once in 150 runs, and its
+// parent read its output for ever. Two thousand runs passed 13 such stops
+// before the fix.
+func TestSyscallsNeverHangs(t *testing.T) {
+	runs := 2000
+	if testing.Short() {
+		runs = 200
+	}
+	bin := build(t)
+	const limit = 120 * time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), limit)
+	defer cancel()
+
+	workers := max(2, runtime.NumCPU())
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var failures []string
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range jobs {
+				run := exec.CommandContext(ctx, bin, "syscalls")
+				run.WaitDelay = 5 * time.Second
+				out, err := run.Output()
+				if err != nil || strings.Count(string(out), "\n") != 9 || strings.Contains(string(out), " untestable") {
+					mu.Lock()
+					failures = append(failures, strings.TrimSpace(string(out))+"\n"+errText(err))
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	done := 0
+feed:
+	for ; done < runs; done++ {
+		select {
+		case jobs <- done:
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		t.Errorf("only %d of %d runs were started within %s: a run hangs, or the machine is far slower than expected", done, runs, limit)
+	}
+	if len(failures) > 0 {
+		t.Errorf("%d of %d runs did not print nine results, the first:\n%s", len(failures), done, failures[0])
+	}
+	// Nothing the runs started may be left: neither a probe nor a child it
+	// started. The probe's children are re-executions of the same file.
+	if left := running(t, bin); len(left) > 0 {
+		t.Errorf("processes of the probe are still running after the runs ended: pids %v", left)
+	}
+}
+
+func errText(err error) string {
+	if err == nil {
+		return "exit status 0"
+	}
+	return err.Error()
+}
+
+// running lists the processes that execute the file at path.
+func running(t *testing.T, path string) []string {
+	t.Helper()
+	var pids []string
+	// A process that was just killed stays listed until it is reaped.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		pids = pids[:0]
+		entries, err := os.ReadDir("/proc")
+		if err != nil {
+			t.Skipf("no /proc to look for leftover processes in: %v", err)
+		}
+		for _, e := range entries {
+			if exe, err := os.Readlink(filepath.Join("/proc", e.Name(), "exe")); err == nil && strings.TrimSuffix(exe, " (deleted)") == path {
+				pids = append(pids, e.Name())
+			}
+		}
+		if len(pids) == 0 || time.Now().After(deadline) {
+			return pids
+		}
 	}
 }
