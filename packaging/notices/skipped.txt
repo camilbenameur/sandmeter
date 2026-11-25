@@ -1,0 +1,4 @@
+# Licence-like files of a module that say nothing about the code a binary
+# links, and are therefore neither named nor reproduced. One per line:
+# module path, file name, reason, separated by tabs.
+github.com/opencontainers/go-digest	LICENSE.docs	Creative Commons terms of the documentation of that module; no documentation is linked or shipped

@@ -1,0 +1,10 @@
+# Licences a module linked into a released binary may carry, one name per
+# line, as packaging/notices/gen.sh names them. All are permissive: they
+# ask for the notice and the text to travel with the binary, which
+# THIRD_PARTY_NOTICES does, and nothing else. Adding a name here is a
+# decision about what the project ships: read the licence first.
+Apache-2.0
+BSD-2-Clause
+BSD-3-Clause
+ISC
+MIT
