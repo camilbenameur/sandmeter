@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Runs the quick start of the documents as a user would: the shell blocks
+# are extracted from the page by the documents' own tool and each is run as
+# the unprivileged calling user, with the group of the package active,
+# against the installed package. Then the host must be as it was.
+#
+#   quickstart.sh [BIN]     (default: $SANDMETER_BIN, then bin)
+#
+# BIN holds the built hoststate (scripts/ci/build.sh). The package must be
+# installed (packaging/ci/install.sh, which also writes
+# packaging/ci/as-member.sh).
+#
+# Exit status 127 means that the extractor or the installed package is not
+# there yet, so that a pending gate reads "absent" and not "failed".
+set -euo pipefail
+
+if [ "${CI:-}" != "true" ]; then
+  echo "quickstart.sh: refusing to run outside CI: it runs the documented commands against the installed service (set CI=true on a throwaway machine)" >&2
+  exit 1
+fi
+
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+repo=$PWD
+bin=$(cd "${1:-${SANDMETER_BIN:-bin}}" 2> /dev/null && pwd) || {
+  echo "quickstart.sh: no directory of built commands (run scripts/ci/build.sh)" >&2
+  exit 127
+}
+[ -x "$bin/hoststate" ] || { echo "quickstart.sh: $bin/hoststate is not built" >&2; exit 127; }
+if [ ! -d internal/doctest/cmd/quickstart ]; then
+  echo "quickstart.sh: internal/doctest/cmd/quickstart does not exist: the quick start cannot be extracted yet" >&2
+  exit 127
+fi
+if [ ! -x packaging/ci/as-member.sh ]; then
+  echo "quickstart.sh: packaging/ci/as-member.sh does not exist: the package was not installed by packaging/ci/install.sh" >&2
+  exit 127
+fi
+if [ "$(id -u)" -eq 0 ]; then
+  echo "quickstart.sh: run it as the unprivileged user of the job: the quick start is what a user without root does" >&2
+  exit 1
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/scripts" "$work/project"
+
+go run ./internal/doctest/cmd/quickstart -o "$work/scripts"
+found=0
+for script in "$work/scripts"/*; do
+  [ -f "$script" ] && found=$((found + 1))
+done
+if [ "$found" -eq 0 ]; then
+  echo "::error::quick start: the extractor wrote no script: nothing would be tested"
+  exit 1
+fi
+
+# The service starts on the first connection and stays. It is started here,
+# before the snapshot, so that it is part of what the host looked like and
+# only what the commands leave behind is a difference.
+if systemctl cat sandmeter.service > /dev/null 2>&1; then
+  sudo systemctl start sandmeter.service
+fi
+# shellcheck disable=SC2024 # the file is this user's on purpose; only the reading needs root
+sudo "$bin/hoststate" snapshot > "$work/before.json"
+
+status=0
+for script in "$work/scripts"/*; do
+  [ -f "$script" ] || continue
+  echo "::group::quick start: $(basename "$script")"
+  # In a directory of the user's own, as a first project would be.
+  if ! (cd "$work/project" && "$repo/packaging/ci/as-member.sh" sh -eu "$script"); then
+    echo "::error::quick start: $(basename "$script") failed as $(id -un)"
+    status=1
+  fi
+  echo "::endgroup::"
+done
+
+if ! sudo "$bin/hoststate" diff "$work/before.json"; then
+  echo "::error::quick start: the documented commands did not leave the host as they found it"
+  status=1
+fi
+exit "$status"
