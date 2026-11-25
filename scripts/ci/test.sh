@@ -267,6 +267,14 @@ cp "$data/tested-on/in/jobs.json" "$work/norecords/"
 cp "$data/tested-on/in/host-ubuntu-22.04-internal-cgroup/host.json" "$work/nojobs/host/"
 expect "tested-on: no host record is an error, not an empty table" 1 "holds no host record" render "$work/norecords"
 expect "tested-on: no job results is an error" 1 "jobs.json is missing" render "$work/nojobs"
+# One runner recorded its machine, the jobs of the two others did not get
+# that far: the page must not look complete.
+mkdir -p "$work/onerunner/host"
+cp "$data/tested-on/in/jobs.json" "$work/onerunner/"
+cp "$data/tested-on/in/host-ubuntu-22.04-internal-cgroup/host.json" "$work/onerunner/host/"
+expect "tested-on: a runner without a record is named" 0 "No host record came from ubuntu-24.04, ubuntu-24.04-arm" render "$work/onerunner"
+refuse "tested-on: a runner without a record has no row" "| ubuntu-24.04 |" render "$work/onerunner"
+refuse "tested-on: nothing is said when every runner has a record" "No host record" render "$data/tested-on/in"
 expect "tested-on: usage" 2 "usage" "$here/tested-on.sh"
 
 # ---------------------------------------------------------------- host.sh
@@ -304,6 +312,61 @@ if [ -n "$go_list" ] && [ "$go_list" = "$("$here/corpus-tools.sh" --list)" ]; th
   ok "corpus-tools: the same tools as testhost.CorpusTools"
 else
   bad "corpus-tools: the same tools as testhost.CorpusTools" "testhost: $(echo "$go_list" | tr '\n' ' ')" "script: $("$here/corpus-tools.sh" --list | tr '\n' ' ')"
+fi
+
+# ----------------------------------------------------------- the workflow
+#
+# Properties of ci.yml that hold only as long as nobody forgets them: a job
+# added without being added to ci-ok gates nothing, and a matrix that loses
+# a runner goes on being green.
+
+ci=$repo/.github/workflows/ci.yml
+# jobs: the ids of the jobs, one per line.
+jobs() {
+  awk '/^jobs:[[:space:]]*$/ { on = 1; next } on && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { sub(/^  /, ""); sub(/:.*/, ""); print }' "$ci"
+}
+# job ID: the lines of one job.
+job() {
+  awk -v start="  $1:" '$0 == start { on = 1; next } on && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { on = 0 } on' "$ci"
+}
+all_jobs=$(jobs | sort)
+needed=$(job ci-ok | sed -n 's/^    needs: \[\(.*\)\]$/\1/p' | tr -d ' ' | tr ',' '\n' | sort)
+if [ -n "$needed" ] && [ "$needed" = "$(printf '%s\n' "$all_jobs" | grep -vx ci-ok)" ]; then
+  ok "workflow: ci-ok needs every other job"
+else
+  bad "workflow: ci-ok needs every other job" "jobs: $(echo "$all_jobs" | tr '\n' ' ')" "ci-ok needs: $(echo "$needed" | tr '\n' ' ')"
+fi
+expect "workflow: ci-ok runs when a job it needs failed" 0 "if: always()" job ci-ok
+expect "workflow: ci-ok counts everything but a success as a failure" 0 '.value.result != "success"' job ci-ok
+for id in lint unit vuln root-plan root package install escape kill-tests quickstart e2e tested-on ci-ok; do
+  expect "workflow: the job $id exists" 0 "" grep -qx -- "$id" <<< "$all_jobs"
+  expect "workflow: the job $id has a time limit" 0 "timeout-minutes:" job "$id"
+done
+for id in root install escape kill-tests quickstart e2e; do
+  expect "workflow: $id runs on the three runner images" 0 "runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]" job "$id"
+done
+expect "workflow: the unit tests run on arm64 too" 0 "runner: [ubuntu-24.04, ubuntu-24.04-arm]" job unit
+expect "workflow: the root jobs require every prerequisite" 0 "SANDMETER_REQUIRE: all" job root
+expect "workflow: the root jobs run through roottest.sh" 0 "scripts/ci/roottest.sh" job root
+expect "workflow: the root packages come from the tree" 0 "fromJSON(needs.root-plan.outputs.packages)" job root
+expect "workflow: the unit job requires the corpus" 0 "SANDMETER_REQUIRE: corpus" job unit
+expect "workflow: the vulnerability scanner runs at a fixed version" 0 "golang.org/x/vuln/cmd/govulncheck@v" job vuln
+expect "workflow: the escape gate goes through gate.sh" 0 "scripts/ci/gate.sh escape -- internal/escape/ci/gate.sh" job escape
+expect "workflow: the escape job compares the host" 0 "hoststate diff" job escape
+expect "workflow: a daily run" 0 "cron:" sed -n '/^on:/,/^permissions:/p' "$ci"
+expect "workflow: the token can only read" 0 "contents: read" sed -n '/^permissions:/,/^concurrency:/p' "$ci"
+# The gates of the workflow are the gates of the list: a gate the workflow
+# names and no script knows would be enforced or pending by accident.
+for name in escape kill-tests quickstart e2e; do
+  expect "workflow: the gate $name is called by its job" 0 "scripts/ci/gate.sh $name -- " job "$name"
+done
+# Every line of the list is a gate name followed by what removes it. The
+# list may be empty: that is what a release requires.
+unexplained=$(grep -vE '^[[:space:]]*(#|$)' "$here/pending.txt" | grep -vE '^[a-z0-9:._/-]+[[:space:]]+# [^[:space:]]' || true)
+if [ -z "$unexplained" ]; then
+  ok "pending: every listed gate says what removes it"
+else
+  bad "pending: every listed gate says what removes it" "$unexplained"
 fi
 
 echo

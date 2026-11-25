@@ -89,8 +89,9 @@ jobs:
       - name: Unit tests
         run: go test -race ./...
       - name: Syscall filter under coverage, twenty times
-        # A failure of the kernel test that only showed with coverage
-        # instrumentation, about once in ten runs.
+        # The kernel test of the filter once killed its own runtime, in a
+        # share of the runs and only with coverage instrumentation, which no
+        # other step uses. Twenty runs make a return of it visible.
         run: go test -cover -count=20 ./internal/seccomp
       - name: Tests that need the network (scheduled and manual runs)
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
