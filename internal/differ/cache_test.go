@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,13 +32,13 @@ func TestHashCacheKeepsOnlySettledFiles(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := NewHashCache(nil)
-			c.store(key, sum, changed.Add(tc.began))
+			c.store(key, cached{sum: sum}, changed.Add(tc.began))
 			got, ok := c.lookup(key)
 			if ok != tc.kept {
 				t.Fatalf("remembered = %v, want %v", ok, tc.kept)
 			}
-			if ok && got != sum {
-				t.Errorf("hash = %x, want %x", got, sum)
+			if ok && got.sum != sum {
+				t.Errorf("hash = %x, want %x", got.sum, sum)
 			}
 		})
 	}
@@ -45,7 +47,7 @@ func TestHashCacheKeepsOnlySettledFiles(t *testing.T) {
 func TestHashCacheKeyNamesEveryFieldThatCanChange(t *testing.T) {
 	c := NewHashCache(nil)
 	base := cacheKey{dev: 1, ino: 2, size: 3, mtimeSec: 4, mtimeNsec: 5, ctimeSec: 6, ctimeNsec: 7}
-	c.store(base, sha256.Sum256(nil), time.Unix(100, 0))
+	c.store(base, cached{sum: sha256.Sum256(nil)}, time.Unix(100, 0))
 	if _, ok := c.lookup(base); !ok {
 		t.Fatal("the stored key is not found")
 	}
@@ -68,7 +70,7 @@ func TestHashCacheIsBounded(t *testing.T) {
 	c := NewHashCache(nil)
 	began := time.Unix(1000, 0)
 	for i := range MaxCacheKeys + 1000 {
-		c.store(cacheKey{ino: uint64(i)}, [sha256.Size]byte{}, began)
+		c.store(cacheKey{ino: uint64(i)}, cached{}, began)
 		if n := c.Len(); n > MaxCacheKeys {
 			t.Fatalf("after %d files the cache holds %d keys, over its bound of %d", i+1, n, MaxCacheKeys)
 		}
@@ -85,7 +87,7 @@ func TestHashCacheIsBounded(t *testing.T) {
 
 func TestNilHashCacheRemembersNothing(t *testing.T) {
 	var c *HashCache
-	c.store(cacheKey{}, [sha256.Size]byte{}, time.Unix(1000, 0))
+	c.store(cacheKey{}, cached{}, time.Unix(1000, 0))
 	if _, ok := c.lookup(cacheKey{}); ok {
 		t.Error("a nil cache returned a hash")
 	}
@@ -192,6 +194,91 @@ func TestChangedFileWithRestoredTimesIsHashedAgain(t *testing.T) {
 	}
 }
 
+// TestCacheHitReadsNothingFromTheFile: what the cache remembers of a file is
+// everything a walk reads from it, its attribute names included, so that a
+// file that did not change is not even opened. A file whose names would
+// take too much room is not remembered at all.
+func TestCacheHitReadsNothingFromTheFile(t *testing.T) {
+	x := newFakeXattrs()
+	lists := 0
+	x.onList = func() { lists++ }
+	upper := t.TempDir()
+	x.names[inodeOf(t, mkfile(t, upper, "labelled", "one"))] = []string{"user.note", "security.capability", "user.\xff"}
+	mkfile(t, upper, "plain", "two")
+	x.names[inodeOf(t, mkfile(t, upper, "crowded", "three"))] = []string{"user." + strings.Repeat("a", 30), "user." + strings.Repeat("b", 30)}
+	in := Input{Upper: upper, Xattrs: x, Cache: NewHashCache(later(time.Hour))}
+
+	first := walk(t, in, DefaultBudget())
+	if lists != 3 || first.Stats.FilesHashed != 3 {
+		t.Fatalf("first walk: %d attribute lists read, %+v; want 3 files opened", lists, first.Stats)
+	}
+	wantNames := []string{`"user.\xff"`, "security.capability", "user.note"}
+	if e := byPathV2(first)["labelled"]; !reflect.DeepEqual(e.Xattrs, wantNames) || !e.XattrsEscaped {
+		t.Fatalf("labelled: attributes %q, escaped %v", e.Xattrs, e.XattrsEscaped)
+	}
+
+	lists = 0
+	second := walk(t, in, DefaultBudget())
+	if encode(t, first) != encode(t, second) {
+		t.Errorf("the second walk returned another diff than the first:\n %s\n %s", encode(t, first), encode(t, second))
+	}
+	// Only the file with too many names to remember was opened again.
+	if s := second.Stats; lists != 1 || s.FilesHashed != 1 || s.CacheHits != 2 || s.PeakDescriptors != 2 {
+		t.Errorf("second walk: %d attribute lists read, %+v; want one file opened and two served from the cache", lists, s)
+	}
+	if n := in.Cache.Len(); n != 2 {
+		t.Errorf("the cache holds %d files, want 2", n)
+	}
+}
+
+// A file whose attribute names could not be read is not remembered: the
+// next walk has to try again, not repeat that it does not know.
+func TestFileWithUnknownAttributesIsNotRemembered(t *testing.T) {
+	upper := layer(t, nil, "f file=x")
+	in := Input{Upper: upper, Xattrs: failingXattrs{unix.EIO}, Cache: NewHashCache(later(time.Hour))}
+	for i := range 2 {
+		res := walk(t, in, DefaultBudget())
+		if e := byPathV2(res)["file"]; !e.XattrsTruncated || e.SHA256 != sum("x") {
+			t.Errorf("walk %d: %+v", i+1, e)
+		}
+		if res.Stats.FilesHashed != 1 || in.Cache.Len() != 0 {
+			t.Errorf("walk %d: %+v, %d files remembered; want the file read each time", i+1, res.Stats, in.Cache.Len())
+		}
+	}
+}
+
+// TestChangedAttributeIsReadAgain: setting an attribute moves the change
+// time, like a write, so the names remembered with the hash go stale with
+// it.
+func TestChangedAttributeIsReadAgain(t *testing.T) {
+	upper := t.TempDir()
+	path := mkfile(t, upper, "file", "content")
+	in := Input{Upper: upper, Cache: NewHashCache(later(time.Hour))}
+	var before, after unix.Stat_t
+	check(t, unix.Stat(path, &before))
+	if e := byPathV2(walk(t, in, DefaultBudget()))["file"]; len(e.Xattrs) != 0 {
+		t.Fatalf("a new file has attributes %q", e.Xattrs)
+	}
+	for i := range 200 {
+		userXattr(t, path, "user.added", fmt.Sprint(i))
+		check(t, unix.Stat(path, &after))
+		if after.Ctim != before.Ctim {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if after.Ctim == before.Ctim {
+		t.Fatal("the change time did not move in a second of setting attributes: the kernel's clock is stuck")
+	}
+	res := walk(t, in, DefaultBudget())
+	if e := byPathV2(res)["file"]; !reflect.DeepEqual(e.Xattrs, []string{"user.added"}) || e.SHA256 != sum("content") {
+		t.Errorf("after an attribute was set: attributes %q, hash %s", e.Xattrs, e.SHA256)
+	}
+	if res.Stats.CacheHits != 0 {
+		t.Errorf("the entry of a file whose attributes changed came from the cache: %+v", res.Stats)
+	}
+}
+
 // TestRecentlyChangedFileIsNotCached holds the two-second rule to the
 // clock: a hash is kept only for a file that had been still for two seconds
 // when its hashing began.
@@ -247,5 +334,24 @@ func TestCacheDoesNotChangeWhatABudgetCuts(t *testing.T) {
 	}
 	if s := second.Stats; s.CacheHits != 2 || s.FilesHashed != 0 {
 		t.Errorf("second walk: %+v, want the two hashed files from the cache", s)
+	}
+
+	// The same when the cache holds more than the budget allows: a walk
+	// under a roomy budget remembers all three files, and the next one
+	// under the small budget must still cut the same file.
+	if n := len(walk(t, in, DefaultBudget()).Diff.Reasons); n != 0 || in.Cache.Len() != 3 {
+		t.Fatalf("under the default budget: %d reasons, %d files remembered; want every file hashed", n, in.Cache.Len())
+	}
+	third := walk(t, in, b)
+	sameLabels(t, labels(third), want)
+	if encode(t, third) != encode(t, first) {
+		t.Error("a walk whose cache held every file returned another diff than a walk with an empty cache")
+	}
+	for _, tooLarge := range []int64{7, 0} {
+		b.FileBytes = tooLarge
+		with, without := walk(t, in, b), walk(t, Input{Upper: upper}, b)
+		if encode(t, with) != encode(t, without) {
+			t.Errorf("with at most %d bytes hashed per file, the cache changes the diff:\n %s\n %s", tooLarge, encode(t, with), encode(t, without))
+		}
 	}
 }

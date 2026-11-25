@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 
 	"golang.org/x/sys/unix"
 
@@ -316,7 +317,9 @@ func (w *walker) visit(d *level, name string) {
 			w.readLink(d, name, &e)
 		case st.Mode&unix.S_IFMT == unix.S_IFREG:
 			e.Size = st.Size
-			w.readFile(d, name, p, &e)
+			if !w.fromCache(&e, &st) {
+				w.readFile(d, name, p, &e)
+			}
 		}
 		if w.stopped {
 			return // cancelled in the middle of the file: nothing to say of it
@@ -611,6 +614,33 @@ func (w *walker) readLink(d *level, name string, e *receipt.DiffEntryV2) {
 	e.Target, e.TargetEscaped = receipt.EscapeName(string(w.link[:n]))
 }
 
+// fromCache completes the entry of a regular file from what an earlier walk
+// read of it, without opening the file, and reports whether it could. st is
+// the file as the walk just found it; HashCache.lookup says why an equal
+// key means equal content.
+//
+// A file over a hashing budget is not looked up: its entry is the same
+// whatever the cache holds, and the result of a walk never depends on what
+// earlier walks happened to remember. For the same reason a hash from the
+// cache is charged to the budget like one that was computed.
+func (w *walker) fromCache(e *receipt.DiffEntryV2, st *unix.Stat_t) bool {
+	if st.Size > w.b.FileBytes || st.Size > max(w.b.HashBytes-w.hashed, 0) {
+		return false
+	}
+	c, ok := w.cache.lookup(keyOf(st))
+	if !ok {
+		return false
+	}
+	w.hashed += st.Size
+	w.stats.CacheHits++
+	e.SHA256 = hex.EncodeToString(c.sum[:])
+	if c.attrs != "" {
+		e.Xattrs = strings.Split(strings.TrimSuffix(c.attrs, "\x00"), "\x00")
+		e.XattrsEscaped = c.attrsEscaped
+	}
+	return true
+}
+
 // readFile opens a regular file and records its hash, within the hashing
 // budgets.
 //
@@ -636,7 +666,7 @@ func (w *walker) readFile(d *level, name, path string, e *receipt.DiffEntryV2) {
 	// From here the entry describes the file that was opened.
 	w.describe(e, &st)
 	e.Size = st.Size
-	w.setXattrs(e, fd)
+	attrsWhole := w.setXattrs(e, fd)
 
 	if st.Size > w.b.FileBytes {
 		e.Skipped = receipt.SkipTooLarge
@@ -653,15 +683,6 @@ func (w *walker) readFile(d *level, name, path string, e *receipt.DiffEntryV2) {
 	}
 
 	key := keyOf(&st)
-	if sum, ok := w.cache.lookup(key); ok {
-		// A hash from the cache is charged like one that was computed: the
-		// result of a walk does not depend on what the cache held.
-		w.hashed += st.Size
-		w.stats.CacheHits++
-		e.SHA256 = hex.EncodeToString(sum[:])
-		return
-	}
-
 	if w.chunk == nil {
 		w.chunk = make([]byte, hashChunk)
 	}
@@ -704,11 +725,16 @@ func (w *walker) readFile(d *level, name, path string, e *receipt.DiffEntryV2) {
 	e.Size = n
 	e.SHA256 = hex.EncodeToString(sum[:])
 
-	// Cached only if the file is, by every field of the key, the one that
-	// was opened: what was read is then the content the key names.
+	// Remembered only if the file is still, by every field of the key, the
+	// one that was opened: what was read, content and attribute names, is
+	// then what the key names.
 	var after unix.Stat_t
-	if n == st.Size && unix.Fstat(fd, &after) == nil && keyOf(&after) == key {
-		w.cache.store(key, sum, began)
+	if attrsWhole && n == st.Size && unix.Fstat(fd, &after) == nil && keyOf(&after) == key {
+		v := cached{sum: sum, attrsEscaped: e.XattrsEscaped}
+		for _, name := range e.Xattrs {
+			v.attrs += name + "\x00"
+		}
+		w.cache.store(key, v, began)
 	}
 }
 

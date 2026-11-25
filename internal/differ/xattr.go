@@ -49,8 +49,8 @@ func (kernelXattrs) List(fd int, buf []byte) (int, error) {
 
 // setXattrs records the names of the attributes of the open file in e:
 // sorted as recorded, without overlayfs's own marks, and no more than the
-// record format lists.
-func (w *walker) setXattrs(e *receipt.DiffEntryV2, fd int) {
+// record format lists. It reports whether e now holds the whole list.
+func (w *walker) setXattrs(e *receipt.DiffEntryV2, fd int) (whole bool) {
 	if w.attrs == nil {
 		w.attrs = make([]byte, attrListMax)
 	}
@@ -62,7 +62,7 @@ func (w *walker) setXattrs(e *receipt.DiffEntryV2, fd int) {
 		if !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.ENODATA) {
 			e.XattrsTruncated = true
 		}
-		return
+		return !e.XattrsTruncated
 	}
 	var names []string
 	for _, raw := range bytes.Split(w.attrs[:n], []byte{0}) {
@@ -73,7 +73,7 @@ func (w *walker) setXattrs(e *receipt.DiffEntryV2, fd int) {
 		names = append(names, text)
 	}
 	if len(names) == 0 {
-		return
+		return true
 	}
 	sort.Strings(names)
 	if len(names) > receipt.MaxXattrNames {
@@ -88,4 +88,5 @@ func (w *walker) setXattrs(e *receipt.DiffEntryV2, fd int) {
 		}
 	}
 	e.Xattrs = names
+	return !e.XattrsTruncated
 }

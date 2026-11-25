@@ -9,17 +9,25 @@ import (
 )
 
 // MaxCacheKeys is the largest number of files a HashCache remembers: about
-// 30 MiB of memory at most.
+// 40 MiB of memory at most.
 const MaxCacheKeys = 200_000
+
+// maxCachedAttrs bounds what one remembered file costs besides its hash:
+// the bytes of its attribute names as recorded. A file with more is hashed
+// at every walk; the names a system gives every file by itself, such as a
+// security label, fit.
+const maxCachedAttrs = 64
 
 // racyWindow is how much older than the start of its hashing the last
 // change of a file must be for the hash to be remembered.
 const racyWindow = 2 * time.Second
 
-// HashCache remembers the SHA-256 of the files of one session's writable
-// layer from one walk to the next, so that a command that changed nothing
-// does not pay for hashing everything again. It lives in memory and belongs
-// to one session; its methods may be called from several goroutines.
+// HashCache remembers what a walk read from the files of one session's
+// writable layer, their SHA-256 and the names of their attributes, from one
+// walk to the next, so that a command that changed nothing pays for looking
+// at each file and not for opening and hashing it again. It lives in memory
+// and belongs to one session; its methods may be called from several
+// goroutines.
 //
 // A cache changes what a walk costs, never what it returns: a hash it
 // supplies is charged to the walk's hashing budget like one that was
@@ -28,7 +36,16 @@ const racyWindow = 2 * time.Second
 type HashCache struct {
 	mu   sync.Mutex
 	now  func() time.Time
-	sums map[cacheKey][sha256.Size]byte
+	sums map[cacheKey]cached
+}
+
+// cached is what is remembered of one file.
+type cached struct {
+	sum [sha256.Size]byte
+	// attrs holds the names of the file's attributes as an entry records
+	// them, each followed by a zero byte; attrsEscaped is the entry's flag.
+	attrs        string
+	attrsEscaped bool
 }
 
 // cacheKey names one state of one file: where it is, how large, and when
@@ -55,7 +72,7 @@ func NewHashCache(now func() time.Time) *HashCache {
 	if now == nil {
 		now = time.Now
 	}
-	return &HashCache{now: now, sums: map[cacheKey][sha256.Size]byte{}}
+	return &HashCache{now: now, sums: map[cacheKey]cached{}}
 }
 
 // Len returns the number of files remembered.
@@ -86,32 +103,37 @@ func (c *HashCache) clock() time.Time {
 	return c.now()
 }
 
-// lookup returns the hash remembered for a file in the state the key names.
+// lookup returns what is remembered of a file in the state the key names.
+// The key is read from the inode the name leads to, without following a
+// link; on a hit the file is not opened at all.
 //
-// Invariant: a hash is returned only for content that cannot have changed
-// since it was computed. That rests on three things. The key holds the
-// change time of the inode (ctime), which the kernel sets on every write and
-// which a program in the sandbox cannot set, unlike the modification time;
-// the sandbox cannot set the host's clock either. No process of the sandbox
-// runs while the host hashes, so a file does not change under the read. And
-// store keeps no hash of a file whose change time is within two seconds of
-// the moment its hashing began: timestamps are coarse, and a write that
-// follows the hashing within the same tick would leave the key as it was.
-func (c *HashCache) lookup(k cacheKey) ([sha256.Size]byte, bool) {
+// Invariant: a hash and a list of attribute names are returned only for a
+// file whose content and attributes cannot have changed since they were
+// read. That rests on three things. The key holds the change time of the
+// inode (ctime), which the kernel sets on every write to the file, to its
+// attributes or to its mode and owner, and which a program in the sandbox
+// cannot set, unlike the modification time; the sandbox cannot set the
+// host's clock either. No process of the sandbox runs while the host
+// hashes, so a file does not change under the read. And store keeps
+// nothing of a file whose change time is within two seconds of the moment
+// its hashing began: timestamps are coarse, and a write that follows the
+// hashing within the same tick would leave the key as it was.
+func (c *HashCache) lookup(k cacheKey) (cached, bool) {
 	if c == nil {
-		return [sha256.Size]byte{}, false
+		return cached{}, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	sum, ok := c.sums[k]
-	return sum, ok
+	v, ok := c.sums[k]
+	return v, ok
 }
 
-// store remembers the hash of a file whose hashing began at the given
-// time, unless the file changed too recently before that (see lookup) or,
-// by a clock that went back, after it.
-func (c *HashCache) store(k cacheKey, sum [sha256.Size]byte, began time.Time) {
-	if c == nil {
+// store remembers a file whose hashing began at the given time, unless the
+// file changed too recently before that (see lookup) or, by a clock that
+// went back, after it, or its attribute names take more room than one key
+// may.
+func (c *HashCache) store(k cacheKey, v cached, began time.Time) {
+	if c == nil || len(v.attrs) > maxCachedAttrs {
 		return
 	}
 	if began.Sub(time.Unix(k.ctimeSec, k.ctimeNsec)) < racyWindow {
@@ -132,5 +154,5 @@ func (c *HashCache) store(k cacheKey, sum [sha256.Size]byte, began time.Time) {
 			}
 		}
 	}
-	c.sums[k] = sum
+	c.sums[k] = v
 }
