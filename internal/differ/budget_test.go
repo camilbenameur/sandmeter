@@ -506,6 +506,39 @@ func TestCancellation(t *testing.T) {
 		}
 	})
 
+	// The same in a tree where nothing is read: only the look at the context
+	// before each entry can stop the walk.
+	t.Run("between two entries that hold no content", func(t *testing.T) {
+		upper := t.TempDir()
+		const dirs = 200
+		for i := range dirs {
+			mkdir(t, upper, fmt.Sprintf("dir%03d", i), 0o755)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var cancelled time.Time
+		opened := 0
+		in := Input{Upper: upper, hook: func(what, path string) {
+			if opened++; opened == 5 {
+				cancelled = time.Now()
+				cancel()
+			}
+		}}
+		res, err := Diff(ctx, in, DefaultBudget())
+		late := time.Since(cancelled)
+		wellFormed(t, res)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error %v with %d entries listed, want the context's", err, len(res.Diff.Entries))
+		}
+		if late > 100*time.Millisecond {
+			t.Errorf("the walk returned %v after the cancellation", late)
+		}
+		onlyReason(t, res, receipt.DiffReasonCancelled)
+		if n := len(res.Diff.Entries); n != 5 || res.Diff.Counts.Exact {
+			t.Errorf("%d entries, counts %+v; want the 5 directories that were seen, as a lower bound", n, res.Diff.Counts)
+		}
+	})
+
 	t.Run("in the middle of a file", func(t *testing.T) {
 		upper := t.TempDir()
 		mkfile(t, upper, "a", "first")
