@@ -407,8 +407,10 @@ type ExportEntry struct {
 	// PathEscaped is set or the entry is skipped for its name.
 	Path string `json:"path"`
 	// PathEscaped is set when the name the sandbox chose is not valid UTF-8.
-	// Path then holds its strconv.Quote form, quotes included, and the entry
-	// is Skipped with SkippedName.
+	// Path then holds its quoted form, quotes included, in the one spelling
+	// receipt.EscapeName writes, and the entry is Skipped with SkippedName.
+	// Any other spelling of the same bytes is refused: a name is listed
+	// once, and that has to hold for the name, not only for its text.
 	PathEscaped bool `json:"path_escaped"`
 	// PathBytes and PathSHA256 stand for a name longer than MaxPathBytes,
 	// which is not carried: the length of the name in bytes and the
@@ -601,12 +603,22 @@ func (e ExportEntry) validate() error {
 		if e.Skipped != SkippedName {
 			return errors.New("an escaped name on an entry that is not skipped for its name")
 		}
-		if _, err := strconv.Unquote(e.Path); err != nil || len(e.Path) > 4*MaxPathBytes+2 {
-			return errors.New("an escaped name that is not a quoted string of bounded length")
+		// Invariant: an escaped name stands in a manifest in one spelling,
+		// that of receipt.EscapeName, and only for bytes that are not valid
+		// UTF-8. The order of the entries compares texts: with two spellings
+		// of one name allowed, "each name once" would not hold.
+		raw, err := receipt.UnescapeName(e.Path, true)
+		if err != nil {
+			return err
+		}
+		if len(raw) > MaxPathBytes {
+			return fmt.Errorf("an escaped name of %d bytes, more than %d: a name that long is given by its hash", len(raw), MaxPathBytes)
 		}
 	default:
+		// A name that is carried is never empty, whatever the entry is
+		// skipped for: an entry without a name names nothing.
 		if err := CheckPath(e.Path); err != nil {
-			if e.Skipped != SkippedName || !utf8.ValidString(e.Path) || len(e.Path) > MaxPathBytes || strings.ContainsRune(e.Path, 0) {
+			if e.Path == "" || e.Skipped != SkippedName || !utf8.ValidString(e.Path) || len(e.Path) > MaxPathBytes || strings.ContainsRune(e.Path, 0) {
 				return err
 			}
 		}

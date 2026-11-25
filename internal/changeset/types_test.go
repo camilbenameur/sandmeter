@@ -452,6 +452,74 @@ func TestAPlainNameAndAQuotedNameWithTheSameText(t *testing.T) {
 	}
 }
 
+// TestAnEscapedNameIsListedOnce: a string literal can spell one byte in
+// several ways, so a check that only asked "is this a quoted string" let one
+// name stand in a manifest under as many texts as it has spellings, all
+// different to the order of the entries. An escaped name has one spelling,
+// and only a name that is not valid UTF-8 is escaped at all.
+func TestAnEscapedNameIsListedOnce(t *testing.T) {
+	escaped := func(text string) ExportEntry {
+		return ExportEntry{Path: text, PathEscaped: true, Op: OpAdd, Type: TypeFile, Size: 1, Skipped: SkippedName}
+	}
+	recorded, isEscaped := receipt.EscapeName("a\xffb")
+	if !isEscaped || recorded != `"a\xffb"` {
+		t.Fatalf("EscapeName gives %q, %v", recorded, isEscaped)
+	}
+	// Three texts for the bytes 'a', 0xff, 'b'.
+	spellings := []string{`"a\377b"`, recorded, "`a\xffb`"}
+	m := goodExport()
+	m.Entries = nil
+	for _, text := range spellings {
+		m.Entries = append(m.Entries, escaped(text))
+	}
+	sort.Slice(m.Entries, func(i, j int) bool { return ExportLess(m.Entries[i], m.Entries[j]) })
+	if err := m.Validate(); !errors.Is(err, ErrManifest) {
+		t.Errorf("one name under three spellings: Validate = %v", err)
+	}
+	for _, text := range spellings {
+		m.Entries = []ExportEntry{escaped(text)}
+		err := m.Validate()
+		if text == recorded && err != nil {
+			t.Errorf("the recorded spelling %s is refused: %v", text, err)
+		}
+		if text != recorded && !errors.Is(err, ErrManifest) {
+			t.Errorf("the spelling %q of the same name: Validate = %v", text, err)
+		}
+	}
+	for name, text := range map[string]string{
+		"a name that is valid UTF-8":   `"abc"`,
+		"upper-case hexadecimal":       `"a\xFFb"`,
+		"a character left unescaped":   "\"café\\xff\"",
+		"nothing between the quotes":   `""`,
+		"a name too long to be quoted": strconv.QuoteToASCII(strings.Repeat("\xff", MaxPathBytes+1)),
+	} {
+		m.Entries = []ExportEntry{escaped(text)}
+		if err := m.Validate(); !errors.Is(err, ErrManifest) {
+			t.Errorf("an escaped entry holding %s: Validate = %v", name, err)
+		}
+	}
+	// The longest name that is carried is carried escaped too.
+	longest, _ := receipt.EscapeName(strings.Repeat("\xff", MaxPathBytes))
+	m.Entries = []ExportEntry{escaped(longest)}
+	if err := m.Validate(); err != nil {
+		t.Errorf("an escaped name of %d bytes: %v", MaxPathBytes, err)
+	}
+
+	// An entry without any name names nothing, whatever it is skipped for.
+	for _, e := range []ExportEntry{
+		{Op: OpAdd, Type: TypeFile, Size: 1, Skipped: SkippedName},
+		{Op: OpAdd, Type: TypeDir},
+		{Op: OpAdd, Type: TypeOther, Skipped: SkippedSpecial},
+		{Op: OpAdd, Type: TypeFile, Size: 1, Skipped: SkippedBudget},
+		{Op: OpDelete, Type: TypeFile},
+	} {
+		m.Entries = []ExportEntry{e}
+		if err := m.Validate(); !errors.Is(err, ErrManifest) {
+			t.Errorf("an entry without a name (skipped %q): Validate = %v", e.Skipped, err)
+		}
+	}
+}
+
 func TestExportAcceptsAnEscapedName(t *testing.T) {
 	m := goodExport()
 	// Escaped names are listed after the plain ones.

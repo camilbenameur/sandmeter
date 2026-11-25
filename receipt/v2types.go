@@ -2,6 +2,8 @@ package receipt
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -718,10 +720,11 @@ type DiffBudgetV2 struct {
 type DiffEntryV2 struct {
 	Path string `json:"path"`
 	// PathEscaped and TargetEscaped are set when the name or the link target
-	// is not valid UTF-8. The field then holds the strconv.Quote form of the
-	// raw bytes, quotes included: bytes that JSON cannot carry are spelled
-	// out instead of being replaced, so two different names never become the
-	// same text by being encoded.
+	// is not valid UTF-8. The field then holds the quoted form of the raw
+	// bytes, quotes included, in the one spelling EscapeName writes: bytes
+	// that JSON cannot carry are spelled out instead of being replaced, so
+	// two different names never become the same text by being encoded, and
+	// one name is never recorded under two texts.
 	//
 	// The text alone does not identify a name, though. A name that is valid
 	// UTF-8 can itself be spelled with quotes and backslashes, and then be,
@@ -749,12 +752,12 @@ type DiffEntryV2 struct {
 	// Empty, never null, when there is none.
 	//
 	// The names were chosen in the sandbox. One that is not valid UTF-8, or
-	// that begins with a double quote, is recorded in its strconv.Quote
-	// form, quotes included. A recorded name that begins with a double quote
-	// is therefore always a quoted one, and is read back with
-	// strconv.Unquote; any other is the name itself. Two different names
-	// never have the same recorded text. The list is sorted by that text,
-	// compared as bytes.
+	// that begins with a double quote, is recorded in its quoted form,
+	// quotes included (EscapeXattr). A recorded name that begins with a
+	// double quote is therefore always a quoted one, and is read back with
+	// UnescapeXattr; any other is the name itself. Two different names never
+	// have the same recorded text, and one name never has two. The list is
+	// sorted by that text, compared as bytes.
 	Xattrs          []string `json:"xattrs"`
 	XattrsTruncated bool     `json:"xattrs_truncated"`
 	// XattrsEscaped is true when at least one name of Xattrs is recorded in
@@ -876,21 +879,65 @@ type IntentV2 struct {
 // EscapeName returns how the name of a file is recorded in a field that has
 // an "escaped" flag beside it (DiffEntryV2.Path and Target,
 // SupersededV2.Path): the name itself and false when it is valid UTF-8, its
-// strconv.Quote form, quotes included, and true when it is not.
+// quoted form and true when it is not.
+//
+// The quoted form is a double-quoted Go string literal in printable ASCII,
+// as strconv.QuoteToASCII writes it: a byte that is not part of valid UTF-8
+// becomes \xNN in lower-case hexadecimal, a character outside ASCII \uNNNN
+// or \UNNNNNNNN, a control character its short escape or \xNN, and a double
+// quote or a backslash is backslashed. A name has exactly one such spelling.
+// It depends on the bytes of the name and on nothing else: strconv.Quote,
+// which leaves printable characters as they are, spells the same name
+// differently from one version of the Unicode tables to the next, and a
+// record written by one build would no longer be in its recorded form for
+// the next.
 func EscapeName(raw string) (text string, escaped bool) {
 	if utf8.ValidString(raw) {
 		return raw, false
 	}
-	return strconv.Quote(raw), true
+	return strconv.QuoteToASCII(raw), true
 }
 
-// UnescapeName is the inverse of EscapeName: it returns the bytes of the
-// name that was recorded as text with the given flag.
+// UnescapeName is the inverse of EscapeName, and only that: it returns the
+// bytes of the name that was recorded as text with the given flag, and an
+// error for a pair that EscapeName never returns. With the flag, the text
+// must be the quoted form, in its one spelling, of a name that is not valid
+// UTF-8. Without it, the text must be valid UTF-8.
+//
+// Invariant: one name has one recorded form. A string literal can spell a
+// byte in several ways ("\xff", "\377" and "\xFF" are one byte), and a name
+// that is valid UTF-8 can be quoted too. Were those read back, the same name
+// could stand in a list twice, under two texts, and "each name once" would
+// hold for the texts while it failed for the names.
 func UnescapeName(text string, escaped bool) (raw string, err error) {
 	if !escaped {
+		if !utf8.ValidString(text) {
+			return "", errors.New("a name that is not valid UTF-8 and is not marked as escaped")
+		}
 		return text, nil
 	}
-	return strconv.Unquote(text)
+	raw, err = unquoteCanonical(text)
+	if err != nil {
+		return "", err
+	}
+	if utf8.ValidString(raw) {
+		return "", fmt.Errorf("the escaped name %s is valid UTF-8: such a name is recorded as it is", strconv.QuoteToASCII(text))
+	}
+	return raw, nil
+}
+
+// unquoteCanonical reads back a quoted form, and refuses a text that is a
+// string literal without being the one strconv.QuoteToASCII writes for its
+// value.
+func unquoteCanonical(text string) (string, error) {
+	raw, err := strconv.Unquote(text)
+	if err != nil {
+		return "", fmt.Errorf("the escaped name %s is not a quoted string", strconv.QuoteToASCII(text))
+	}
+	if strconv.QuoteToASCII(raw) != text {
+		return "", fmt.Errorf("the escaped name %s is not in the one spelling a name is recorded in", strconv.QuoteToASCII(text))
+	}
+	return raw, nil
 }
 
 // NameLess reports whether the name recorded as (a, aEscaped) is listed
@@ -910,20 +957,35 @@ func NameLess(a string, aEscaped bool, b string, bEscaped bool) bool {
 // EscapeXattr returns how the name of an extended attribute is recorded in
 // DiffEntryV2.Xattrs, a list that has one flag for all its names: the name
 // itself and false when it is valid UTF-8 and does not begin with a double
-// quote, its strconv.Quote form and true otherwise. Quoting the names that
-// begin with a double quote is what makes the first character of a recorded
-// name say, without a flag of its own, whether it is quoted.
+// quote, its quoted form (see EscapeName) and true otherwise. Quoting the
+// names that begin with a double quote is what makes the first character of
+// a recorded name say, without a flag of its own, whether it is quoted.
 func EscapeXattr(raw string) (text string, escaped bool) {
 	if utf8.ValidString(raw) && !strings.HasPrefix(raw, `"`) {
 		return raw, false
 	}
-	return strconv.Quote(raw), true
+	return strconv.QuoteToASCII(raw), true
 }
 
-// UnescapeXattr is the inverse of EscapeXattr.
+// UnescapeXattr is the inverse of EscapeXattr, and only that: it returns an
+// error for a text that EscapeXattr never returns. A text that begins with a
+// double quote must be the quoted form, in its one spelling, of a name that
+// is not valid UTF-8 or that begins with a double quote; any other text must
+// be valid UTF-8. One attribute name has one recorded form, for the reason
+// UnescapeName gives.
 func UnescapeXattr(text string) (raw string, err error) {
 	if !strings.HasPrefix(text, `"`) {
+		if !utf8.ValidString(text) {
+			return "", errors.New("an attribute name that is not valid UTF-8 and is not quoted")
+		}
 		return text, nil
 	}
-	return strconv.Unquote(text)
+	raw, err = unquoteCanonical(text)
+	if err != nil {
+		return "", err
+	}
+	if utf8.ValidString(raw) && !strings.HasPrefix(raw, `"`) {
+		return "", fmt.Errorf("the quoted attribute name %s is recorded as it is, without quotes", strconv.QuoteToASCII(text))
+	}
+	return raw, nil
 }

@@ -340,3 +340,74 @@ func TestNamesChosenInASandbox(t *testing.T) {
 		t.Error("a quoted attribute name that is not closed was read back")
 	}
 }
+
+// TestANameHasOneRecordedForm: the quoted form of a name is one text, the
+// same from every build, and nothing else is read back as that name. A
+// string literal can spell a byte in several ways; were they all accepted,
+// one name could stand in a signed list twice.
+func TestANameHasOneRecordedForm(t *testing.T) {
+	for raw, want := range map[string]string{
+		"a\xffb":                 `"a\xffb"`,
+		"caf\u00e9 \xff":         `"caf\u00e9 \xff"`,
+		"\U0001f600\xfe":         `"\U0001f600\xfe"`,
+		"tab\t\xff":              `"tab\t\xff"`,
+		"quote\"back\\slash\xff": `"quote\"back\\slash\xff"`,
+		"\x00\x7f\xff":           `"\x00\x7f\xff"`,
+		// A replacement character that is in the name and a byte that is
+		// not UTF-8 stay two different things.
+		"\ufffd\xff":   `"\ufffd\xff"`,
+		"\xed\xa0\x80": `"\xed\xa0\x80"`,
+	} {
+		text, escaped := EscapeName(raw)
+		if !escaped || text != want {
+			t.Errorf("EscapeName(%q) = %s, %v; want %s", raw, text, escaped, want)
+		}
+		// Printable ASCII only: the text does not depend on which characters
+		// a version of Unicode calls printable.
+		for i := 0; i < len(text); i++ {
+			if text[i] < 0x20 || text[i] > 0x7e {
+				t.Errorf("EscapeName(%q) = %q holds the byte %#x", raw, text, text[i])
+			}
+		}
+		if back, err := UnescapeName(text, true); err != nil || back != raw {
+			t.Errorf("%s reads back as %q, %v; want %q", text, back, err, raw)
+		}
+	}
+
+	for name, text := range map[string]string{
+		"an octal escape":             `"a\377b"`,
+		"upper-case hexadecimal":      `"a\xFFb"`,
+		"a raw string literal":        "`a\xffb`",
+		"a character literal":         `'\xff'`,
+		"a character left unescaped":  "\"caf\u00e9 \\xff\"",
+		"an escape nothing needs":     `"\x61\xff"`,
+		"a name that is valid UTF-8":  `"abc"`,
+		"nothing between the quotes":  `""`,
+		"no quotes":                   `a\xffb`,
+		"a quote that is not closed":  `"a\xffb`,
+		"something after the literal": `"a\xffb" `,
+		"nothing at all":              ``,
+	} {
+		if raw, err := UnescapeName(text, true); err == nil {
+			t.Errorf("%s (%q) was read back as the escaped name %q", name, text, raw)
+		}
+	}
+	if raw, err := UnescapeName("a\xffb", false); err == nil {
+		t.Errorf("bytes that are not UTF-8 were read back as the plain name %q", raw)
+	}
+
+	for name, text := range map[string]string{
+		"an octal escape":           `"user.\377"`,
+		"upper-case hexadecimal":    `"user.\xFF"`,
+		"a name recorded as it is":  `"user.comment"`,
+		"a character left as it is": "\"\\\"caf\u00e9\"",
+		"bytes that are not UTF-8":  "user.\xff",
+	} {
+		if raw, err := UnescapeXattr(text); err == nil {
+			t.Errorf("%s (%q) was read back as the attribute name %q", name, text, raw)
+		}
+	}
+	if text, escaped := EscapeXattr("\"caf\u00e9"); !escaped || text != `"\"caf\u00e9"` {
+		t.Errorf("EscapeXattr of a name that begins with a quote = %s, %v", text, escaped)
+	}
+}
