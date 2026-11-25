@@ -88,6 +88,9 @@ func cmdEvalAgent(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return usageError{err}
 	}
+	if *turns < 1 {
+		return usageError{errors.New("eval-agent: -turns must be at least 1: with no turn the model is never asked and nothing is measured")}
+	}
 	if *k < 30 {
 		return usageError{errors.New("eval-agent: k must be at least 30 for the interval to say anything")}
 	}
