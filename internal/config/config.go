@@ -13,9 +13,9 @@
 // believed only if nobody but root could have written it or put another
 // file in its place: Load checks every directory from the root of the
 // filesystem down to the file, on descriptors and not on names. A file that
-// fails the check is refused and the service does not start. It is never
-// read "as far as it can be trusted", and there is no flag that skips the
-// check.
+// fails the check is refused whole, with every reason: it is never read "as
+// far as it can be trusted", and Load takes no option that skips the check.
+// A caller that gets a refusal does not start.
 //
 // # No file
 //
