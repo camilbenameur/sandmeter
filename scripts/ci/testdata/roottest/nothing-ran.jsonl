@@ -1,0 +1,5 @@
+{"Time":"2026-11-25T10:00:00Z","Action":"start","Package":"example.test/rootpkg"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Output":"testing: warning: no tests to run\n"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Output":"ok  \texample.test/rootpkg\t0.010s [no tests to run]\n"}
+{"Time":"2026-11-25T10:00:00Z","Action":"pass","Package":"example.test/rootpkg","Elapsed":0}

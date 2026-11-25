@@ -1,0 +1,24 @@
+{"Time":"2026-11-25T10:00:00Z","Action":"start","Package":"example.test/rootpkg"}
+{"Time":"2026-11-25T10:00:00Z","Action":"run","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts","Output":"=== RUN   TestMountsAndUnmounts\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"run","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts/overlay"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts/overlay","Output":"=== RUN   TestMountsAndUnmounts/overlay\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts/overlay","Output":"--- PASS: TestMountsAndUnmounts/overlay (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"pass","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts/overlay","Elapsed":0}
+{"Time":"2026-11-25T10:00:00Z","Action":"run","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts/tmpfs"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts/tmpfs","Output":"=== RUN   TestMountsAndUnmounts/tmpfs\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts/tmpfs","Output":"--- PASS: TestMountsAndUnmounts/tmpfs (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"pass","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts/tmpfs","Elapsed":0}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts","Output":"--- PASS: TestMountsAndUnmounts (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"pass","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts","Elapsed":0}
+{"Time":"2026-11-25T10:00:00Z","Action":"run","Package":"example.test/rootpkg","Test":"TestKillsTheGroup"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestKillsTheGroup","Output":"=== RUN   TestKillsTheGroup\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestKillsTheGroup","Output":"--- PASS: TestKillsTheGroup (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"pass","Package":"example.test/rootpkg","Test":"TestKillsTheGroup","Elapsed":0}
+{"Time":"2026-11-25T10:00:00Z","Action":"run","Package":"example.test/rootpkg","Test":"TestParsesAFile"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestParsesAFile","Output":"=== RUN   TestParsesAFile\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestParsesAFile","Output":"--- PASS: TestParsesAFile (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"pass","Package":"example.test/rootpkg","Test":"TestParsesAFile","Elapsed":0}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Output":"ok  \texample.test/rootpkg\t0.010s\n"}
+{"Time":"2026-11-25T10:00:00Z","Action":"pass","Package":"example.test/rootpkg","Elapsed":0}
