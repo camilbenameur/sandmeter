@@ -823,9 +823,17 @@ type RuntimeProcess struct {
 // A backend that finds a value other than the one the Spec requires does not
 // start the command: the result is StatusSetupFailed.
 type Enforcement struct {
-	// SyscallProfile is the profile that was installed, and SeccompSHA256
-	// the lower-case hexadecimal SHA-256 of the filter program; empty with
-	// policy.ProfileOff.
+	// SyscallProfile is the profile that was installed. SeccompSHA256 is the
+	// lower-case hexadecimal SHA-256 of the filter program, when the backend
+	// built that program itself and installed it.
+	//
+	// The digest is empty with policy.ProfileOff, and it is also empty on a
+	// backend that only hands the profile to an external runtime: the
+	// runtime builds a program of its own, the backend never holds its
+	// bytes, and the digest of a program that did not run is not put in its
+	// place. Like every field here it is empty, too, when the command never
+	// got that far. An empty digest says "not known": whoever requires one
+	// treats it as a failure, never as "no filter was needed".
 	SyscallProfile string
 	SeccompSHA256  string
 	// Workload is the posture of the process that became the command, read

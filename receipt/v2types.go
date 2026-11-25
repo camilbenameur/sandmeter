@@ -496,7 +496,19 @@ type EnforcementV2 struct {
 	Controls []ControlV2 `json:"controls"`
 	// SyscallProfile is the profile of the policy. SeccompSHA256 is the
 	// lower-case hexadecimal SHA-256 of the filter program that was
-	// installed, and empty with profile "off".
+	// installed for the command, when the backend built that program
+	// itself.
+	//
+	// The digest is empty whenever there is no such program to hash: with
+	// profile "off", where no filter is installed; on a backend that hands
+	// the profile to an external runtime, which builds and installs a
+	// program of its own that the service never sees (Host.Backend
+	// "gvisor"); and for a command whose sandbox could not be set up as far
+	// as the filter. Nothing stands in for it: the digest of the program
+	// the backend would have built is not recorded, since that program did
+	// not run. An empty digest means "not known", never "no filter was
+	// needed": a gate that requires a digest, or one digest in particular,
+	// fails on an empty one.
 	SyscallProfile string `json:"syscall_profile"`
 	SeccompSHA256  string `json:"seccomp_sha256"`
 	// Observed holds what was read back from the kernel for this command.
