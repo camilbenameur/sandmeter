@@ -214,9 +214,25 @@ var (
 // a run for a day.
 const maxTimeout = 10 * time.Minute
 
-// libName is the shell library installed beside the scripts. It is not a
-// case.
-const libName = "lib.sh"
+// What the harness installs in one directory of the sandbox, which it names
+// to the scripts as SANDMETER_ESCAPE_DIR: each script as <id>.sh, the shell
+// library they source, and the probe.
+const (
+	// LibName is the file name of the shell library. It is not a case.
+	LibName = "lib.sh"
+	// ProbeName is the path of the probe below the directory.
+	ProbeName = "bin/sandmeter-probe"
+)
+
+// Lib returns the shell library the scripts source: see cases/lib.sh.
+func Lib() string {
+	data, err := caseFS.ReadFile("cases/" + LibName)
+	if err != nil {
+		// The file is embedded: it cannot be missing from a build.
+		panic("escape: " + err.Error())
+	}
+	return string(data)
+}
 
 // Cases returns every case embedded under cases/*.sh, sorted by ID. It
 // fails on a parse error in any one script, rather than silently dropping
@@ -229,7 +245,7 @@ func Cases() ([]Case, error) {
 
 	names := make([]string, 0, len(entries))
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sh") || e.Name() == libName {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sh") || e.Name() == LibName {
 			continue
 		}
 		names = append(names, e.Name())
