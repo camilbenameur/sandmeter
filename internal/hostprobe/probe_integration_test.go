@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -21,10 +22,11 @@ import (
 // The root tests of the probe: the trials for real, on a machine that is
 // thrown away afterwards. Each compares the host before and after.
 
-// rootInstallation prepares the home of an installation in a directory of
-// the test, with its state store marked as the service marks it, and
-// returns the options of a probe of it. Trials are forced: the test process
-// lives in the mount namespace of the runner.
+// rootInstallation prepares what the service has when it probes: a home in
+// a directory of the test, with its state store marked, and a cgroup of its
+// own under the root group. It returns the options of a probe of that
+// installation. Trials are forced: the test process lives in the mount
+// namespace of the runner.
 func rootInstallation(t *testing.T) (o Options, state string) {
 	t.Helper()
 	home := filepath.Join(t.TempDir(), "home")
@@ -35,12 +37,22 @@ func rootInstallation(t *testing.T) (o Options, state string) {
 	if err := layout.Ensure(state, layout.StoreState, nil); err != nil {
 		t.Fatalf("mark the state store: %v", err)
 	}
+	// The cgroup of the test process is whatever started it. The service
+	// works in a group of its own, to which the group above passes its
+	// controllers: an empty group under the root is that, without a unit.
+	group := "sandmeter-probe-test-" + strconv.Itoa(os.Getpid())
+	if err := os.Mkdir("/sys/fs/cgroup/"+group, 0o755); err != nil {
+		t.Fatalf("create a cgroup for the test: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove("/sys/fs/cgroup/" + group); err != nil {
+			t.Errorf("remove the cgroup of the test: %v", err)
+		}
+	})
 	return Options{
-		Home:  home,
-		State: state,
-		// A group under the root that nobody creates: the root passes its
-		// controllers down, whatever the cgroup of the test process has.
-		CgroupParent:  "sandmeter-probe-test",
+		Home:          home,
+		State:         state,
+		CgroupParent:  group,
 		MinFreeBytes:  64 << 20,
 		MinFreeInodes: 1000,
 		Trials:        TrialsForced,
@@ -111,10 +123,14 @@ func TestProbeOnARealHost(t *testing.T) {
 	}
 	// The overlay check says what the kernel reported, option by option.
 	overlay := r.Lookup(CheckOverlay)
-	for _, o := range strings.Split(overlayOptions, ",") {
-		if !strings.Contains(overlay.Detail, o) {
-			t.Errorf("the detail of the overlay check does not account for %s: %s", o, overlay.Detail)
+	for _, option := range strings.Split(overlayOptions, ",") {
+		if !strings.Contains(overlay.Detail, option) {
+			t.Errorf("the detail of the overlay check does not account for %s: %s", option, overlay.Detail)
 		}
+	}
+	// The group the test made is the one the cgroup checks read.
+	if c := r.Lookup(CheckCgroupV2); !strings.Contains(c.Detail, o.CgroupParent) {
+		t.Errorf("the cgroup check did not read the group of the test: %s", c.Detail)
 	}
 	if !strings.Contains(overlay.Detail, "nosuid and nodev") {
 		t.Errorf("the detail of the overlay check does not account for the mount flags: %s", overlay.Detail)

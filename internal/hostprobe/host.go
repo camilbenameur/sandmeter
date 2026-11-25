@@ -188,10 +188,11 @@ const maxOutput = 64 << 10
 
 // realCommand runs a program and returns its standard output.
 //
-// Invariant: the program gets an empty environment, no standard input and
-// no descriptor of this process, and it is named by an absolute path that
-// the caller has checked. The probe runs as root in the service: what it
-// starts must not be chosen by a variable or a search path.
+// Invariant: the program gets an empty environment and no standard input,
+// and it is named by an absolute path that the caller has checked. The
+// probe runs as root in the service: what it starts must not be chosen by a
+// variable or a search path. It is handed no descriptor that this process
+// opened, since Go opens every file close-on-exec.
 func realCommand(ctx context.Context, path string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Env = []string{}
