@@ -134,13 +134,46 @@ const (
 	// FetchIDOffset and EgressIDOffset place the two service ids just above
 	// the sandbox ids: the processes that fetch images and that serve the
 	// egress proxy run as base+FetchIDOffset and base+EgressIDOffset, ids
-	// that no sandbox maps and no account of the host has.
+	// that no sandbox maps and no account of the host has. Nobody adds an
+	// offset to a base by hand: ServiceIDs does it, and refuses a base from
+	// which the sum is not an id.
 	FetchIDOffset  = IDCount
 	EgressIDOffset = IDCount + 1
 	// ReservedIDs is how many host ids an installation takes from its base:
 	// the sandbox ids and the two service ids.
 	ReservedIDs = IDCount + 2
+	// MaxID is the largest id a process can have. The value above it, the
+	// last one 32 bits hold, is not an id: the kernel reads it as "leave
+	// this id unchanged" where an id is set.
+	MaxID uint32 = 1<<32 - 2
 )
+
+// ServiceIDs checks an id base and returns the two service ids that go with
+// it: the id the image fetcher runs under and the id the egress proxy runs
+// under.
+//
+// It is the one check of an id base, for the operator file and for every
+// sandbox, and the one place where an offset is added to a base. The base
+// must be at least IDCount, so that no id of a sandbox is an id the host
+// gives its own accounts, root first of all; and all ReservedIDs ids from
+// the base, the two service ids included, must be at most MaxID.
+//
+// Invariant: no process is started under an id computed by adding to a base
+// in 32 bits. A base near the top would pass a check of the sandbox ids
+// alone, and the sum for a service id would then be the value that means
+// "leave unchanged", or wrap around to 0: the process that was to run
+// without privilege would stay root, or become it.
+func ServiceIDs(base uint32) (fetch, egress uint32, err error) {
+	const highest = uint64(MaxID) - (ReservedIDs - 1)
+	switch {
+	case base < IDCount:
+		return 0, 0, fmt.Errorf("id base %d: ids of a sandbox would be ids of the host's own accounts, root included, below %d", base, IDCount)
+	case uint64(base) > highest:
+		return 0, 0, fmt.Errorf("id base %d: the %d ids taken from a base (%d of a sandbox and the two service ids above them) do not fit under the largest id, %d; the base is %d at most",
+			base, ReservedIDs, IDCount, MaxID, highest)
+	}
+	return base + FetchIDOffset, base + EgressIDOffset, nil
+}
 
 // Home is the directory tree of the root side.
 type Home struct {

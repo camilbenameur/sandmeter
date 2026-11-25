@@ -254,7 +254,7 @@ func TestValidate(t *testing.T) {
 		"a project":                      func(s *Spec) { s.Workspace = s.Dir + "/workspace-layer" },
 		"defaults of the backend":        func(s *Spec) { s.Workdir, s.Hostname, s.Env = "", "", nil },
 		"the lowest id base":             func(s *Spec) { s.IDBase = IDCount },
-		"the highest id base":            func(s *Spec) { s.IDBase = 1<<32 - 1 - IDCount },
+		"the highest id base":            func(s *Spec) { s.IDBase = layout.MaxID - layout.ReservedIDs + 1 },
 	} {
 		s := validSpec(t)
 		mutate(&s)
@@ -298,6 +298,11 @@ func TestValidate(t *testing.T) {
 		"id base zero":            {func(s *Spec) { s.IDBase = 0 }, "id base 0"},
 		"id base of an account":   {func(s *Spec) { s.IDBase = 1000 }, "id base 1000"},
 		"id base too high":        {func(s *Spec) { s.IDBase = 1<<32 - IDCount }, "do not fit"},
+		// The sandbox's own ids fit under these two bases, and the id of the
+		// egress proxy does not: it would be the value that means "leave
+		// unchanged", or wrap around to the host's root.
+		"egress id is no id":   {func(s *Spec) { s.IDBase = 4294901758 }, "id base 4294901758"},
+		"egress id wraps to 0": {func(s *Spec) { s.IDBase = 4294901759 }, "id base 4294901759"},
 	} {
 		s := validSpec(t)
 		tc.mutate(&s)

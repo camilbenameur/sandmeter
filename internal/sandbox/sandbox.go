@@ -54,7 +54,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/netip"
 	"path/filepath"
 	"strings"
@@ -63,6 +62,7 @@ import (
 
 	"github.com/camilbenameur/sandmeter/internal/hostprobe"
 	"github.com/camilbenameur/sandmeter/internal/ids"
+	"github.com/camilbenameur/sandmeter/internal/layout"
 	"github.com/camilbenameur/sandmeter/policy"
 )
 
@@ -325,6 +325,11 @@ type Spec struct {
 	// The image layers and the workspace layer were written for this base.
 	// It is never 0, which would make root of the sandbox root of the host,
 	// and the whole range lies above the ids a host gives its own accounts.
+	//
+	// The id a backend starts the egress proxy under comes from the same
+	// base, through layout.ServiceIDs and no other way: Validate holds the
+	// base to that function's bounds, and a backend never adds an offset to
+	// a base itself.
 	IDBase uint32
 }
 
@@ -421,13 +426,12 @@ func (s Spec) Validate() error {
 	}
 
 	// Invariant: root of a sandbox is never root of the host, nor any id a
-	// host account can have. The whole range also has to exist: the kernel
-	// has no id above 2^32-2.
-	switch {
-	case s.IDBase < IDCount:
-		bad("id base %d: ids of the sandbox would be ids of the host's own accounts, root included below %d", s.IDBase, IDCount)
-	case uint64(s.IDBase)+IDCount-1 > math.MaxUint32-1:
-		bad("id base %d: the %d ids of a sandbox do not fit under the largest id", s.IDBase, IDCount)
+	// host account can have, and every id taken from the base exists: those
+	// of the sandbox and the two service ids above them, under which the
+	// backend starts the egress proxy. The check is the installation's own,
+	// so that a Spec cannot pass with a base the operator file would refuse.
+	if _, _, err := layout.ServiceIDs(s.IDBase); err != nil {
+		bad("%v", err)
 	}
 
 	if len(faults) == 0 {

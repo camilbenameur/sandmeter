@@ -90,6 +90,50 @@ func TestIDRange(t *testing.T) {
 	}
 }
 
+// TestServiceIDs: the two service ids are computed in one place, which
+// refuses a base they would not fit above. Checking the sandbox ids alone let
+// through a base whose egress id is the value that means "leave unchanged",
+// and one whose egress id wraps around to 0: the proxy would have run as
+// root.
+func TestServiceIDs(t *testing.T) {
+	const highest = 1<<32 - 2 - 65537
+	for base, want := range map[uint32][2]uint32{
+		DefaultIDBase: {DefaultIDBase + 65536, DefaultIDBase + 65537},
+		65536:         {131072, 131073},
+		100000:        {165536, 165537},
+		highest:       {1<<32 - 3, 1<<32 - 2},
+	} {
+		fetch, egress, err := ServiceIDs(base)
+		if err != nil || fetch != want[0] || egress != want[1] {
+			t.Errorf("ServiceIDs(%d) = %d, %d, %v; want %d, %d", base, fetch, egress, err, want[0], want[1])
+		}
+		if egress > MaxID || fetch <= base || egress <= fetch {
+			t.Errorf("ServiceIDs(%d) = %d, %d: not two ids above the sandbox's", base, fetch, egress)
+		}
+	}
+	for name, base := range map[string]uint32{
+		"root":                           0,
+		"an account":                     1000,
+		"the last id below a sandbox's":  65535,
+		"egress id is 'leave unchanged'": highest + 1, // 4294901758
+		"egress id wraps to root":        highest + 2, // 4294901759
+		"fetch id wraps to root":         1<<32 - 65536,
+		"the last value":                 1<<32 - 1,
+	} {
+		fetch, egress, err := ServiceIDs(base)
+		if err == nil || fetch != 0 || egress != 0 {
+			t.Errorf("%s: ServiceIDs(%d) = %d, %d, %v; want an error and no ids", name, base, fetch, egress, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), fmt.Sprint(base)) {
+			t.Errorf("%s: the error does not name the base: %v", name, err)
+		}
+	}
+	if MaxID != 1<<32-2 {
+		t.Errorf("MaxID = %d", MaxID)
+	}
+}
+
 func TestRecordFileNames(t *testing.T) {
 	if got := RecordFile(3, "command"); got != "0000000003-command.json" {
 		t.Errorf("RecordFile = %q", got)
