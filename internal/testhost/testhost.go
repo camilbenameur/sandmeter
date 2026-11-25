@@ -1026,9 +1026,13 @@ func (before Snapshot) settled(scope Scope, wait time.Duration) []string {
 // creates anything on the host, before the clean-ups it is meant to judge
 // are registered.
 //
-// The scope is the default one, extended by the state roots, the cgroup
-// parents and the binaries of the scopes given: a test names the state
-// directory and the cgroup parent it handed to what it tests.
+// The scope is the default one, extended by the scopes given: a test names
+// the state directory, the cgroup parent, the binaries and the runsc
+// directory it handed to what it tests.
+//
+// The second snapshot is taken up to two seconds late: a difference that
+// goes away by itself in that time was a teardown the kernel had not
+// finished, not something the test left.
 //
 // The whole host is compared, not the part one test touches. Two things
 // follow.
