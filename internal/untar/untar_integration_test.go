@@ -1,6 +1,6 @@
 //go:build integration
 
-package image
+package untar
 
 import (
 	"os"
@@ -21,11 +21,11 @@ func requireRoot(t *testing.T) {
 func TestIntegrationOverlayWhiteouts(t *testing.T) {
 	requireRoot(t)
 	dst, _ := sandboxDirs(t)
-	stats, err := ExtractLayer(buildTar(t,
+	stats, err := Extract(buildTar(t,
 		fileE("d/.wh.gone", "", 0o644),
 		fileE("opq/.wh..wh..opq", "", 0o644),
 		fileE("opq/f", "x", 0o644),
-	), dst, ExtractOptions{Whiteouts: WhiteoutOverlay})
+	), dst, Options{Whiteouts: WhiteoutOverlay})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestIntegrationIDShift(t *testing.T) {
 	l.hdr.Uid, l.hdr.Gid = 7, 8
 
 	const shift = 100000
-	if _, err := ExtractLayer(buildTar(t, d, f, l), dst, ExtractOptions{IDShift: shift, Whiteouts: WhiteoutRecord}); err != nil {
+	if _, err := Extract(buildTar(t, d, f, l), dst, Options{IDShift: shift, Whiteouts: WhiteoutRecord}); err != nil {
 		t.Fatal(err)
 	}
 	for p, want := range map[string][2]uint32{

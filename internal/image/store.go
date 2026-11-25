@@ -1,3 +1,8 @@
+// Package image pulls OCI/Docker images and unpacks their layers into
+// directories that can be used as overlayfs lower dirs.
+//
+// Layer tars are untrusted input: they are unpacked by package untar, which
+// never writes outside the directory it is given.
 package image
 
 import (
@@ -20,6 +25,8 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"golang.org/x/sys/unix"
+
+	"github.com/camilbenameur/sandmeter/internal/untar"
 )
 
 // Store keeps pulled images on disk.
@@ -197,11 +204,11 @@ func (s *Store) layerReady(dir string) bool {
 
 // whiteoutMode picks the mode for new extractions: real whiteouts when
 // running as root, records otherwise.
-func whiteoutMode() WhiteoutMode {
+func whiteoutMode() untar.WhiteoutMode {
 	if os.Geteuid() == 0 {
-		return WhiteoutOverlay
+		return untar.WhiteoutOverlay
 	}
-	return WhiteoutRecord
+	return untar.WhiteoutRecord
 }
 
 // reusable reports whether a cached layer matches what this process would
@@ -218,7 +225,7 @@ func (s *Store) reusable(dir string) bool {
 	if m.IDShift != s.IDShift {
 		return false
 	}
-	return m.Overlay || whiteoutMode() == WhiteoutRecord
+	return m.Overlay || whiteoutMode() == untar.WhiteoutRecord
 }
 
 func (s *Store) ensureLayer(ctx context.Context, l v1.Layer) (string, error) {
@@ -259,14 +266,14 @@ func (s *Store) ensureLayer(ctx context.Context, l v1.Layer) (string, error) {
 // is keyed by DiffID, and the registry client only verifies the compressed
 // blob against the manifest, so a hostile registry could otherwise get
 // arbitrary content cached under a well-known DiffID.
-func (s *Store) extract(l v1.Layer, dst string, diffID v1.Hash) (ExtractStats, error) {
+func (s *Store) extract(l v1.Layer, dst string, diffID v1.Hash) (untar.Stats, error) {
 	rc, err := l.Uncompressed()
 	if err != nil {
-		return ExtractStats{}, fmt.Errorf("open layer: %w", err)
+		return untar.Stats{}, fmt.Errorf("open layer: %w", err)
 	}
 	defer rc.Close()
 	h := sha256.New()
-	stats, err := ExtractLayer(io.TeeReader(rc, h), dst, ExtractOptions{IDShift: s.IDShift, Whiteouts: whiteoutMode()})
+	stats, err := untar.Extract(io.TeeReader(rc, h), dst, untar.Options{IDShift: s.IDShift, Whiteouts: whiteoutMode()})
 	if err != nil {
 		return stats, fmt.Errorf("extract layer: %w", err)
 	}
@@ -300,7 +307,7 @@ func (s *Store) lockLayer(final string) (func(), error) {
 // the marker tells readers the move finished and how the layer was built.
 // The marker lives next to the layer, not inside it, because the layer dir is
 // an overlay lower dir and must hold only image content.
-func (s *Store) install(tmp, final string, stats ExtractStats) error {
+func (s *Store) install(tmp, final string, stats untar.Stats) error {
 	unlock, err := s.lockLayer(final)
 	if err != nil {
 		return err
@@ -323,7 +330,7 @@ func (s *Store) install(tmp, final string, stats ExtractStats) error {
 	}
 	m := layerMarker{
 		IDShift:       s.IDShift,
-		Overlay:       whiteoutMode() == WhiteoutOverlay,
+		Overlay:       whiteoutMode() == untar.WhiteoutOverlay,
 		WhiteoutPaths: stats.WhiteoutPaths,
 		OpaquePaths:   stats.OpaquePaths,
 	}

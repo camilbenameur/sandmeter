@@ -1,4 +1,4 @@
-package image
+package untar
 
 import (
 	"archive/tar"
@@ -88,14 +88,14 @@ func readFile(t *testing.T, p string) string {
 
 func TestExtractBasics(t *testing.T) {
 	dst, sibling := sandboxDirs(t)
-	stats, err := ExtractLayer(buildTar(t,
+	stats, err := Extract(buildTar(t,
 		dirE("etc/", 0o755),
 		fileE("etc/hello", "hi", 0o640),
 		fileE("bin/tool", "x", 0o4755),
 		linkE("etc/abs", "/etc/passwd"),
 		linkE("etc/rel", "hello"),
 		hardE("etc/hard", "etc/hello"),
-	), dst, ExtractOptions{Whiteouts: WhiteoutRecord})
+	), dst, Options{Whiteouts: WhiteoutRecord})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestExtractRootModeIsTraversable(t *testing.T) {
 	if err := os.Chmod(dst, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ExtractLayer(buildTar(t, fileE("a", "1", 0o644)), dst, ExtractOptions{Whiteouts: WhiteoutRecord}); err != nil {
+	if _, err := Extract(buildTar(t, fileE("a", "1", 0o644)), dst, Options{Whiteouts: WhiteoutRecord}); err != nil {
 		t.Fatal(err)
 	}
 	fi, _ := os.Stat(dst)
@@ -137,14 +137,14 @@ func TestExtractRootModeIsTraversable(t *testing.T) {
 
 func TestExtractPathEscapes(t *testing.T) {
 	dst, sibling := sandboxDirs(t)
-	stats, err := ExtractLayer(buildTar(t,
+	stats, err := Extract(buildTar(t,
 		fileE("../outside/pwn", "x", 0o644),
 		fileE("a/../../outside/pwn2", "x", 0o644),
 		fileE("/abs/file", "abs", 0o644),
 		fileE("/../outside/pwn3", "x", 0o644),
 		hardE("h", "../outside/target"),
 		hardE("h2", "/../../etc/passwd"),
-	), dst, ExtractOptions{Whiteouts: WhiteoutRecord})
+	), dst, Options{Whiteouts: WhiteoutRecord})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,10 +193,10 @@ func TestExtractSymlinkParentEscape(t *testing.T) {
 			if target == "" {
 				target = sibling
 			}
-			_, err := ExtractLayer(buildTar(t,
+			_, err := Extract(buildTar(t,
 				linkE("link", target),
 				fileE("link/evil", "pwn", 0o644),
-			), dst, ExtractOptions{Whiteouts: WhiteoutRecord})
+			), dst, Options{Whiteouts: WhiteoutRecord})
 			if err == nil {
 				t.Fatal("write through escaping symlink did not fail")
 			}
@@ -210,10 +210,10 @@ func TestExtractSymlinkParentEscape(t *testing.T) {
 
 func TestExtractSymlinkDirEscape(t *testing.T) {
 	dst, sibling := sandboxDirs(t)
-	_, err := ExtractLayer(buildTar(t,
+	_, err := Extract(buildTar(t,
 		linkE("link", "../outside"),
 		dirE("link/sub", 0o755),
-	), dst, ExtractOptions{Whiteouts: WhiteoutRecord})
+	), dst, Options{Whiteouts: WhiteoutRecord})
 	if err == nil {
 		t.Fatal("mkdir through escaping symlink did not fail")
 	}
@@ -222,11 +222,11 @@ func TestExtractSymlinkDirEscape(t *testing.T) {
 
 func TestExtractInTreeSymlinkIsFollowed(t *testing.T) {
 	dst, sibling := sandboxDirs(t)
-	_, err := ExtractLayer(buildTar(t,
+	_, err := Extract(buildTar(t,
 		dirE("real", 0o755),
 		linkE("alias", "real"),
 		fileE("alias/f", "ok", 0o644),
-	), dst, ExtractOptions{Whiteouts: WhiteoutRecord})
+	), dst, Options{Whiteouts: WhiteoutRecord})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,10 +242,10 @@ func TestExtractOverwriteThroughSymlinkReplacesIt(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sibling, "victim"), []byte("safe"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := ExtractLayer(buildTar(t,
+	_, err := Extract(buildTar(t,
 		linkE("f", "../outside/victim"),
 		fileE("f", "new", 0o644),
-	), dst, ExtractOptions{Whiteouts: WhiteoutRecord})
+	), dst, Options{Whiteouts: WhiteoutRecord})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,7 @@ func TestExtractOverwriteThroughSymlinkReplacesIt(t *testing.T) {
 
 func TestExtractWhiteoutsRecorded(t *testing.T) {
 	dst, _ := sandboxDirs(t)
-	stats, err := ExtractLayer(buildTar(t,
+	stats, err := Extract(buildTar(t,
 		fileE("d/gone", "x", 0o644),
 		fileE("d/keep", "y", 0o644),
 		fileE("d/.wh.gone", "", 0o644),
@@ -267,7 +267,7 @@ func TestExtractWhiteoutsRecorded(t *testing.T) {
 		fileE("opq/.wh..wh..opq", "", 0o644),
 		fileE("opq/after", "z", 0o644),
 		fileE("x/.wh..wh.plnk", "", 0o644),
-	), dst, ExtractOptions{Whiteouts: WhiteoutRecord})
+	), dst, Options{Whiteouts: WhiteoutRecord})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,13 +301,13 @@ func TestExtractDirModesAppliedLast(t *testing.T) {
 	dst, _ := sandboxDirs(t)
 	// The read-only parent is listed after its child, and a file arrives after
 	// the read-only directory entry.
-	stats, err := ExtractLayer(buildTar(t,
+	stats, err := Extract(buildTar(t,
 		dirE("ro/", 0o555),
 		fileE("ro/inside", "x", 0o644),
 		dirE("ro/sub/", 0o500),
 		fileE("ro/sub/deep", "y", 0o644),
 		dirE("sticky/", 0o1777),
-	), dst, ExtractOptions{Whiteouts: WhiteoutRecord})
+	), dst, Options{Whiteouts: WhiteoutRecord})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,10 +341,10 @@ func TestExtractDirModesAppliedLast(t *testing.T) {
 
 func TestExtractDirAfterChildKeepsContents(t *testing.T) {
 	dst, _ := sandboxDirs(t)
-	_, err := ExtractLayer(buildTar(t,
+	_, err := Extract(buildTar(t,
 		fileE("d/f", "x", 0o644),
 		dirE("d/", 0o700),
-	), dst, ExtractOptions{Whiteouts: WhiteoutRecord})
+	), dst, Options{Whiteouts: WhiteoutRecord})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,12 +359,12 @@ func TestExtractDirAfterChildKeepsContents(t *testing.T) {
 
 func TestExtractDevicesSkipped(t *testing.T) {
 	dst, _ := sandboxDirs(t)
-	stats, err := ExtractLayer(buildTar(t,
+	stats, err := Extract(buildTar(t,
 		ent{hdr: tar.Header{Typeflag: tar.TypeChar, Name: "dev/null", Devmajor: 1, Devminor: 3, Mode: 0o666}},
 		ent{hdr: tar.Header{Typeflag: tar.TypeBlock, Name: "dev/sda", Devmajor: 8, Mode: 0o660}},
 		ent{hdr: tar.Header{Typeflag: tar.TypeFifo, Name: "run/fifo", Mode: 0o600}},
 		fileE("ok", "1", 0o644),
-	), dst, ExtractOptions{Whiteouts: WhiteoutRecord})
+	), dst, Options{Whiteouts: WhiteoutRecord})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,30 +380,30 @@ func TestExtractDevicesSkipped(t *testing.T) {
 
 func TestExtractSizeCap(t *testing.T) {
 	dst, _ := sandboxDirs(t)
-	_, err := ExtractLayer(buildTar(t,
+	_, err := Extract(buildTar(t,
 		fileE("a", strings.Repeat("x", 600), 0o644),
 		fileE("b", strings.Repeat("x", 600), 0o644),
-	), dst, ExtractOptions{Whiteouts: WhiteoutRecord, MaxBytes: 1000})
+	), dst, Options{Whiteouts: WhiteoutRecord, MaxBytes: 1000})
 	if err == nil || !strings.Contains(err.Error(), "limit") {
 		t.Fatalf("err = %v, want size limit error", err)
 	}
 	// Exactly at the cap is fine.
 	dst2, _ := sandboxDirs(t)
-	if _, err := ExtractLayer(buildTar(t, fileE("a", strings.Repeat("x", 1000), 0o644)),
-		dst2, ExtractOptions{Whiteouts: WhiteoutRecord, MaxBytes: 1000}); err != nil {
+	if _, err := Extract(buildTar(t, fileE("a", strings.Repeat("x", 1000), 0o644)),
+		dst2, Options{Whiteouts: WhiteoutRecord, MaxBytes: 1000}); err != nil {
 		t.Fatalf("at the cap: %v", err)
 	}
 }
 
 func TestExtractReplacesAcrossTypes(t *testing.T) {
 	dst, _ := sandboxDirs(t)
-	_, err := ExtractLayer(buildTar(t,
+	_, err := Extract(buildTar(t,
 		fileE("x", "file", 0o644),
 		dirE("x/", 0o755),
 		fileE("x/in", "i", 0o644),
 		linkE("y", "x"),
 		fileE("y", "now a file", 0o644),
-	), dst, ExtractOptions{Whiteouts: WhiteoutRecord})
+	), dst, Options{Whiteouts: WhiteoutRecord})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,7 +417,7 @@ func TestExtractMtime(t *testing.T) {
 	ts := time.Unix(1_600_000_000, 0)
 	e := fileE("f", "x", 0o644)
 	e.hdr.ModTime = ts
-	if _, err := ExtractLayer(buildTar(t, e), dst, ExtractOptions{Whiteouts: WhiteoutRecord}); err != nil {
+	if _, err := Extract(buildTar(t, e), dst, Options{Whiteouts: WhiteoutRecord}); err != nil {
 		t.Fatal(err)
 	}
 	fi, _ := os.Stat(filepath.Join(dst, "f"))
@@ -433,7 +433,7 @@ func TestExtractIDShiftOverflow(t *testing.T) {
 	dst, _ := sandboxDirs(t)
 	e := fileE("f", "x", 0o644)
 	e.hdr.Uid = 1 << 31
-	stats, err := ExtractLayer(buildTar(t, e), dst, ExtractOptions{IDShift: 1 << 31, Whiteouts: WhiteoutRecord})
+	stats, err := Extract(buildTar(t, e), dst, Options{IDShift: 1 << 31, Whiteouts: WhiteoutRecord})
 	// The range check runs even when chown is skipped, so a bad layer fails
 	// the same way for root and non-root callers.
 	if err == nil {
@@ -446,10 +446,10 @@ func TestExtractIDShiftOverflow(t *testing.T) {
 
 func TestExtractDirThenWhiteoutOfIt(t *testing.T) {
 	dst, _ := sandboxDirs(t)
-	_, err := ExtractLayer(buildTar(t,
+	_, err := Extract(buildTar(t,
 		dirE("a/", 0o755), dirE("a/b/", 0o700), fileE("a/b/f", "x", 0o644),
 		fileE("a/.wh.b", "", 0o644),
-	), dst, ExtractOptions{Whiteouts: WhiteoutRecord})
+	), dst, Options{Whiteouts: WhiteoutRecord})
 	if err != nil {
 		t.Fatalf("extract: %v", err)
 	}
@@ -460,9 +460,9 @@ func TestExtractDirThenWhiteoutOfIt(t *testing.T) {
 
 func TestExtractDirThenFileSameName(t *testing.T) {
 	dst, _ := sandboxDirs(t)
-	_, err := ExtractLayer(buildTar(t,
+	_, err := Extract(buildTar(t,
 		dirE("a/", 0o700), fileE("a", "x", 0o644),
-	), dst, ExtractOptions{Whiteouts: WhiteoutRecord})
+	), dst, Options{Whiteouts: WhiteoutRecord})
 	if err != nil {
 		t.Fatalf("extract: %v", err)
 	}
@@ -474,14 +474,14 @@ func TestExtractDirThenFileSameName(t *testing.T) {
 
 func TestExtractRootAndEmptyWhiteoutNames(t *testing.T) {
 	dst, sib := sandboxDirs(t)
-	st, err := ExtractLayer(buildTar(t,
+	st, err := Extract(buildTar(t,
 		fileE("a/b", "x", 0o644),
 		linkE("./", "/etc"),
 		fileE(".", "x", 0o644),
 		fileE("a/.wh.", "", 0o644),
 		fileE("a/.wh..", "", 0o644),
 		fileE("a/.wh...", "", 0o644),
-	), dst, ExtractOptions{Whiteouts: WhiteoutRecord})
+	), dst, Options{Whiteouts: WhiteoutRecord})
 	if err != nil {
 		t.Fatalf("extract: %v", err)
 	}

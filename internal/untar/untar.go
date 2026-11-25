@@ -1,10 +1,11 @@
-// Package image pulls OCI/Docker images and unpacks their layers into
-// directories that can be used as overlayfs lower dirs.
+// Package untar unpacks a tar archive that nobody vouches for into a
+// directory: the layer of an image that a registry sent, and the tree of a
+// project that a client packed.
 //
-// Layer tars are untrusted input. Every write goes through an os.Root opened
-// on the destination, so a name or a symlink inside the layer cannot make the
-// extractor touch anything outside it.
-package image
+// The archive is untrusted input. Every write goes through an os.Root opened
+// on the destination, so a name or a symlink inside the archive cannot make
+// the extractor touch anything outside it.
+package untar
 
 import (
 	"archive/tar"
@@ -35,8 +36,8 @@ const (
 	WhiteoutRecord
 )
 
-// DefaultMaxBytes caps the bytes extracted from one layer when
-// ExtractOptions.MaxBytes is zero.
+// DefaultMaxBytes caps the bytes extracted from one archive when
+// Options.MaxBytes is zero.
 const DefaultMaxBytes int64 = 8 << 30
 
 const (
@@ -51,8 +52,8 @@ const (
 // errNUL is returned for tar names that contain a NUL byte.
 var errNUL = errors.New("name contains NUL")
 
-// ExtractOptions tunes ExtractLayer.
-type ExtractOptions struct {
+// Options tunes Extract.
+type Options struct {
 	// IDShift is added to every uid and gid. It is applied only when the
 	// process runs as root; otherwise ownership is left alone.
 	IDShift uint32
@@ -63,8 +64,8 @@ type ExtractOptions struct {
 	MaxBytes int64
 }
 
-// ExtractStats counts what one extraction did.
-type ExtractStats struct {
+// Stats counts what one extraction did.
+type Stats struct {
 	Files     int
 	Dirs      int
 	Symlinks  int
@@ -95,20 +96,19 @@ type dirMeta struct {
 
 type extractor struct {
 	root     *os.Root
-	opt      ExtractOptions
+	opt      Options
 	maxBytes int64
 	isRoot   bool
-	stats    ExtractStats
+	stats    Stats
 	dirs     map[string]dirMeta
 	times    map[string]time.Time
 }
 
-// ExtractLayer unpacks the uncompressed layer tar r into the existing
-// directory dst.
-func ExtractLayer(r io.Reader, dst string, opt ExtractOptions) (ExtractStats, error) {
+// Extract unpacks the uncompressed tar r into the existing directory dst.
+func Extract(r io.Reader, dst string, opt Options) (Stats, error) {
 	root, err := os.OpenRoot(dst)
 	if err != nil {
-		return ExtractStats{}, fmt.Errorf("open layer root: %w", err)
+		return Stats{}, fmt.Errorf("open layer root: %w", err)
 	}
 	defer root.Close()
 
