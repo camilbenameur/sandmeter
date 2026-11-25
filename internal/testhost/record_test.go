@@ -45,6 +45,9 @@ func TestRecordRoundTrip(t *testing.T) {
 	// Every kind of state of a snapshot is a field of the file: a kind added
 	// to Snapshot without a name here would be compared as empty.
 	written := string(mustJSON(t, rec))
+	if got, want := len(rec.Snapshot.kinds()), reflect.TypeOf(Snapshot{}).NumField(); got != want {
+		t.Errorf("%d kinds of state are compared, and a snapshot has %d fields", got, want)
+	}
 	for i, n := 0, reflect.TypeOf(Snapshot{}).NumField(); i < n; i++ {
 		f := reflect.TypeOf(Snapshot{}).Field(i)
 		if tag := f.Tag.Get("json"); tag == "" || tag == "-" || !strings.Contains(written, `"`+tag+`":`) {

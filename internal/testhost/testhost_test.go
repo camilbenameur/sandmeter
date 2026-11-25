@@ -591,6 +591,13 @@ func TestARuntimeThatCannotAnswer(t *testing.T) {
 	if len(after.Sandboxes) != 1 || !strings.HasPrefix(after.Sandboxes[0], "! runsc list (default directory): ") {
 		t.Fatalf("Sandboxes = %q", after.Sandboxes)
 	}
+	// What could not be read is listed for whoever relies on the snapshot.
+	if got := before.Unreadable(); len(got) != 0 {
+		t.Errorf("a quiet fixture has unreadable state: %q", got)
+	}
+	if got := after.Unreadable(); len(got) != 1 || !strings.HasPrefix(got[0], "runsc sandbox: runsc list (default directory): ") {
+		t.Errorf("Unreadable = %q", got)
+	}
 	if diff := strings.Join(before.Diff(after), "\n"); !strings.Contains(diff, "+ runsc sandbox: ! runsc list") {
 		t.Errorf("Diff = %s", diff)
 	}
@@ -694,6 +701,28 @@ func TestMainStatus(t *testing.T) {
 		if (tc.message == "") != (stderr.Len() == 0) || !strings.Contains(stderr.String(), tc.message) {
 			t.Errorf("%s: stderr %q, want %q", tc.name, stderr.String(), tc.message)
 		}
+	}
+}
+
+// TestMainSaysWhereItIsBlind: a kind of state that cannot be read is the
+// same error before and after, so the comparison passes there whatever the
+// tests left. The run is not failed for it, and its log says so.
+func TestMainSaysWhereItIsBlind(t *testing.T) {
+	scope := fixture(t)
+	fakeRunsc(t, scope) // a runtime that cannot list its sandboxes
+	var stderr strings.Builder
+	code := mainRun{
+		run:     func() int { return 0 },
+		passed:  func() int64 { return 1 },
+		compare: true,
+		scope:   scope,
+		stderr:  &stderr,
+	}.do()
+	if code != 0 {
+		t.Errorf("status %d for a clean run", code)
+	}
+	if !strings.Contains(stderr.String(), "testhost: not read, so not compared: runsc sandbox: runsc list (default directory): ") {
+		t.Errorf("stderr = %q", stderr.String())
 	}
 }
 

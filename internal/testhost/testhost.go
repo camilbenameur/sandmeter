@@ -391,6 +391,11 @@ func (r mainRun) do() int {
 		}
 		defer unlock()
 		before = Take(r.scope)
+		// Root reads everything; where it could not, the comparison below
+		// is blind, and the log of the run says where.
+		for _, line := range before.Unreadable() {
+			fmt.Fprintf(r.stderr, "testhost: not read, so not compared: %s\n", line)
+		}
 	}
 	code := finish(r.run(), r.requireEnv, r.passed(), r.stderr)
 	if !r.compare {
@@ -952,35 +957,62 @@ func sandboxes(scope Scope) []string {
 	return out
 }
 
+// kind is one kind of state of a snapshot, under the name the differences
+// are reported with.
+type kind struct {
+	kind  string
+	lines []string
+}
+
+// kinds lists every kind of state of the snapshot, in the order in which
+// differences are reported.
+func (s Snapshot) kinds() []kind {
+	return []kind{
+		{"mount", s.Mounts},
+		{"host mount", s.HostMounts},
+		{"cgroup", s.Cgroups},
+		{"network link", s.Links},
+		{"network namespace", s.Netns},
+		{"loop device", s.Loops},
+		{"process", s.Processes},
+		{"state entry", s.State},
+		{"runtime entry", s.Runtime},
+		{"listening socket", s.Sockets},
+		{"runsc sandbox", s.Sandboxes},
+	}
+}
+
+// Unreadable returns what the snapshot could not read of the host, one
+// "kind: reason" line each. Such a kind of state is compared all the same,
+// as the same error before and after, which finds nothing: whoever takes a
+// snapshot for a comparison that must mean something reads this list.
+func (s Snapshot) Unreadable() []string {
+	var out []string
+	for _, k := range s.kinds() {
+		for _, line := range k.lines {
+			if reason, ok := strings.CutPrefix(line, "! "); ok {
+				out = append(out, k.kind+": "+reason)
+			}
+		}
+	}
+	return out
+}
+
 // Diff returns what differs between a snapshot taken before and one taken
 // after, one line per difference: "+ kind: line" for something that is
 // there now and was not, "- kind: line" for something that is gone. An
 // empty result means the host is as it was.
 func (before Snapshot) Diff(after Snapshot) []string {
 	var out []string
-	for _, k := range []struct {
-		kind string
-		a, b []string
-	}{
-		{"mount", before.Mounts, after.Mounts},
-		{"host mount", before.HostMounts, after.HostMounts},
-		{"cgroup", before.Cgroups, after.Cgroups},
-		{"network link", before.Links, after.Links},
-		{"network namespace", before.Netns, after.Netns},
-		{"loop device", before.Loops, after.Loops},
-		{"process", before.Processes, after.Processes},
-		{"state entry", before.State, after.State},
-		{"runtime entry", before.Runtime, after.Runtime},
-		{"listening socket", before.Sockets, after.Sockets},
-		{"runsc sandbox", before.Sandboxes, after.Sandboxes},
-	} {
+	now := after.kinds()
+	for i, k := range before.kinds() {
 		// The lists are compared as multisets: the same mount point can be
 		// mounted twice.
 		count := map[string]int{}
-		for _, line := range k.a {
+		for _, line := range k.lines {
 			count[line]--
 		}
-		for _, line := range k.b {
+		for _, line := range now[i].lines {
 			count[line]++
 		}
 		var lines []string

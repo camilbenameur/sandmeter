@@ -106,9 +106,16 @@ func snapshot(args []string, stdout, stderr io.Writer) int {
 		states = list{layout.DefaultHome + "/state"}
 	}
 	scope.StateRoots = states
-	if err := testhost.NewRecord(scope).Write(stdout); err != nil {
+	record := testhost.NewRecord(scope)
+	if err := record.Write(stdout); err != nil {
 		fmt.Fprintf(stderr, "hoststate snapshot: %v\n", err)
 		return statusFailed
+	}
+	// Not an error: a plain user cannot read everything, and what cannot be
+	// read is the same before and after. But the comparison is blind there,
+	// and the log of the job should say so.
+	for _, line := range record.Snapshot.Unreadable() {
+		fmt.Fprintf(stderr, "hoststate: not read, so not compared: %s\n", line)
 	}
 	return statusClean
 }

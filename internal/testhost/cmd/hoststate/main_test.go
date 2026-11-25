@@ -191,6 +191,26 @@ func TestDiffRefusesWhatItCannotCompare(t *testing.T) {
 	}
 }
 
+// TestSnapshotSaysWhatItCouldNotRead: a kind of state that cannot be read is
+// compared as the same error twice, which finds nothing. The log must show
+// where the comparison is blind.
+func TestSnapshotSaysWhatItCouldNotRead(t *testing.T) {
+	h := newHost(t)
+	if err := os.Remove(filepath.Join(h.proc, "1/mountinfo")); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run(append([]string{"snapshot"}, h.options()...), &stdout, &stderr); code != statusClean {
+		t.Fatalf("status %d, stderr %q", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "hoststate: not read, so not compared: host mount: ") {
+		t.Errorf("stderr = %q", stderr.String())
+	}
+	if _, err := testhost.ReadRecord(&stdout); err != nil {
+		t.Errorf("the record is not written whole: %v", err)
+	}
+}
+
 func TestUsageErrors(t *testing.T) {
 	for _, args := range [][]string{
 		nil,
