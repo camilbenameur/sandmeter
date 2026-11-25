@@ -29,6 +29,13 @@
 // takes for a store a directory that is not one: a link, a directory of
 // another user, or one that holds something sandmeter did not write.
 //
+// Several processes use a home at once: the service starts one worker for
+// each connection, and root may run a command of its own beside them. Ensure
+// therefore holds an exclusive lock on the store's directory from the moment
+// it reads the format until the directory is marked: of two first uses at
+// the same instant, one creates or upgrades the store and the other finds it
+// done.
+//
 // # The client
 //
 // The unprivileged client keeps what it fetched from the service in the
@@ -37,6 +44,7 @@
 package layout
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -45,6 +53,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -329,9 +338,10 @@ var firstLayout = map[Store][]string{
 	StoreReceipts: {"*-*.json"},
 }
 
-// formatTemp is the pattern of the temporary name under which WriteFormat
-// writes the format file before it renames it. A file of that name is what a
-// crash in the middle leaves behind.
+// formatTemp is the pattern of the temporary name under which the format
+// file is written before it is renamed. Such a file exists only while its
+// writer holds the lock of the store: one that is found by the next holder
+// of the lock is what a crash in the middle left behind.
 const formatTemp = ".format-*"
 
 // ReadFormat returns the format version of the store in dir:
@@ -340,8 +350,8 @@ const formatTemp = ".format-*"
 //   - -1 when the directory does not exist or holds nothing, which is a
 //     store nobody wrote yet. Two things count as nothing, because they are
 //     there on a store that was never used: the lost+found directory of a
-//     filesystem made for the store, and the temporary file of a WriteFormat
-//     that did not finish;
+//     filesystem made for the store, and the temporary file of a write of
+//     the format file that did not finish;
 //   - 0 when there is no format file and the directory holds what the first
 //     release of sandmeter wrote, before stores had one;
 //   - ErrUnknownContent when there is no format file and the directory holds
@@ -350,6 +360,10 @@ const formatTemp = ".format-*"
 // A format file that is not exactly one line "<store> <number>" for this
 // store is an error: a build never guesses what a directory holds. ReadFormat
 // changes nothing.
+//
+// It takes no lock, and so is for a caller that only looks: its answer can be
+// that of the instant before another process marked the store. A caller that
+// acts on the format calls Ensure, which reads it under the store's lock.
 func ReadFormat(dir string, s Store) (int, error) {
 	// O_NOFOLLOW: the file is ours to write and is never a link. A link here
 	// would mean that someone else shaped the directory.
@@ -408,10 +422,14 @@ func plural(n int, one, many string) string {
 	return strconv.Itoa(n) + " " + many
 }
 
-// WriteFormat marks dir as holding the current format of the store. The file
+// markCurrent marks dir as holding the current format of the store. The file
 // is written under a temporary name, synced and renamed, so that a crash
 // leaves either the old file or the new one.
-func WriteFormat(dir string, s Store) error {
+//
+// The caller holds the lock of the store. There is no exported way to write
+// a format file: Ensure is the only writer, so that every write, and every
+// removal of a temporary file, happens under that lock.
+func markCurrent(dir string, s Store) error {
 	tmp, err := os.CreateTemp(dir, formatTemp)
 	if err != nil {
 		return err
@@ -478,10 +496,54 @@ func WriteFormat(dir string, s Store) error {
 // Whether old content may be discarded is the owner's decision and differs
 // by store: images can be pulled again, receipts and keys are never
 // discarded.
+//
+// # The lock
+//
+// Everything after the checks of the directory itself happens under an
+// exclusive lock on that directory (flock), which Ensure takes before it
+// reads the format and holds until it returns: reading the format, calling
+// upgrade, removing a leftover temporary file and writing the format file.
+// Two processes that use a home for the first time at the same instant
+// therefore do not undo each other's work: the second waits, then finds the
+// store marked and has nothing to do. In particular upgrade runs at most
+// once for one old store, however many processes found it old.
+//
+// upgrade runs under that lock. It must not call Ensure for the same store,
+// which would wait for itself for ever, and it should be quick or say in the
+// log what it is doing: every other process that needs the store waits for
+// it. A lock the owner of a store needs for the store's content is another
+// lock, on a file inside the store.
+//
+// Ensure waits for the lock as long as it takes. EnsureContext gives up when
+// its context is done.
 func Ensure(dir string, s Store, upgrade func(found int) error) error {
-	if err := closeDir(dir); err != nil {
+	return EnsureContext(context.Background(), dir, s, upgrade)
+}
+
+// EnsureContext is Ensure with a bound on the wait for the lock of the
+// store: when ctx is done before the lock could be taken, it returns an
+// error that wraps the cause of ctx and says that another process holds the
+// store, and nothing in the store was read or changed. Once the lock is
+// taken ctx is no longer consulted: a store is never left half marked
+// because a caller went away.
+func EnsureContext(ctx context.Context, dir string, s Store, upgrade func(found int) error) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("the %s store %s was not opened: %w", s, strconv.Quote(dir), context.Cause(ctx))
+	}
+	fd, err := closeDir(dir)
+	if err != nil {
 		return err
 	}
+	// Closing the descriptor releases the lock, on every way out.
+	defer unix.Close(fd)
+	if err := lockDir(ctx, fd, dir, s); err != nil {
+		return err
+	}
+	// Invariant: from here to the return, this process is the only one that
+	// reads the format of this store in order to act on it, and the only one
+	// that creates, renames or removes a file whose name begins with
+	// ".format". What is read below is therefore still true when it is acted
+	// upon.
 	found, err := ReadFormat(dir, s)
 	if err != nil {
 		return err
@@ -506,53 +568,109 @@ func Ensure(dir string, s Store, upgrade func(found int) error) error {
 	if err := removeStaleTemps(dir); err != nil {
 		return err
 	}
-	return WriteFormat(dir, s)
+	return markCurrent(dir, s)
 }
 
 // closeDir makes sure that dir is a directory of this user that nobody else
-// can enter, creating it when it does not exist.
+// can enter, creating it when it does not exist, and returns a descriptor of
+// it for the caller to lock and to close.
 //
 // Invariant: a store is a real directory, owned by the user sandmeter runs
 // as, with no permission for the group or for others. The checks and the
 // change of mode are made on one descriptor opened without following a
 // link, so that what was checked is what was narrowed.
-func closeDir(dir string) error {
+func closeDir(dir string) (int, error) {
 	open := func() (int, error) {
 		return unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	}
 	fd, err := open()
 	if errors.Is(err, unix.ENOENT) {
 		if err := os.MkdirAll(dir, DirMode); err != nil {
-			return err
+			return -1, err
 		}
 		fd, err = open()
 	}
 	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
-		return fmt.Errorf("%s is a symbolic link or is not a directory: %w; a store is a directory of its own. Remove it, or give sandmeter another path",
+		return -1, fmt.Errorf("%s is a symbolic link or is not a directory: %w; a store is a directory of its own. Remove it, or give sandmeter another path",
 			strconv.Quote(dir), ErrUnsafeDir)
 	}
 	if err != nil {
-		return fmt.Errorf("open the store %s: %w", strconv.Quote(dir), err)
+		return -1, fmt.Errorf("open the store %s: %w", strconv.Quote(dir), err)
 	}
-	defer unix.Close(fd)
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return fmt.Errorf("stat the store %s: %w", strconv.Quote(dir), err)
+		unix.Close(fd)
+		return -1, fmt.Errorf("stat the store %s: %w", strconv.Quote(dir), err)
 	}
 	if euid := uint32(os.Geteuid()); st.Uid != euid {
-		return fmt.Errorf("%s belongs to uid %d and sandmeter runs as uid %d: %w; give it to that user with chown, or give sandmeter another path",
+		unix.Close(fd)
+		return -1, fmt.Errorf("%s belongs to uid %d and sandmeter runs as uid %d: %w; give it to that user with chown, or give sandmeter another path",
 			strconv.Quote(dir), st.Uid, euid, ErrUnsafeDir)
 	}
 	if st.Mode&0o077 != 0 {
 		if err := unix.Fchmod(fd, uint32(DirMode)); err != nil {
-			return fmt.Errorf("close the store %s, which has mode %04o, to other users: %w", strconv.Quote(dir), st.Mode&0o7777, err)
+			unix.Close(fd)
+			return -1, fmt.Errorf("close the store %s, which has mode %04o, to other users: %w", strconv.Quote(dir), st.Mode&0o7777, err)
 		}
 	}
-	return nil
+	return fd, nil
 }
 
-// removeStaleTemps removes what a WriteFormat that did not finish left in
-// dir: regular files under its temporary name, and nothing else.
+// lockWaitMax is the longest pause between two attempts to take the lock of
+// a store when the wait can be cancelled.
+const lockWaitMax = 50 * time.Millisecond
+
+// lockDir takes the exclusive lock of the store whose directory is open on
+// fd. The lock belongs to that descriptor: it is released when the
+// descriptor is closed, and by the kernel when the process dies, so that a
+// crash never leaves a store locked.
+//
+// With a context that cannot be cancelled the wait is the kernel's own. With
+// one that can, the lock is tried again and again, at short intervals, so
+// that the wait ends when the context does: a blocked flock cannot be
+// interrupted from another goroutine.
+func lockDir(ctx context.Context, fd int, dir string, s Store) error {
+	failed := func(err error) error {
+		return fmt.Errorf("lock the %s store %s: %w; a store needs a filesystem on which a directory can be locked (flock)", s, strconv.Quote(dir), err)
+	}
+	if ctx.Done() == nil {
+		for {
+			switch err := unix.Flock(fd, unix.LOCK_EX); err {
+			case nil:
+				return nil
+			case unix.EINTR:
+			default:
+				return failed(err)
+			}
+		}
+	}
+	wait := time.Millisecond
+	for {
+		switch err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err {
+		case nil:
+			return nil
+		case unix.EWOULDBLOCK, unix.EINTR:
+		default:
+			return failed(err)
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("the %s store %s is locked by another sandmeter process, which is creating or upgrading it, and the wait for it ended: %w",
+				s, strconv.Quote(dir), context.Cause(ctx))
+		case <-timer.C:
+		}
+		if wait *= 2; wait > lockWaitMax {
+			wait = lockWaitMax
+		}
+	}
+}
+
+// removeStaleTemps removes what a write of the format file that did not
+// finish left in dir: regular files under its temporary name, and nothing
+// else. The caller holds the lock of the store, so no such file belongs to a
+// write that is still going on.
 func removeStaleTemps(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {

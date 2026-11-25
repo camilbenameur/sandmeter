@@ -1,13 +1,18 @@
 package layout
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/camilbenameur/sandmeter/internal/ids"
 )
@@ -492,6 +497,173 @@ func TestEnsureClosesTheStoreItUses(t *testing.T) {
 		if !errors.Is(err, ErrUnsafeDir) || !strings.Contains(err.Error(), "belongs to uid") {
 			t.Errorf("a directory of another user: Ensure = %v, want ErrUnsafeDir", err)
 		}
+	}
+}
+
+// together runs fn in several goroutines that start at the same instant, the
+// way the workers of several connections start, and returns their errors.
+func together(callers int, fn func() error) []error {
+	errs := make([]error, callers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs[i] = fn()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	return errs
+}
+
+// TestFirstUsesAtTheSameInstant: the service starts one worker for each
+// connection, so a home is used for the first time by several processes at
+// once. Every one of them must come back with a store that is marked.
+// Without a lock, each removed the temporary file the other was about to
+// rename, and most of them failed.
+func TestFirstUsesAtTheSameInstant(t *testing.T) {
+	const callers, rounds = 8, 60
+	for round := range rounds {
+		dir := filepath.Join(t.TempDir(), "home", "images")
+		for i, err := range together(callers, func() error { return Ensure(dir, StoreImages, nil) }) {
+			if err != nil {
+				t.Fatalf("round %d: caller %d of %d: %v", round, i, callers, err)
+			}
+		}
+		if v, err := ReadFormat(dir, StoreImages); v != CurrentFormat(StoreImages) || err != nil {
+			t.Fatalf("round %d: the store reads %d, %v", round, v, err)
+		}
+		if entries, _ := os.ReadDir(dir); len(entries) != 1 || entries[0].Name() != FormatFile {
+			t.Fatalf("round %d: the store holds %v, want the format file alone", round, entries)
+		}
+	}
+}
+
+// TestAnOlderStoreIsUpgradedOnce: an owner's upgrade may discard what it is
+// given. Of several processes that find the same old store, one upgrades it;
+// the others must find it current, and never run their upgrade on a store
+// that was just marked.
+func TestAnOlderStoreIsUpgradedOnce(t *testing.T) {
+	const callers, rounds = 8, 50
+	for round := range rounds {
+		dir := t.TempDir()
+		old := filepath.Join(dir, "layers")
+		if err := os.Mkdir(old, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int32
+		upgrade := func(found int) error {
+			calls.Add(1)
+			if v, err := ReadFormat(dir, StoreImages); v != 0 || err != nil {
+				return fmt.Errorf("upgrade(%d) was called on a store that reads %d, %v", found, v, err)
+			}
+			return os.Remove(old)
+		}
+		for i, err := range together(callers, func() error { return Ensure(dir, StoreImages, upgrade) }) {
+			if err != nil {
+				t.Fatalf("round %d: caller %d: %v", round, i, err)
+			}
+		}
+		if n := calls.Load(); n != 1 {
+			t.Fatalf("round %d: upgrade ran %d times for one old store", round, n)
+		}
+	}
+}
+
+// TestEnsureWaitsForTheHolderOfTheLock plays a process that is in the middle
+// of a first use: it holds the lock of the store. Another caller waits for
+// it, for ever without a context and no longer than its context with one,
+// and changes nothing while it waits.
+func TestEnsureWaitsForTheHolderOfTheLock(t *testing.T) {
+	dir := t.TempDir()
+	holder, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err = EnsureContext(ctx, dir, StoreState, nil)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "locked by another sandmeter process") || !strings.Contains(err.Error(), dir) {
+		t.Fatalf("EnsureContext against a held lock = %v, want the deadline and the reason", err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("the store was written to while another process held its lock: %v", entries)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- Ensure(dir, StoreState, nil) }()
+	select {
+	case err := <-done:
+		t.Fatalf("Ensure returned %v while another process held the lock", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := holder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Ensure after the lock was released: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Ensure still waits after the lock was released")
+	}
+	if v, err := ReadFormat(dir, StoreState); v != CurrentFormat(StoreState) || err != nil {
+		t.Errorf("after the wait the store reads %d, %v", v, err)
+	}
+
+	// A context that can be cancelled does not get in the way of a store
+	// nobody holds, and one that is already done starts nothing.
+	free := filepath.Join(t.TempDir(), "receipts")
+	ctx, cancel = context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := EnsureContext(ctx, free, StoreReceipts, nil); err != nil {
+		t.Errorf("EnsureContext of a free store: %v", err)
+	}
+	never := filepath.Join(t.TempDir(), "keys")
+	gone, stop := context.WithCancel(context.Background())
+	stop()
+	if err := EnsureContext(gone, never, StoreKeys, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("EnsureContext with a context that is done = %v", err)
+	}
+	if _, err := os.Lstat(never); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a store was created for a caller that had gone: %v", err)
+	}
+}
+
+// TestUpgradeRunsUnderTheLock: while an owner upgrades a store, nobody else
+// gets in. The doc comment of Ensure warns the owner about the other side of
+// that: an upgrade that called Ensure for its own store would wait for
+// itself.
+func TestUpgradeRunsUnderTheLock(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "layers"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ran := false
+	err := Ensure(dir, StoreImages, func(int) error {
+		ran = true
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		if err := EnsureContext(ctx, dir, StoreImages, nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("a second Ensure during the upgrade = %v, want it to wait until its deadline", err)
+		}
+		return nil
+	})
+	if err != nil || !ran {
+		t.Fatalf("Ensure = %v, upgrade ran: %v", err, ran)
+	}
+	// The lock went with the call.
+	if err := Ensure(dir, StoreImages, nil); err != nil {
+		t.Errorf("Ensure after the upgrade: %v", err)
 	}
 }
 
