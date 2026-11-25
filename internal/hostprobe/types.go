@@ -31,9 +31,33 @@
 //
 // A report holds no path chosen by a client and nothing secret: it is sent
 // to unprivileged clients as it is.
+//
+// # Trials
+//
+// Most checks read a file, or try an operation in the probing process
+// itself. Some cannot be answered that way. Whether a sandbox can be kept
+// from creating user namespaces of its own, and whether the listener of the
+// egress proxy can be served from the host side, are known only once the
+// thing was built in new namespaces and tried there. A Go process cannot
+// move itself into new namespaces for a moment and come back: the trial
+// needs a child that was created inside them, and that child has to be a
+// program the binary can be entered as.
+//
+// The probe starts no such child and owns no way into the binary. A check
+// of that kind is marked in the table (Spec.Trial) and concerns one backend.
+// That backend supplies the function that runs the trial (Trial): it owns
+// the mechanism on trial and the entry point of the first process of a
+// sandbox, so the child of a trial is started the way a sandbox is, and what
+// is tried is what will run. Whoever runs the probe hands it the trials of
+// the backends the operator enabled (Trials), with its other options: in the
+// product that is the worker, which builds the backends.
+//
+// A check whose trial was not supplied is Unknown, which counts as no. A
+// trial that nobody ran proves nothing.
 package hostprobe
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/camilbenameur/sandmeter/policy"
@@ -99,8 +123,9 @@ const (
 	// (user.max_user_namespaces is above zero). Every sandbox is one.
 	CheckNamespaces CheckID = "namespaces"
 	// CheckUsernsLimit: a sandbox can be kept from creating user namespaces
-	// of its own, by the mechanism the native backend uses, tried here in a
-	// throwaway child. In a new user namespace, with a procfs the child
+	// of its own, by the mechanism the native backend uses, tried in a
+	// throwaway child. It is answered by a trial that the native backend
+	// supplies (see Trial). In a new user namespace, with a procfs the child
 	// mounted itself and checked to be one, the child writes 0 to
 	// user.max_user_namespaces through that procfs and reads it back; it
 	// then tries to create a user namespace, which must fail; and it tries
@@ -131,9 +156,15 @@ const (
 	// profiles use.
 	CheckSeccomp CheckID = "seccomp"
 	// CheckProxyListener: a listener created on the loopback of a sandbox's
-	// network namespace can be served from the host side, and the service ids
-	// that serve it are free. It backs the egress proxy of the native
-	// backend.
+	// network namespace can be served from the host side, which is how the
+	// egress proxy of the native backend reaches a sandbox that has no
+	// route. It is answered by a trial that the native backend supplies (see
+	// Trial): a throwaway child in a new network namespace creates the
+	// listener as the first process of a sandbox does and hands it over,
+	// and a connection made inside that namespace is accepted outside it.
+	// Nothing of the host is touched: no interface, route or rule is added
+	// to its network namespace. Whether the id the proxy runs under is free
+	// is the question of CheckIDRange, not of this check.
 	CheckProxyListener CheckID = "network.listener"
 	// CheckRunsc: the runsc binary is at an absolute path owned by root, not
 	// writable by others, and its release is at or above the minimum. It
@@ -164,6 +195,11 @@ type Spec struct {
 	// Backend is the one backend the check concerns, or empty when it
 	// concerns every backend.
 	Backend string
+	// Trial is true when the check is answered by a trial and by nothing
+	// else: the probe does not run it, it asks the trial it was given for
+	// this check (Trials.Answer). Such a check concerns one backend, which
+	// is the one that supplies the trial.
+	Trial bool
 }
 
 // Advisory reports whether nothing is ever refused because of the check.
@@ -185,13 +221,13 @@ var Checks = []Spec{
 	{ID: CheckCgroupPIDs, Title: "pids controller", Required: true, Backs: []policy.ControlID{policy.ControlPIDs}},
 	{ID: CheckCgroupCounters, Title: "peak counters"},
 	{ID: CheckNamespaces, Title: "user namespaces", Required: true, Backs: []policy.ControlID{policy.ControlNetworkNone, policy.ControlNoNestedUserns}},
-	{ID: CheckUsernsLimit, Title: "nested user namespaces can be refused", Required: true, Backs: []policy.ControlID{policy.ControlNoNestedUserns}, Backend: policy.BackendNative},
+	{ID: CheckUsernsLimit, Title: "nested user namespaces can be refused", Required: true, Backs: []policy.ControlID{policy.ControlNoNestedUserns}, Backend: policy.BackendNative, Trial: true},
 	{ID: CheckIDRange, Title: "sandbox id range is free", Required: true},
 	{ID: CheckStateSpace, Title: "free space on the state filesystem", Required: true, Backs: []policy.ControlID{policy.ControlDiskFloor}},
 	{ID: CheckOverlay, Title: "overlay on the state filesystem", Required: true, Backs: []policy.ControlID{policy.ControlReadOnlyRoot, policy.ControlWorkspace, policy.ControlSnapshot}},
 	{ID: CheckTmpfsUpper, Title: "tmpfs writable layer", Backs: []policy.ControlID{policy.ControlTmpfsUpper}},
 	{ID: CheckSeccomp, Title: "seccomp filter", Backs: []policy.ControlID{policy.ControlSyscallDefault, policy.ControlSyscallCompat}},
-	{ID: CheckProxyListener, Title: "egress proxy listener", Backs: []policy.ControlID{policy.ControlNetworkProxy}, Backend: policy.BackendNative},
+	{ID: CheckProxyListener, Title: "egress proxy listener", Backs: []policy.ControlID{policy.ControlNetworkProxy}, Backend: policy.BackendNative, Trial: true},
 	{ID: CheckRunsc, Title: "runsc binary and release", Required: true, Backend: policy.BackendGVisor},
 	{ID: CheckLSM, Title: "security modules"},
 	{ID: CheckCorePattern, Title: "core dump handler"},
@@ -219,6 +255,78 @@ type Check struct {
 	// Fix says what the operator can do when the outcome is not Yes, as one
 	// line; empty when nothing can be done or nothing needs to be.
 	Fix string `json:"fix,omitempty"`
+}
+
+// Trial answers one check of the table by trying, in a throwaway child
+// process, the mechanism the check is about. The backend the check concerns
+// supplies it: see the package comment.
+//
+// What a trial holds to:
+//
+//   - It touches nothing of the host. What it builds lives in namespaces of
+//     the child's own and goes with the child. Whichever way it ends, it
+//     leaves no process, no mount, no cgroup and no file behind.
+//   - It returns when ctx is done at the latest, with its child killed, and
+//     then answers Unknown. The probe runs it under the deadline of one
+//     check.
+//   - It answers for the check it was supplied for, with that check's
+//     identifier. Yes means that every step the check's description lists
+//     did what is expected, on this host, just now. No means that a step
+//     did not, and the detail says which. Unknown means that the trial
+//     could not be carried out (the probing process lacks a privilege it
+//     needs, the child could not be started) and the detail says why.
+type Trial func(ctx context.Context) Check
+
+// Trials holds the trials a probe was given, each under the identifier of
+// the check it answers. A backend returns the ones it supplies, and whoever
+// runs the probe hands it those of the enabled backends together. The nil
+// map holds none.
+type Trials map[CheckID]Trial
+
+// Answer returns the result of a check that the table marks as answered by
+// a trial. It is what the probe calls for such a check, and it holds what a
+// backend supplied to the one thing the probe can check for itself: the
+// result is always a well-formed answer for that check and for no other.
+//
+//   - No trial for the check: Unknown. That is the answer of a caller that
+//     has no trial to give, such as an unprivileged client that probes its
+//     own host, and of a build whose backend supplies none yet. The backend
+//     then has a problem, or the control is not enforced, as for any check
+//     that could not tell.
+//   - A trial that answers under another identifier, or with an outcome that
+//     is not one of the three: Unknown. A trial never speaks for another
+//     check.
+//   - A trial that panics: Unknown, with what it said. One backend's fault
+//     does not take the whole report down.
+//   - An identifier that the table does not mark as a trial: Unknown, and no
+//     trial is called. Supplying a function does not turn a check the probe
+//     runs itself into one a backend answers.
+func (t Trials) Answer(ctx context.Context, id CheckID) (answer Check) {
+	unknown := func(detail string) Check {
+		return Check{ID: id, Outcome: Unknown, Detail: detail}
+	}
+	spec, ok := SpecOf(id)
+	if !ok || !spec.Trial {
+		return unknown("check " + string(id) + " is not answered by a trial")
+	}
+	trial := t[id]
+	if trial == nil {
+		return unknown("no trial of it was run: the " + spec.Backend + " backend supplies the trial, and the probe was given none")
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			answer = unknown(fmt.Sprintf("the trial failed before it could answer: %v", r))
+		}
+	}()
+	got := trial(ctx)
+	if got.ID != id {
+		return unknown(fmt.Sprintf("the trial answered for check %q, not for this one", got.ID))
+	}
+	switch got.Outcome {
+	case Yes, No, Unknown:
+		return got
+	}
+	return unknown(fmt.Sprintf("the trial answered with the outcome %q", got.Outcome))
 }
 
 // Report is the result of one run of the probe: every check of Checks, once,

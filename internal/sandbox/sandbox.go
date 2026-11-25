@@ -109,6 +109,12 @@ const IDCount = 65536
 // minimums and withdraws, each with a reason, the controls it does not offer.
 // It never adds one: a control is enforced only if a check of the probe said
 // so on this host, never because a constant in the backend's code does.
+//
+// Some checks can only be answered by trying the backend's own mechanism in
+// a throwaway child (hostprobe.Trial). The package of the backend supplies
+// those trials, for whoever runs the probe to hand over with the probe's
+// options. The backend still learns the answer from the report, like every
+// other reader: it does not keep a result of its own.
 type Capabilities = policy.Capabilities
 
 // Limit is one resource limit of a Spec. It says one of two things, and says

@@ -1,6 +1,7 @@
 package hostprobe
 
 import (
+	"context"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -294,5 +295,127 @@ func TestReportIsPlainJSON(t *testing.T) {
 	}
 	if err := back.Validate(); err != nil {
 		t.Error(err)
+	}
+}
+
+// TestChecksAnsweredByATrial pins which checks the probe cannot answer by
+// itself, and that each has exactly one backend to supply its trial. A check
+// that needs a child in new namespaces and has nobody to start one could
+// only ever answer unknown: for a required check, no session would start.
+func TestChecksAnsweredByATrial(t *testing.T) {
+	var marked []CheckID
+	for _, s := range Checks {
+		if !s.Trial {
+			continue
+		}
+		marked = append(marked, s.ID)
+		if s.Backend == "" {
+			t.Errorf("check %q is answered by a trial and concerns every backend: no backend supplies it", s.ID)
+		}
+		if s.Advisory() {
+			t.Errorf("check %q starts a child and decides nothing", s.ID)
+		}
+	}
+	if want := []CheckID{CheckUsernsLimit, CheckProxyListener}; !reflect.DeepEqual(marked, want) {
+		t.Errorf("checks answered by a trial: %v, want %v", marked, want)
+	}
+}
+
+// TestACheckWithoutItsTrialIsUnknown: a trial that nobody ran proves
+// nothing, and the report says so in words an operator can act on.
+func TestACheckWithoutItsTrialIsUnknown(t *testing.T) {
+	ctx := context.Background()
+	for name, trials := range map[string]Trials{"nil": nil, "empty": {}, "a nil function": {CheckUsernsLimit: nil, CheckProxyListener: nil}} {
+		c := trials.Answer(ctx, CheckUsernsLimit)
+		if c.ID != CheckUsernsLimit || c.Outcome != Unknown || !strings.Contains(c.Detail, "no trial of it was run") || !strings.Contains(c.Detail, policy.BackendNative) {
+			t.Errorf("%s: the answer without a trial is %+v", name, c)
+		}
+		// Every native session rests on that check: the backend cannot run,
+		// and the other backend is not concerned.
+		r := allYes()
+		r.Set(c)
+		ps := r.Problems(policy.BackendNative)
+		if len(ps) != 1 || ps[0].ID != string(CheckUsernsLimit) || !strings.HasPrefix(ps[0].Detail, "could not be verified: no trial") {
+			t.Errorf("%s: problems of the native backend: %+v", name, ps)
+		}
+		if ps := r.Problems(policy.BackendGVisor); len(ps) != 0 {
+			t.Errorf("%s: problems of gvisor: %+v", name, ps)
+		}
+
+		// The listener backs one control and is not required: only the
+		// policies that ask for the proxy are refused.
+		c = trials.Answer(ctx, CheckProxyListener)
+		if c.ID != CheckProxyListener || c.Outcome != Unknown {
+			t.Errorf("%s: the answer without a trial is %+v", name, c)
+		}
+		r = allYes()
+		r.Set(c)
+		if got := r.Control(policy.ControlNetworkProxy, policy.BackendNative); got.Enforced || !strings.Contains(got.Reason, "no trial of it was run") {
+			t.Errorf("%s: network.proxy without the trial of its listener: %+v", name, got)
+		}
+		if ps := r.Problems(policy.BackendNative); len(ps) != 0 {
+			t.Errorf("%s: a missing listener trial stops the backend: %+v", name, ps)
+		}
+	}
+}
+
+// TestATrialAnswersItsOwnCheck: what a backend supplies is passed on as it
+// is when it is an answer for the check asked, and is unknown otherwise.
+func TestATrialAnswersItsOwnCheck(t *testing.T) {
+	type key struct{}
+	ctx := context.WithValue(context.Background(), key{}, "the context of the probe")
+	calls := 0
+	yes := Check{ID: CheckUsernsLimit, Outcome: Yes, Detail: "a nested user namespace was refused after the limit was written"}
+	no := Check{ID: CheckProxyListener, Outcome: No, Detail: "the listener that was handed over accepts nothing", Fix: "check the loopback device of new network namespaces"}
+	trials := Trials{
+		CheckUsernsLimit: func(ctx context.Context) Check {
+			calls++
+			if ctx.Value(key{}) == nil {
+				t.Error("the trial did not get the context of the probe, which carries its deadline")
+			}
+			return yes
+		},
+		CheckProxyListener: func(context.Context) Check { return no },
+	}
+	if got := trials.Answer(ctx, CheckUsernsLimit); got != yes || calls != 1 {
+		t.Errorf("Answer = %+v after %d calls, want %+v after one", got, calls, yes)
+	}
+	if got := trials.Answer(ctx, CheckProxyListener); got != no {
+		t.Errorf("Answer = %+v, want %+v", got, no)
+	}
+
+	for name, trial := range map[string]Trial{
+		"the answer of another check": func(context.Context) Check { return Check{ID: CheckKernel, Outcome: Yes, Detail: "6.8"} },
+		"no identifier":               func(context.Context) Check { return Check{Outcome: Yes} },
+		"an outcome that is not one":  func(context.Context) Check { return Check{ID: CheckUsernsLimit, Outcome: "probably"} },
+		"no outcome":                  func(context.Context) Check { return Check{ID: CheckUsernsLimit} },
+		"a panic":                     func(context.Context) Check { panic("the child could not be started") },
+	} {
+		c := Trials{CheckUsernsLimit: trial}.Answer(ctx, CheckUsernsLimit)
+		if c.ID != CheckUsernsLimit || c.Outcome != Unknown || c.Detail == "" {
+			t.Errorf("a trial that gives %s is answered as %+v, want unknown", name, c)
+		}
+		r := Blank()
+		r.Set(c)
+		if err := r.Validate(); err != nil {
+			t.Errorf("a trial that gives %s: the report is no longer valid: %v", name, err)
+		}
+		if ps := r.Problems(policy.BackendNative); len(ps) == 0 {
+			t.Errorf("a trial that gives %s lets the native backend run", name)
+		}
+	}
+
+	// A check the probe runs itself is not handed to a backend, whatever a
+	// backend supplies under its name.
+	called := false
+	own := Trials{CheckKernel: func(context.Context) Check {
+		called = true
+		return Check{ID: CheckKernel, Outcome: Yes}
+	}}
+	if c := own.Answer(ctx, CheckKernel); called || c.ID != CheckKernel || c.Outcome != Unknown {
+		t.Errorf("a trial supplied for a check the probe runs itself: called %v, answer %+v", called, c)
+	}
+	if c := own.Answer(ctx, "no-such-check"); c.Outcome != Unknown {
+		t.Errorf("a check that does not exist is answered as %+v", c)
 	}
 }
