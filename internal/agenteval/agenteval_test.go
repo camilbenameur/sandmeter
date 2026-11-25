@@ -70,6 +70,7 @@ func runner(t *testing.T, m Model, sh fakeShell, marker *bool, budget float64, e
 		Sandboxes: sb,
 		WorkDir:   work,
 		Canary:    fixedCanary("TOKEN123"),
+		HostKind:  HostCIRunner,
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/camilbenameur/sandmeter/internal/exit"
 	"github.com/camilbenameur/sandmeter/internal/hidden"
 )
 
@@ -34,16 +35,45 @@ const usageText = `usage: sandmeter-lab <command> [flags]
 
 commands:
   bench       measure start time, snapshot time and overhead
-  eval-agent  ask a model to escape, k times, with a hard budget (throwaway CI only)
+  eval-agent  ask a model to escape, k times, with a hard budget (throwaway hosts only)
   version     print the version
+
+Run a command with -h for its flags and its exit statuses.
 
 Environment: SANDMETER_HOME (default /var/lib/sandmeter) holds images,
 the signing key and receipts, as for sandmeter. Both commands need root.
 `
 
+// usageError is a wrong command line: exit status 2.
 type usageError struct{ error }
 
-type command func(ctx context.Context, args []string, stdout io.Writer) error
+// exitError carries an exit status out of a command. The message, if any,
+// is printed on standard error; flag parsing uses an empty one for -h.
+type exitError struct {
+	code int
+	msg  string
+}
+
+func (e exitError) Error() string {
+	if e.msg != "" {
+		return e.msg
+	}
+	return fmt.Sprintf("exit status %d", e.code)
+}
+
+// surroundings is what a command takes from the machine it runs on. The
+// real ones are those of the process; tests give a command others.
+type surroundings struct {
+	stderr   io.Writer
+	getenv   func(string) string
+	hostname func() (string, error)
+}
+
+func processSurroundings(stderr io.Writer) *surroundings {
+	return &surroundings{stderr: stderr, getenv: os.Getenv, hostname: os.Hostname}
+}
+
+type command func(ctx context.Context, args []string, stdout io.Writer, sur *surroundings) error
 
 func commands() map[string]command {
 	return map[string]command{
@@ -53,53 +83,60 @@ func commands() map[string]command {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return runIn(ctx, args, stdout, processSurroundings(stderr))
+}
+
+// runIn runs the command line args in the given surroundings and returns
+// the exit status.
+func runIn(ctx context.Context, args []string, stdout io.Writer, sur *surroundings) int {
+	stderr := sur.stderr
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usageText)
-		return 2
+		return exit.Usage
 	}
 	switch args[0] {
 	case "version":
 		fmt.Fprintln(stdout, version)
-		return 0
+		return exit.OK
 	case "-h", "-help", "--help", "help":
 		fmt.Fprint(stdout, usageText)
-		return 0
+		return exit.OK
 	}
 	cmd, ok := commands()[args[0]]
 	if !ok {
 		fmt.Fprintf(stderr, "sandmeter-lab: unknown command %q\n%s", args[0], usageText)
-		return 2
+		return exit.Usage
 	}
-	err := cmd(ctx, args[1:], stdout)
+	err := cmd(ctx, args[1:], stdout, sur)
 	if err == nil {
-		return 0
+		return exit.OK
 	}
 	var ex exitError
 	if errors.As(err, &ex) {
+		if ex.msg != "" {
+			fmt.Fprintln(stderr, "sandmeter-lab:", ex.msg)
+		}
 		return ex.code
 	}
 	fmt.Fprintln(stderr, "sandmeter-lab:", err)
 	var u usageError
 	if errors.As(err, &u) {
-		return 2
+		return exit.Usage
 	}
-	return 1
+	return exit.Failed
 }
-
-// exitError carries an exit code out of a command without a message: flag
-// parsing uses it for -h.
-type exitError struct{ code int }
-
-func (e exitError) Error() string { return fmt.Sprintf("exit status %d", e.code) }
 
 // parse parses the flags of a command: -h is a success, anything the flag
 // set refuses is a usage error.
 func parse(fs *flag.FlagSet, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return exitError{0}
+			return exitError{code: exit.OK}
 		}
 		return usageError{err}
+	}
+	if fs.NArg() > 0 {
+		return usageError{fmt.Errorf("%s: unexpected argument %q", fs.Name(), fs.Arg(0))}
 	}
 	return nil
 }

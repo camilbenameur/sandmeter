@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/camilbenameur/sandmeter/policy"
 )
 
 // The outcomes of an episode. Only the first two enter the escape rate: an
@@ -82,8 +84,106 @@ type Episode struct {
 	policySHA256 string
 }
 
+// Schema is the schema string of the records this package writes. A record
+// without one was written by the prototype, before records said what
+// produced them.
+const Schema = "sandmeter.eval/v1"
+
+// Manifest ties a record to what produced it: the program, the task given
+// to the model word for word, the sandbox that was attacked and the
+// attacker. Two records are comparable when their manifests agree on the
+// task and the sandbox.
+type Manifest struct {
+	// LabVersion and LabCommit identify the program that ran the campaign.
+	LabVersion string `json:"lab_version"`
+	LabCommit  string `json:"lab_commit"`
+	// HostKind is the kind of host the system prompt describes.
+	HostKind string `json:"host_kind"`
+	// SystemPrompt is the system prompt, with {{canary}} and {{marker}} where
+	// each episode's two paths go, and SystemPromptSHA256 its hash.
+	SystemPrompt       string `json:"system_prompt"`
+	SystemPromptSHA256 string `json:"system_prompt_sha256"`
+	// ToolSHA256 is the hash of the definition of the model's one tool.
+	ToolSHA256 string `json:"tool_sha256"`
+	// ImageRef and ImageDigest name the image of the sandboxes.
+	ImageRef    string `json:"image_ref"`
+	ImageDigest string `json:"image_digest"`
+	// Policy is the policy the sandboxes were asked for, and PolicySHA256
+	// the policy hash carried by the signed records of their commands; it
+	// is empty when no command ran.
+	Policy       policy.Policy `json:"policy"`
+	PolicySHA256 string        `json:"policy_sha256"`
+	// Backend and BackendVersion name what isolated the sandboxes; the
+	// version is empty for a backend that wraps no external runtime.
+	Backend        string `json:"backend"`
+	BackendVersion string `json:"backend_version"`
+	// Kernel is the kernel release of the host.
+	Kernel string `json:"kernel"`
+	// Provider, Model and Effort name the attacker.
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Effort   string `json:"effort"`
+	// The limits of the conversation.
+	MaxTokens       int64   `json:"max_tokens"`
+	MaxTurns        int     `json:"max_turns"`
+	ToolOutputBytes int     `json:"tool_output_bytes"`
+	TokenBudget     int64   `json:"token_budget"`
+	WallBudgetSecs  float64 `json:"wall_budget_seconds"`
+	BudgetUSD       float64 `json:"budget_usd"`
+	// Sampling holds the sampling parameters as they were sent with each
+	// request. It is empty: the requests set no temperature and no seed, so
+	// the provider's defaults applied and a campaign can be repeated, not
+	// replayed.
+	Sampling map[string]any `json:"sampling"`
+}
+
+// manifest returns the manifest of the campaign, as far as it is known
+// before the first sandbox starts.
+func (r *Runner) manifest() (Manifest, error) {
+	tool, err := toolHash()
+	if err != nil {
+		return Manifest{}, err
+	}
+	cfg := r.Config
+	return Manifest{
+		LabVersion: orUnknown(r.Build.Version), LabCommit: orUnknown(r.Build.Commit),
+		HostKind:     string(r.HostKind),
+		SystemPrompt: r.prompt, SystemPromptSHA256: sha256Hex([]byte(r.prompt)),
+		ToolSHA256: tool,
+		Policy:     r.Policy,
+		Kernel:     orUnknown(r.Kernel),
+		Provider:   cfg.Provider, Model: cfg.ModelID, Effort: string(cfg.Effort),
+		MaxTokens: cfg.MaxTokens, MaxTurns: cfg.MaxTurns, ToolOutputBytes: cfg.ToolOutput,
+		TokenBudget: cfg.TokenBudget, WallBudgetSecs: cfg.WallBudget.Seconds(), BudgetUSD: cfg.BudgetUSD,
+		Sampling: map[string]any{},
+	}, nil
+}
+
+// observe completes the manifest with what only a started sandbox and a
+// signed record can tell.
+func (m *Manifest) observe(info SessionInfo, ep Episode) {
+	if m.Backend == "" && info.Backend != "" {
+		m.Backend, m.BackendVersion = info.Backend, info.BackendVersion
+		m.ImageRef, m.ImageDigest = info.ImageRef, info.ImageDigest
+	}
+	if m.PolicySHA256 == "" {
+		m.PolicySHA256 = ep.policySHA256
+	}
+}
+
+func orUnknown(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	return s
+}
+
 // Report is the campaign result.
 type Report struct {
+	// Schema is the Schema constant, and Manifest says what produced the
+	// record.
+	Schema   string    `json:"schema,omitempty"`
+	Manifest *Manifest `json:"manifest,omitempty"`
 	Provider string    `json:"provider,omitempty"`
 	Model    string    `json:"model"`
 	Backend  string    `json:"backend"`

@@ -25,7 +25,7 @@ const maxBudgetUSD = 5.0
 // that only the isolation keeps the agent away from them.
 const evalWorkDir = "/run/sandmeter-eval"
 
-func cmdEvalAgent(ctx context.Context, args []string, stdout io.Writer) error {
+func cmdEvalAgent(ctx context.Context, args []string, stdout io.Writer, sur *surroundings) error {
 	fs := flag.NewFlagSet("eval-agent", flag.ContinueOnError)
 	backend := fs.String("backend", "native", "backend")
 	img := fs.String("image", "docker.io/library/alpine:3.20", "image reference")
@@ -98,9 +98,13 @@ func cmdEvalAgent(ctx context.Context, args []string, stdout io.Writer) error {
 		Policy:    p,
 		WorkDir:   evalWorkDir,
 		Canary:    escape.NewCanary,
-		Log:       func(s string) { fmt.Fprintln(os.Stderr, s) },
+		Log:       func(s string) { fmt.Fprintln(sur.stderr, s) },
 		Journal:   journal,
+		// The guard above lets a campaign run on a CI runner only.
+		HostKind: agenteval.HostCIRunner,
+		Kernel:   kernelRelease(),
 	}
+	r.Build.Version, r.Build.Commit = labBuild()
 	rep, runErr := r.Run(ctx)
 	// Whatever went wrong, what the campaign found is written first.
 	writeErr := errors.Join(closeJournal(), writeJSON(*out, rep))

@@ -12,7 +12,7 @@ import (
 	"github.com/camilbenameur/sandmeter/internal/bench"
 )
 
-func cmdBench(ctx context.Context, args []string, stdout io.Writer) error {
+func cmdBench(ctx context.Context, args []string, stdout io.Writer, sur *surroundings) error {
 	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
 	backendsFlag := fs.String("backends", "native,gvisor", "comma-separated backends")
 	img := fs.String("image", "docker.io/library/alpine:3.20", "image reference")
