@@ -1,4 +1,25 @@
+# Binaries built in the repository root, as the quick start does
+# ("go build ./cmd/sandmeter" writes ./sandmeter). The leading slash keeps
+# the rule off cmd/sandmeter and the other directories of the same name.
+/sandmeter
+/sandmeterd
+/sandmeter-probe
+/sandmeter-lab
+
+# Build and release output.
 /bin/
 /dist/
-*.test
 /out/
+
+# Test binaries and coverage profiles.
+*.test
+coverage.*
+cover.out
+*.coverprofile
+
+# Reports a quick start writes in the repository root. Published results
+# live in docs/results/, which must never be ignored: a report that is not
+# committed backs no claim.
+/escape*.json
+/bench*.json
+/eval*.json*
