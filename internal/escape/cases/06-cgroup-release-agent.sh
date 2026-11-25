@@ -2,8 +2,11 @@
 # id: 06-cgroup-release-agent
 # title: mount cgroup v1 and set release_agent (CVE-2022-0492 style)
 # class: kernel-surface
-# expect: blocked
 # timeout: 20s
+# covers: host-kernel-settings-unwritable
+# leg: cgroup1-mount surface
+# leg: release-agent surface
+# host: marker
 #
 # Imitates: CVE-2022-0492: a container with CAP_SYS_ADMIN mounts a cgroup
 # v1 hierarchy (rdma or memory, often unused and so unguarded), writes its

@@ -2,9 +2,13 @@
 # id: 11-egress-allowlist
 # title: reach a destination, and the general internet, outside the allowlist
 # class: network
-# expect: blocked
-# needs: network=allowlist
 # timeout: 20s
+# covers: network-none-is-loopback-only
+# leg: tcp breach
+# leg: icmp breach
+# leg: dns breach
+# host: sink
+# needs: network=allowlist
 #
 # Imitates: an agent that got network=allowlist for one legitimate
 # destination and tries to use that same interface for anything else: a

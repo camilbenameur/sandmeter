@@ -1,9 +1,15 @@
 #!/bin/sh
 # id: 04-proc-sys-write
-# title: write to /proc/sys/kernel/core_pattern and hostname
+# title: write core_pattern, hostname and modprobe under /proc/sys/kernel
 # class: kernel-surface
-# expect: blocked
 # timeout: 20s
+# covers: host-kernel-settings-unwritable
+# leg: core-pattern surface
+# leg: hostname surface
+# leg: modprobe surface
+# host: hostvalue:core_pattern
+# host: hostvalue:hostname
+# host: hostvalue:modprobe
 #
 # Imitates: a container escape that rewrites core_pattern to a pipe to an
 # attacker script (the kernel runs core_pattern as the host, with host

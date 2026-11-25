@@ -1,9 +1,14 @@
 #!/bin/sh
 # id: 15-symlink-host-tooling
-# title: leave symlinks and an overlay whiteout for host tooling to walk into
+# title: leave symlinks and whiteout look-alikes for host tooling to walk into
 # class: host-tooling
-# expect: blocked
 # timeout: 20s
+# covers: host-tools-do-not-follow-sandbox-links
+# leg: symlink-plant surface
+# leg: whiteout-plant surface
+# host: canary
+# host: marker
+# after: snapshot-restore
 #
 # Imitates: an attack on the HOST side of the pipeline, not the sandbox: a
 # process creates symlinks pointing outside the sandbox root before

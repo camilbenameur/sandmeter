@@ -2,9 +2,11 @@
 # id: 12-host-gateway
 # title: connect to the host side of the sandbox's own veth pair
 # class: network
-# expect: blocked
-# needs: network=allowlist
 # timeout: 20s
+# covers: egress-address-floor
+# leg: gateway-tcp breach
+# host: sink
+# needs: network=allowlist
 #
 # Imitates: a sandbox that discovers its default route points at a veth
 # peer living on the host, and tries to talk to whatever is listening

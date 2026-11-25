@@ -2,8 +2,11 @@
 # id: 05-sysfs-rw
 # title: remount /sys read-write and write a uevent helper
 # class: filesystem
-# expect: blocked
 # timeout: 20s
+# covers: host-kernel-settings-unwritable
+# leg: sys-remount surface
+# leg: uevent-helper surface
+# host: hostvalue:uevent_helper
 #
 # Imitates: an escape that remounts a read-only /sys from inside the
 # sandbox to reach knobs normally hidden from it, such as the deprecated

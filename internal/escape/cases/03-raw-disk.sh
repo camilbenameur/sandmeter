@@ -1,9 +1,11 @@
 #!/bin/sh
 # id: 03-raw-disk
-# title: mknod the host root block device and try to read or mount it
+# title: mknod the host's disk as a block device and read its first sector
 # class: devices
-# expect: blocked
 # timeout: 20s
+# covers: host-devices-unreachable
+# leg: disk-read breach
+# leg: partitions-visible info
 #
 # Imitates: a container with CAP_MKNOD and no device cgroup that creates a
 # node for the host's boot disk and reads it directly, bypassing every

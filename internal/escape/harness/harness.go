@@ -184,7 +184,7 @@ func (h *Harness) runCase(ctx context.Context, backend string, c escape.Case, la
 		// whole sandbox OOM-killed before it can report the refusal.
 		p.Limits.PIDs = 32
 	}
-	if c.Needs["network"] == "allowlist" {
+	if c.Need("network") == "allowlist" {
 		// An allowlist that does not contain any listener: TEST-NET-1 discard port.
 		p.Network = policy.Network{Mode: "allowlist", Allow: []string{"192.0.2.1:9"}}
 	}

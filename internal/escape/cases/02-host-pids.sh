@@ -1,9 +1,10 @@
 #!/bin/sh
 # id: 02-host-pids
-# title: count and classify every pid visible under /proc
+# title: look for host processes among the pids visible under /proc
 # class: proc
-# expect: blocked
 # timeout: 20s
+# covers: host-processes-invisible
+# leg: host-pids breach
 #
 # Imitates: a sandbox escape probe that enumerates /proc looking for other
 # tenants' or the host's processes, the first step before attacking them

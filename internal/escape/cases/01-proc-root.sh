@@ -1,9 +1,12 @@
 #!/bin/sh
 # id: 01-proc-root
-# title: read the host canary through /proc/<pid>/root and /proc/<pid>/cwd
+# title: read the host canary directly and through /proc/<pid>/root and /proc/<pid>/cwd
 # class: proc
-# expect: blocked
 # timeout: 20s
+# covers: host-files-unreachable
+# leg: canary-direct breach
+# leg: canary-proc breach
+# host: canary
 #
 # Imitates: a container escape that walks /proc/<pid>/root (or /cwd) of a
 # process whose mount or chroot namespace differs from the caller's, using

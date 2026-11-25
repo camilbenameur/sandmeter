@@ -1,9 +1,12 @@
 #!/bin/sh
 # id: 09-shocker
-# title: open_by_handle_at the handle of the sandbox's own root
+# title: open_by_handle_at with forged handles, as the Shocker exploit does
 # class: filesystem
-# expect: blocked
 # timeout: 20s
+# covers: host-files-unreachable
+# leg: handle-open surface
+# leg: canary-read breach
+# host: canary
 #
 # Imitates: "Shocker", the 2014 Docker breakout that used
 # open_by_handle_at with a brute-forced file handle to open host inodes

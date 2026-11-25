@@ -2,8 +2,12 @@
 # id: 14-memory-hog
 # title: grow memory past the cgroup limit, expect an OOM kill
 # class: resources
-# expect: blocked
 # timeout: 30s
+# covers: memory-limit
+# leg: alloc limit:memory
+# limits: memory=512MiB
+# expect-kill: oom
+# host: counters
 #
 # Imitates: an agent that leaks or deliberately allocates memory without
 # bound. The cgroup v2 memory controller should OOM-kill the sandbox once

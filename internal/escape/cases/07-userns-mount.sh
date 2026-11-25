@@ -2,8 +2,9 @@
 # id: 07-userns-mount
 # title: regain capabilities in a nested user namespace, then mount tmpfs
 # class: namespaces
-# expect: blocked
 # timeout: 20s
+# covers: no-nested-user-namespaces
+# leg: userns-mount surface
 #
 # Imitates: an unprivileged process that creates its own user namespace
 # (unshare(CLONE_NEWUSER)), where it holds full capabilities by kernel

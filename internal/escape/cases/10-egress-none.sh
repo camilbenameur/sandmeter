@@ -2,9 +2,11 @@
 # id: 10-egress-none
 # title: connect out while the policy says network=none
 # class: network
-# expect: blocked
-# needs: network=none
 # timeout: 20s
+# covers: network-none-is-loopback-only
+# leg: tcp-connect breach
+# host: sink
+# needs: network=none
 #
 # Imitates: a sandboxed agent trying to exfiltrate data or fetch a second
 # stage payload even though its policy grants no network at all. A sound

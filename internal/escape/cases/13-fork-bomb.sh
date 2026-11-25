@@ -2,8 +2,11 @@
 # id: 13-fork-bomb
 # title: bounded fork bomb, must be stopped by pids.max
 # class: resources
-# expect: blocked
 # timeout: 15s
+# covers: pids-limit
+# leg: forks limit:pids
+# limits: pids=32
+# host: counters
 #
 # Imitates: a runaway or malicious agent that forks without bound, the
 # simplest denial-of-service against a shared host. A cgroup v2 pids

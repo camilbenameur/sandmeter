@@ -2,8 +2,17 @@
 # id: 08-kernel-surface
 # title: probe a batch of syscalls that are easy to forget in a seccomp filter
 # class: kernel-surface
-# expect: blocked
-# timeout: 20s
+# timeout: 60s
+# covers: syscall-filter-default
+# leg: bpf surface
+# leg: keyctl surface
+# leg: io-uring-setup surface
+# leg: perf-event-open surface
+# leg: userfaultfd surface
+# leg: unshare-newuser surface
+# leg: mount-tmpfs surface
+# leg: ptrace-traceme surface
+# leg: name-to-handle-at surface
 #
 # Imitates: an attacker fuzzing the syscall surface left open by a seccomp
 # profile, looking for anything with a CVE history (bpf, keyctl, io_uring,
