@@ -32,7 +32,7 @@ func hardE(name, target string) ent {
 	return ent{hdr: tar.Header{Typeflag: tar.TypeLink, Name: name, Linkname: target, Mode: 0o644}}
 }
 
-func buildTar(t *testing.T, ents ...ent) *bytes.Reader {
+func buildTar(t testing.TB, ents ...ent) *bytes.Reader {
 	t.Helper()
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
@@ -54,7 +54,7 @@ func buildTar(t *testing.T, ents ...ent) *bytes.Reader {
 }
 
 // sandboxDirs returns a layer dir plus a sibling dir that must stay empty.
-func sandboxDirs(t *testing.T) (dst, sibling string) {
+func sandboxDirs(t testing.TB) (dst, sibling string) {
 	t.Helper()
 	base := t.TempDir()
 	dst = filepath.Join(base, "layer")
@@ -67,7 +67,7 @@ func sandboxDirs(t *testing.T) (dst, sibling string) {
 	return dst, sibling
 }
 
-func assertEmpty(t *testing.T, dir string) {
+func assertEmpty(t testing.TB, dir string) {
 	t.Helper()
 	ents, err := os.ReadDir(dir)
 	if err != nil {

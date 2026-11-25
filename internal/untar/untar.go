@@ -35,6 +35,15 @@
 // setuid and setgid bits. Directories that the archive does not list but
 // needs belong to root of the sandbox, with mode 0755, whatever the umask
 // of the process.
+//
+// # Two kinds of archive
+//
+// The zero Options extract the layer of an image: the ids and the modes of
+// the archive are kept, within the limits above, and names that start with
+// ".wh." are whiteouts. The tree of a project is extracted with the options
+// that take all of that away: Squash, a ModeMask of 0777, WhiteoutLiteral,
+// and the three refusals. Replace applies an archive of changes to a tree
+// that an earlier extraction left.
 package untar
 
 import (
@@ -74,6 +83,12 @@ const (
 	// stats. It works without privileges and is meant for tests and callers
 	// that apply the deletions another way.
 	WhiteoutRecord
+	// WhiteoutRefuse makes a whiteout an error (ErrRefused): the archive is
+	// not a layer and has no business deleting anything.
+	WhiteoutRefuse
+	// WhiteoutLiteral gives a name that starts with ".wh." no meaning: it is
+	// an ordinary entry. The tree of a project may hold such a file.
+	WhiteoutLiteral
 )
 
 // The caps that apply when the matching field of Options is zero.
@@ -128,6 +143,10 @@ const (
 // ErrLimit is the error of an archive that goes over one of the caps,
 // wrapped with the cap and its value.
 var ErrLimit = errors.New("limit exceeded")
+
+// ErrRefused is the error of an archive that holds something the options
+// refuse: a hard link, a sparse entry, a special file, a whiteout.
+var ErrRefused = errors.New("refused by the options of this extraction")
 
 // errNUL is returned for tar names that contain a NUL byte.
 var errNUL = errors.New("name contains NUL")
@@ -217,8 +236,35 @@ type Options struct {
 	// smaller range) and the entry loses setuid and setgid. Zero means
 	// DefaultIDRange.
 	IDRange uint32
+	// Squash gives everything one owner, root of the sandbox (IDShift as
+	// uid and as gid), whatever the archive says: the ids of a project are
+	// those of the machine it was packed on and mean nothing here.
+	Squash bool
+	// ModeMask selects the bits of a mode that an entry may have: 0777
+	// leaves no setuid, setgid or sticky bit. Zero means all twelve bits,
+	// 07777.
+	ModeMask uint32
 	// Whiteouts selects how whiteouts are materialized.
 	Whiteouts WhiteoutMode
+	// Replace says that the destination already holds a tree and that the
+	// archive is a set of changes to it. In every mode an entry replaces
+	// what stands under its name, and a file is always a new one, never a
+	// write into an existing one. With Replace, a file or a link that
+	// stands where an entry needs a directory is replaced by one as well;
+	// without it that is an error, since nothing in a single well-formed
+	// archive puts a file above another entry.
+	Replace bool
+	// RefuseHardlinks, RefuseSparse and RefuseSpecial make an error
+	// (ErrRefused) of a hard link, of an entry stored as a sparse file, and
+	// of a device or a FIFO, which are otherwise extracted, expanded and
+	// skipped. A caller that wants nothing left out at all also checks
+	// Stats.SkippedTotal.
+	RefuseHardlinks bool
+	RefuseSparse    bool
+	RefuseSpecial   bool
+	// Sync makes Extract call syncfs(2) on the destination once everything
+	// is written, so that a caller may then record the tree as complete.
+	Sync bool
 	// MaxBytes caps the total size of regular file content. Zero means
 	// DefaultMaxBytes.
 	MaxBytes int64
@@ -334,6 +380,7 @@ type extractor struct {
 	maxName  int
 	maxPath  int
 	idRange  uint64
+	mask     uint32
 	isRoot   bool
 	stats    Stats
 	// cur is the directory of the entry at hand, kept open while the
@@ -434,6 +481,18 @@ func extract(ctx context.Context, r io.Reader, dst string, opt Options, maxKept 
 	if uint64(opt.IDShift)+e.idRange > 1<<32-1 {
 		return Stats{}, fmt.Errorf("an id shift of %d leaves no room for %d ids below 2^32-1", opt.IDShift, e.idRange)
 	}
+	e.mask = opt.ModeMask
+	if e.mask == 0 {
+		e.mask = allModeBits
+	}
+	if e.mask&^allModeBits != 0 {
+		return Stats{}, fmt.Errorf("a mode mask of %#o holds bits that are not mode bits", opt.ModeMask)
+	}
+	switch opt.Whiteouts {
+	case WhiteoutOverlay, WhiteoutRecord, WhiteoutRefuse, WhiteoutLiteral:
+	default:
+		return Stats{}, fmt.Errorf("unknown whiteout mode %d", opt.Whiteouts)
+	}
 	if opt.OnEntry != nil {
 		e.hash = sha256.New()
 	}
@@ -482,7 +541,25 @@ func extract(ctx context.Context, r io.Reader, dst string, opt Options, maxKept 
 	if err := e.finish(); err != nil {
 		return e.stats, err
 	}
+	if opt.Sync {
+		if err := e.sync(); err != nil {
+			return e.stats, err
+		}
+	}
 	return e.stats, nil
+}
+
+// sync writes the filesystem of the destination to disk.
+func (e *extractor) sync() error {
+	f, err := e.root.Open(".")
+	if err != nil {
+		return fmt.Errorf("sync the destination: %w", err)
+	}
+	defer f.Close()
+	if err := unix.Syncfs(int(f.Fd())); err != nil {
+		return fmt.Errorf("sync the destination: %w", err)
+	}
+	return nil
 }
 
 // count charges one entry to the cap.
@@ -635,7 +712,10 @@ func (e *extractor) entry(hdr *tar.Header, body io.Reader) error {
 	}
 
 	base := path.Base(name)
-	if strings.HasPrefix(base, whiteoutPrefix) {
+	if strings.HasPrefix(base, whiteoutPrefix) && e.opt.Whiteouts != WhiteoutLiteral {
+		if e.opt.Whiteouts == WhiteoutRefuse {
+			return fmt.Errorf("a whiteout: %w", ErrRefused)
+		}
 		switch {
 		case base == opaqueMarker:
 			// The marker stands for the directory it is in.
@@ -664,8 +744,19 @@ func (e *extractor) entry(hdr *tar.Header, body io.Reader) error {
 	// Sorted out before anything is created for the entry: an entry that is
 	// skipped leaves no directory behind.
 	switch hdr.Typeflag {
-	case tar.TypeDir, tar.TypeReg, tar.TypeCont, tar.TypeGNUSparse, tar.TypeSymlink, tar.TypeLink:
+	case tar.TypeDir, tar.TypeSymlink:
+	case tar.TypeReg, tar.TypeCont, tar.TypeGNUSparse:
+		if e.opt.RefuseSparse && isSparse(hdr) {
+			return fmt.Errorf("a sparse entry: %w", ErrRefused)
+		}
+	case tar.TypeLink:
+		if e.opt.RefuseHardlinks {
+			return fmt.Errorf("a hard link: %w", ErrRefused)
+		}
 	case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
+		if e.opt.RefuseSpecial {
+			return fmt.Errorf("a device or a FIFO: %w", ErrRefused)
+		}
 		e.skip(name, SkipSpecial)
 		return nil
 	default:
@@ -834,6 +925,16 @@ func (e *extractor) step(at, name string) (string, error) {
 				return "", err
 			}
 			at = p
+		case e.opt.Replace:
+			// A change set that puts something under a name that used to
+			// be a file: the file goes.
+			if err := e.remove(e.root, p, p); err != nil {
+				return "", err
+			}
+			if err := e.implicit(p); err != nil {
+				return "", err
+			}
+			at = p
 		default:
 			return "", fmt.Errorf("%s is not a directory", quote(p))
 		}
@@ -896,7 +997,10 @@ func (e *extractor) owner(hdr *tar.Header) (uid, gid, mode uint32, err error) {
 	if hdr.Uid < 0 || hdr.Gid < 0 {
 		return 0, 0, 0, fmt.Errorf("negative uid or gid %d/%d", hdr.Uid, hdr.Gid)
 	}
-	mode = uint32(hdr.Mode) & allModeBits
+	mode = uint32(hdr.Mode) & e.mask
+	if e.opt.Squash {
+		return e.opt.IDShift, e.opt.IDShift, mode, nil
+	}
 	nobody := min(uint64(Nobody), e.idRange-1)
 	u, g := uint64(hdr.Uid), uint64(hdr.Gid)
 	if u >= e.idRange || g >= e.idRange {
