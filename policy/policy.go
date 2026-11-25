@@ -191,7 +191,7 @@ func Within(p Policy, c Ceiling) Violations {
 // When the Violations are not empty the Normal is the zero Normal and the
 // Unapplied list is nil.
 func Resolve(p Policy, c Ceiling, caps Capabilities) (Normal, []Unapplied, Violations) {
-	return resolve(p, c, caps)
+	return resolve(Default(), p, c, caps)
 }
 
 // Hash returns the hash of the ceiling that a receipt records: the lower-case

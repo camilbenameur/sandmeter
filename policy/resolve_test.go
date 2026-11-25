@@ -368,6 +368,60 @@ limits.pids: 1 tasks is under 2 tasks, the smallest value the native backend can
 	}
 }
 
+// TestEveryDefaultIsLoweredToTheCeiling resolves an empty policy against a
+// default policy that is wide in every key, which today's is not: whatever
+// the defaults become, a key that a file leaves out never gets more than
+// the ceiling grants.
+func TestEveryDefaultIsLoweredToTheCeiling(t *testing.T) {
+	wide := Policy{
+		Version:    Version2,
+		Limits:     Limits{CPU: NoLimit(), Memory: "8GiB", PIDs: Num(4096), Wall: "1h", Disk: "4GiB"},
+		Storage:    Storage{Upper: UpperTmpfs},
+		Network:    Network{Mode: NetworkProxy, Allow: []string{"a.example.org", "b.example.org"}},
+		Filesystem: Filesystem{ReadOnlyRoot: boolp(false)},
+		Syscalls:   Syscalls{Profile: ProfileOff},
+	}
+	for _, tc := range []struct {
+		name    string
+		ceiling Ceiling
+		want    string
+	}{
+		{
+			"the built-in ceiling", BuiltinCeiling(),
+			`{"version":2,"limits":{"cpu_millis":1000,"memory_bytes":536870912,"pids":256,"wall_ns":60000000000,"disk_bytes":536870912},"storage":{"upper":"tmpfs"},"network":{"mode":"none","allow":[]},"filesystem":{"read_only_root":false},"syscalls":{"profile":"compat"},`,
+		},
+		{
+			"a strict ceiling",
+			Ceiling{
+				Storage:    Storage{Upper: UpperDisk},
+				Network:    Network{Mode: NetworkProxy, Allow: []string{"a.example.org"}},
+				Filesystem: Filesystem{ReadOnlyRoot: boolp(true)},
+				Syscalls:   Syscalls{Profile: ProfileDefault},
+			},
+			// One of the two default destinations is not granted: the
+			// default network is not applied in part.
+			`{"version":2,"limits":{"cpu_millis":1000,"memory_bytes":536870912,"pids":256,"wall_ns":60000000000,"disk_bytes":null},"storage":{"upper":"disk"},"network":{"mode":"none","allow":[]},"filesystem":{"read_only_root":true},"syscalls":{"profile":"default"},`,
+		},
+		{
+			"a ceiling that grants it all", wideCeiling(),
+			`{"version":2,"limits":{"cpu_millis":null,"memory_bytes":8589934592,"pids":4096,"wall_ns":3600000000000,"disk_bytes":4294967296},"storage":{"upper":"tmpfs"},"network":{"mode":"proxy","allow":["a.example.org:443","b.example.org:443"]},"filesystem":{"read_only_root":false},"syscalls":{"profile":"off"},`,
+		},
+	} {
+		n, unapplied, vs := resolve(wide, Policy{}, tc.ceiling, enforcingAll())
+		if len(vs) != 0 || len(unapplied) != 0 {
+			t.Errorf("%s: %v\n%s", tc.name, unapplied, vs)
+			continue
+		}
+		if got := canonical(t, n); !strings.HasPrefix(got, tc.want) {
+			t.Errorf("%s: in force\n %s\nwant\n %s", tc.name, got, tc.want)
+		}
+		checkUnderCeiling(t, n, tc.ceiling)
+		if again := Within(policyOf(n), tc.ceiling); len(again) != 0 {
+			t.Errorf("%s: the policy in force is not within the ceiling:\n%s", tc.name, again)
+		}
+	}
+}
+
 func TestBackendThatCannotRunRefusesEveryPolicy(t *testing.T) {
 	caps := enforcingAll()
 	caps.Problems = []Problem{

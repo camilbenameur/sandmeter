@@ -71,8 +71,10 @@ func within(p Policy, c Ceiling) (v values, b bounds, vs Violations, ok bool) {
 	return v, b, inSchemaOrder(vs), true
 }
 
-// resolve is Resolve.
-func resolve(p Policy, c Ceiling, caps Capabilities) (Normal, []Unapplied, Violations) {
+// resolve is Resolve, with the default policy as an argument: what a key
+// that p leaves out takes is read from defaults, never written here a
+// second time.
+func resolve(defaults, p Policy, c Ceiling, caps Capabilities) (Normal, []Unapplied, Violations) {
 	v, b, vs, comparable := within(p, c)
 
 	// A backend that cannot run refuses every policy, with its problems as
@@ -92,14 +94,16 @@ func resolve(p Policy, c Ceiling, caps Capabilities) (Normal, []Unapplied, Viola
 	}
 
 	// What the file leaves out takes the built-in default, lowered to the
-	// ceiling where the default is above it.
-	def, _ := Default().read()
+	// ceiling where the default is above it. For the keys that are not
+	// limits, "lowered" is: the layer on disk, the closed network, the
+	// read-only root and the ceiling's weakest profile.
+	def, _ := defaults.read()
 	n := Normal{
 		Version:    Version2,
 		Storage:    Storage{Upper: UpperDisk},
 		Network:    NormalNetwork{Mode: NetworkNone, Allow: []Dest{}},
 		Filesystem: NormalFilesystem{ReadOnlyRoot: true},
-		Syscalls:   Syscalls{Profile: ProfileDefault},
+		Syscalls:   Syscalls{Profile: v.profile},
 		Process: NormalProcess{
 			Env:     make(map[string]string, len(p.Process.Env)),
 			EnvPass: []string{},
@@ -108,17 +112,32 @@ func resolve(p Policy, c Ceiling, caps Capabilities) (Normal, []Unapplied, Viola
 		Workspace:          NormalWorkspace{Exclude: append([]string{}, p.Workspace.Exclude...)},
 		DefaultsNotApplied: []string{},
 	}
-	if v.upper != "" {
+	switch {
+	case v.upper != "":
 		n.Storage.Upper = v.upper
+	case def.upper == UpperTmpfs && b.tmpfs:
+		n.Storage.Upper = UpperTmpfs
 	}
-	if v.mode == NetworkProxy {
+	switch {
+	case v.mode == NetworkProxy:
 		n.Network = NormalNetwork{Mode: NetworkProxy, Allow: sortedDests(v.allow)}
+	case v.mode == "" && def.mode == NetworkProxy && b.proxy && len(sortedDests(def.allow)) > 0 && len(Uncovered(def.allow, b.allow)) == 0:
+		n.Network = NormalNetwork{Mode: NetworkProxy, Allow: sortedDests(def.allow)}
 	}
-	if v.readOnlyRoot != nil {
+	switch {
+	case v.readOnlyRoot != nil:
 		n.Filesystem.ReadOnlyRoot = *v.readOnlyRoot
+	case def.readOnlyRoot != nil && !*def.readOnlyRoot && !b.readOnlyRoot:
+		n.Filesystem.ReadOnlyRoot = false
 	}
-	if v.profile != "" {
-		n.Syscalls.Profile = v.profile
+	if n.Syscalls.Profile == "" {
+		n.Syscalls.Profile = ProfileDefault
+		wanted, known := profileRank(def.profile)
+		if weakest, _ := profileRank(b.profile); known && wanted > weakest {
+			n.Syscalls.Profile = b.profile
+		} else if known {
+			n.Syscalls.Profile = def.profile
+		}
 	}
 	for name, value := range p.Process.Env {
 		n.Process.Env[name] = value
@@ -132,18 +151,19 @@ func resolve(p Policy, c Ceiling, caps Capabilities) (Normal, []Unapplied, Viola
 	// lowered returns the value in force for a limit: what the file wrote,
 	// or else the default at most as large as the ceiling.
 	lowered := func(asked, fallback, top amount) *int64 {
-		if asked.set {
+		switch {
+		case asked.set:
 			return asked.pointer()
-		}
-		if !fallback.usable() {
+		case !fallback.usable():
 			// The key has no default of its own (the disk quota): the
 			// ceiling's value is the one in force.
 			return top.pointer()
-		}
-		if top.unlimited || fallback.n <= top.n {
+		case top.unlimited:
 			return fallback.pointer()
+		case fallback.unlimited || fallback.n > top.n:
+			return top.pointer()
 		}
-		return top.pointer()
+		return fallback.pointer()
 	}
 	n.Limits = NormalLimits{
 		CPUMillis:   lowered(v.limits.cpu, def.limits.cpu, b.limits.cpu),
@@ -152,7 +172,7 @@ func resolve(p Policy, c Ceiling, caps Capabilities) (Normal, []Unapplied, Viola
 		WallNanos:   lowered(v.limits.wall, def.limits.wall, b.limits.wall),
 	}
 	if n.Storage.Upper == UpperTmpfs {
-		n.Limits.DiskBytes = lowered(v.limits.disk, amount{}, b.limits.disk)
+		n.Limits.DiskBytes = lowered(v.limits.disk, def.limits.disk, b.limits.disk)
 	}
 
 	// A default limit that the backend does not enforce here is not
