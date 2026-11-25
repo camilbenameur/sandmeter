@@ -15,9 +15,16 @@
 //     restore, an export, a stop) takes the next sequence number of the
 //     session, and the record can be fetched under it; the record of a
 //     command that a Stop ended comes before the stop record;
-//   - a session is over after Stop, answers its records until Close, and
-//     refuses everything after;
-//   - a refusal is a *client.Error with a code.
+//   - a session serves one call at a time: a call made while a command runs
+//     waits for the command, except a second Run, which answers
+//     client.ErrBusy at once;
+//   - a session is over after Stop: it answers for its records until Close
+//     and answers client.ErrEnded to everything else;
+//   - a refusal of the root side is a *client.Error with a code. ErrBusy and
+//     ErrEnded are not: the real client gives those two answers itself and
+//     sends nothing, because on the wire the same mistakes would end the
+//     conversation and the session with it. The double never plays them as
+//     refusals that leave a session alive, which no service could give.
 //
 // It checks nothing the root side checks: no ceiling, no image list, no
 // budget. A test that needs a refusal scripts one with Fail.
@@ -451,13 +458,26 @@ func (s *Session) Closed() bool {
 
 // enter records a call on the session and says whether it may go on.
 // afterStop is true for the calls that still work on a stopped session.
+//
+// One call at a time: while a command runs, the call waits for it to end,
+// or for its own context. Run, Stop and Close do not come through here.
 func (s *Session) enter(ctx context.Context, method string, afterStop bool) error {
 	if err := s.fake.enterSession(ctx, method); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.open(afterStop)
+	for {
+		s.mu.Lock()
+		err, running := s.open(afterStop), s.runDone
+		s.mu.Unlock()
+		if err != nil || running == nil {
+			return err
+		}
+		select {
+		case <-running:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // open says whether the session still takes a call. The caller holds s.mu.
@@ -466,7 +486,7 @@ func (s *Session) open(afterStop bool) error {
 	case s.closed:
 		return client.ErrClosed
 	case s.stopped && !afterStop:
-		return Refusal(ctl.CodeProtocol, "the session is over")
+		return client.ErrEnded
 	}
 	return nil
 }
@@ -567,10 +587,11 @@ func (s *Session) Run(ctx context.Context, req client.RunRequest) (ctl.Result, e
 	err := s.open(false)
 	switch {
 	case err != nil:
+	case s.cancelRun != nil:
+		// The client's own answer: nothing is sent while a command runs.
+		err = client.ErrBusy
 	case len(req.Argv) == 0:
 		err = Refusal(ctl.CodeInvalid, "the command is empty")
-	case s.cancelRun != nil:
-		err = Refusal(ctl.CodeProtocol, "a command is running in this session")
 	}
 	if err != nil {
 		s.mu.Unlock()

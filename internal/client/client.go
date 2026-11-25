@@ -55,6 +55,15 @@ var (
 	// ErrClosed is returned by a call on a client or a session whose
 	// connection is closed, and by a call that was under way when it closed.
 	ErrClosed = errors.New("the connection to the sandmeter service is closed")
+	// ErrBusy is returned by Session.Run while a command of the same session
+	// runs: commands are never queued. The client answers it by itself and
+	// sends nothing. The session and the running command are as they were.
+	ErrBusy = errors.New("a command is running in this session")
+	// ErrEnded is returned by every call on a session that was stopped,
+	// except Records, Record and Close. The client answers it by itself and
+	// sends nothing: after a stop, a session takes questions about its
+	// records and nothing else.
+	ErrEnded = errors.New("the session has ended")
 )
 
 // Error is a refusal or a failure the root side reported. It carries
@@ -204,9 +213,20 @@ type Client interface {
 }
 
 // Session is one session on the root side, and the connection that holds
-// it. One call is served at a time: a session runs one command at a time,
-// and a second call while one is under way waits for it or, for Run, is
-// refused by the root side.
+// it. It is safe for concurrent use, and one call is served at a time: a
+// call made while another is under way waits for it, or for its own context
+// to end. Stop and Close do not wait for a running command: the first
+// cancels it, the second drops the connection under it.
+//
+// Two answers come from the client itself, which then sends nothing and
+// leaves the session as it was. Run during a command answers ErrBusy at
+// once: a session runs one command at a time and queues none. A call on a
+// stopped session, other than Records, Record and Close, answers ErrEnded.
+// Neither is a refusal of the root side, and neither carries a code. In the
+// protocol, a run during a command and a request after a stop are not
+// legal: a client that sent one would end its conversation, and with it the
+// session and the command under way. A caller's mistake must not cost a
+// session.
 //
 // The session lives exactly as long as its connection. Stop ends it in an
 // orderly way and leaves the connection open for the last records; Close
@@ -238,8 +258,9 @@ type Session interface {
 	// command was cancelled, unless the command had already ended when the
 	// cancel reached the root side: the result is then that of the command,
 	// and the session goes on either way. The error is not nil only when
-	// there is no result: the request was refused, or the connection was
-	// lost.
+	// there is no result: the request was refused, the connection was lost,
+	// or nothing was sent at all (ErrBusy while another command runs,
+	// ErrEnded after a stop).
 	Run(ctx context.Context, req RunRequest) (ctl.Result, error)
 	// Snapshot freezes the writable layer and returns the identifier of the
 	// snapshot.

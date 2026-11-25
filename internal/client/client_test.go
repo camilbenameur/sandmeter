@@ -55,10 +55,48 @@ func TestExitStatus(t *testing.T) {
 		{"no service", fmt.Errorf("dial /run/sandmeter/sandmeter.sock: %w: enable the socket unit", ErrUnavailable), exit.HostCannotRun},
 		{"connection lost", ErrClosed, exit.Failure},
 		{"not built", ErrNotBuilt, exit.Failure},
+		{"a second command", fmt.Errorf("run: %w", ErrBusy), exit.Failure},
+		{"a stopped session", fmt.Errorf("run: %w", ErrEnded), exit.Failure},
 		{"anything else", context.DeadlineExceeded, exit.Failure},
 	} {
 		if got := ExitStatus(tc.err); got != tc.want {
 			t.Errorf("%s: ExitStatus = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestWhatTheClientAnswersItselfIsNotARefusal: a second command during a
+// command and a call on a stopped session are answered by the client, which
+// sends nothing. In the protocol both end the conversation, so neither may
+// look like a refusal that a service sent and after which the session lives
+// on.
+func TestWhatTheClientAnswersItselfIsNotARefusal(t *testing.T) {
+	for _, err := range []error{ErrBusy, ErrEnded} {
+		var refusal *Error
+		if errors.As(err, &refusal) || CodeOf(err) != "" {
+			t.Errorf("%v reads as a refusal of the root side (code %q)", err, CodeOf(err))
+		}
+		for _, other := range []error{ErrClosed, ErrUnavailable, ErrNotBuilt} {
+			if errors.Is(err, other) {
+				t.Errorf("%v is also %v", err, other)
+			}
+		}
+	}
+	if errors.Is(ErrBusy, ErrEnded) {
+		t.Error("the two answers are one error")
+	}
+	// The mistakes they stand for are not legal on the wire.
+	if ctl.Legal(ctl.StateRunning, ctl.KindRun) {
+		t.Error("a run is legal while a command runs: ErrBusy has lost its reason")
+	}
+	for _, k := range []ctl.Kind{ctl.KindRun, ctl.KindRefresh, ctl.KindSnapshot, ctl.KindRestore, ctl.KindChanges, ctl.KindExport, ctl.KindStop} {
+		if ctl.Legal(ctl.StateEnded, k) {
+			t.Errorf("%q is legal after a stop: ErrEnded has lost its reason", k)
+		}
+	}
+	for _, k := range []ctl.Kind{ctl.KindRecords, ctl.KindRecord} {
+		if !ctl.Legal(ctl.StateEnded, k) {
+			t.Errorf("%q is not legal after a stop, and a stopped session answers for its records", k)
 		}
 	}
 }

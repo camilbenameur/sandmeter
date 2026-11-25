@@ -143,7 +143,9 @@ func TestCancelGivesAResultAndCloseGivesAnError(t *testing.T) {
 		t.Errorf("a cancelled run: %+v, %v", res, err)
 	}
 
-	// A second command while one runs is refused, as the root side does.
+	// A second command while one runs gets the client's own answer, at
+	// once. It is not a refusal of the root side: nothing was sent, and the
+	// command that runs goes on.
 	started := make(chan struct{})
 	f.Step = func(ctx context.Context, c RunCall) receipt.OutcomeV2 {
 		close(started)
@@ -155,8 +157,18 @@ func TestCancelGivesAResultAndCloseGivesAnError(t *testing.T) {
 		done <- err
 	}()
 	<-started
-	if _, err := s.Run(context.Background(), client.RunRequest{Argv: []string{"true"}}); client.CodeOf(err) != ctl.CodeProtocol {
-		t.Errorf("a second run during a run: %v", err)
+	for _, req := range []client.RunRequest{{Argv: []string{"true"}}, {}} {
+		if _, err := s.Run(context.Background(), req); !errors.Is(err, client.ErrBusy) || client.CodeOf(err) != "" {
+			t.Errorf("a second run during a run: %v (code %q), want ErrBusy and no code", err, client.CodeOf(err))
+		}
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the running command ended with %v when a second one was refused", err)
+	default:
+	}
+	if len(s.Runs()) != 2 {
+		t.Errorf("the session took %d commands, the refused ones included", len(s.Runs()))
 	}
 	// Dropping the connection under a command: the call fails, no result.
 	s.Close()
@@ -235,9 +247,21 @@ func TestRecordsFollowTheOperations(t *testing.T) {
 	if err != nil || stopped.Seq != 6 || !s.Stopped() {
 		t.Fatalf("Stop = %+v, %v", stopped, err)
 	}
-	// Over, and still answering for its records until it is closed.
-	if _, err := s.Run(ctx, client.RunRequest{Argv: []string{"true"}}); client.CodeOf(err) != ctl.CodeProtocol {
-		t.Errorf("Run after Stop: %v", err)
+	// Over, and still answering for its records until it is closed. Every
+	// other call gets the client's own answer, which is not a refusal of
+	// the root side: after a stop nothing but a question may be sent.
+	for name, call := range map[string]func() error{
+		"Run":      func() error { _, err := s.Run(ctx, client.RunRequest{Argv: []string{"true"}}); return err },
+		"Refresh":  func() error { _, err := s.Refresh(ctx, strings.NewReader("")); return err },
+		"Snapshot": func() error { _, err := s.Snapshot(ctx); return err },
+		"Restore":  func() error { _, err := s.Restore(ctx, ids.ID{}); return err },
+		"Changes":  func() error { _, err := s.Changes(ctx); return err },
+		"Export":   func() error { _, err := s.Export(ctx, io.Discard); return err },
+		"Stop":     func() error { _, err := s.Stop(ctx); return err },
+	} {
+		if err := call(); !errors.Is(err, client.ErrEnded) || client.CodeOf(err) != "" {
+			t.Errorf("%s after Stop: %v (code %q), want ErrEnded and no code", name, err, client.CodeOf(err))
+		}
 	}
 	list, err := s.Records(ctx, 0)
 	if err != nil || len(list.Records) != 6 {
@@ -296,6 +320,69 @@ func TestStopCancelsARunningCommandAndRecordsItFirst(t *testing.T) {
 	res := <-results
 	if res.Outcome.KillReason != receipt.KillCancelled || res.Seq != 1 || stopped.Seq != 2 {
 		t.Errorf("the command was recorded as %d (%s) and the stop as %d", res.Seq, res.Outcome.KillReason, stopped.Seq)
+	}
+}
+
+// TestACallWaitsForTheCommandThatRuns: a session has one connection, which
+// carries nothing but a cancel while a command runs. A call made meanwhile
+// is served after the command, never beside it, and gives up with its own
+// context without having done anything.
+func TestACallWaitsForTheCommandThatRuns(t *testing.T) {
+	f := New()
+	started := make(chan struct{})
+	f.Step = func(ctx context.Context, c RunCall) receipt.OutcomeV2 {
+		close(started)
+		return Block(ctx, c)
+	}
+	s := start(t, f, client.StartRequest{})
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type ran struct {
+		res ctl.Result
+		err error
+	}
+	results := make(chan ran, 1)
+	go func() {
+		res, err := s.Run(runCtx, client.RunRequest{Argv: []string{"sleep", "1000"}})
+		results <- ran{res, err}
+	}()
+	<-started
+
+	short, stop := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer stop()
+	if _, err := s.Changes(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Changes during a command, with a short context: %v, want its deadline", err)
+	}
+
+	type snapped struct {
+		reply ctl.Snapshotted
+		err   error
+	}
+	snaps := make(chan snapped, 1)
+	go func() {
+		reply, err := s.Snapshot(context.Background())
+		snaps <- snapped{reply, err}
+	}()
+	select {
+	case got := <-snaps:
+		t.Fatalf("Snapshot answered %+v, %v while a command ran", got.reply, got.err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	cancel()
+	command := <-results
+	var snap snapped
+	select {
+	case snap = <-snaps:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Snapshot still waits after the command ended")
+	}
+	if command.err != nil || snap.err != nil {
+		t.Fatalf("the command: %v; the snapshot: %v", command.err, snap.err)
+	}
+	// The command came first, and so does its record.
+	if command.res.Seq != 1 || snap.reply.Seq != 2 {
+		t.Errorf("the command is record %d and the snapshot that waited for it record %d", command.res.Seq, snap.reply.Seq)
 	}
 }
 
@@ -438,7 +525,7 @@ func TestStopAgainstAStartingRun(t *testing.T) {
 			t.Fatalf("round %d: Stop: %v", round, stopErr)
 		}
 		switch {
-		case client.CodeOf(runErr) == ctl.CodeProtocol:
+		case errors.Is(runErr, client.ErrEnded):
 			// Stop came first: the command never started, and has no record.
 			if stopped.Seq != 1 || len(s.Runs()) != 0 {
 				t.Fatalf("round %d: the run was refused, the stop record is %d and %d commands were taken", round, stopped.Seq, len(s.Runs()))
