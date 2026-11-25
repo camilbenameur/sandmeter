@@ -360,8 +360,10 @@ func TestUnknownContentIsNotAnOlderStore(t *testing.T) {
 	}
 
 	// What the first release wrote is recognised store by store. It kept
-	// images and receipts under these names, and neither keys nor state: for
-	// those two nothing is ever "older" without a format file.
+	// images and receipts under these names, and neither keys nor state: in
+	// the directories of those two, no content is ever "older" without a
+	// format file. (The keys store is older by the key the first release
+	// left beside it: see the test of that key.)
 	for _, tc := range []struct {
 		store Store
 		name  string
@@ -497,6 +499,107 @@ func TestEnsureClosesTheStoreItUses(t *testing.T) {
 		if !errors.Is(err, ErrUnsafeDir) || !strings.Contains(err.Error(), "belongs to uid") {
 			t.Errorf("a directory of another user: Ensure = %v, want ErrUnsafeDir", err)
 		}
+	}
+}
+
+// TestTheKeyOfTheFirstReleaseIsNotReplacedSilently: the first release kept
+// its signing key directly in the home, where no store's directory shows it.
+// A keys store that read as fresh in such a home would be given a new key,
+// and the key every record so far was signed with would be gone from use
+// without anybody having decided it.
+func TestTheKeyOfTheFirstReleaseIsNotReplacedSilently(t *testing.T) {
+	h, err := NewHome(filepath.Join(t.TempDir(), "sandmeter"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.FirstKey() != filepath.Join(h.Dir, "receipt.key") || h.FirstPublicKey() != h.FirstKey()+".pub" {
+		t.Fatalf("the first release kept its key in %s and %s", h.FirstKey(), h.FirstPublicKey())
+	}
+	if err := os.MkdirAll(h.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Without that key, a keys store nobody wrote is fresh, whether or not
+	// its directory exists.
+	if v, err := ReadFormat(h.Keys(), StoreKeys); v != -1 || err != nil {
+		t.Fatalf("a home without a key: the keys store reads %d, %v", v, err)
+	}
+	const seed = "c2VlZCBvZiB0aGUgZmlyc3QgcmVsZWFzZSwgMzIgYi4=\n"
+	if err := os.WriteFile(h.FirstKey(), []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The store is an older one, before and after its directory exists.
+	if v, err := ReadFormat(h.Keys(), StoreKeys); v != 0 || err != nil {
+		t.Fatalf("with the first key in the home, the keys store reads %d, %v; want 0", v, err)
+	}
+	// An owner that knows nothing of the old key is stopped, and told where
+	// the key is. Nothing is marked.
+	err = Ensure(h.Keys(), StoreKeys, nil)
+	if !errors.Is(err, ErrOlderFormat) || !strings.Contains(err.Error(), h.FirstKey()) || !strings.Contains(err.Error(), "no second key") {
+		t.Fatalf("Ensure without an upgrade = %v, want ErrOlderFormat naming the key", err)
+	}
+	if v, err := ReadFormat(h.Keys(), StoreKeys); v != 0 || err != nil {
+		t.Fatalf("after the refusal the keys store reads %d, %v; want 0", v, err)
+	}
+	if entries, _ := os.ReadDir(h.Keys()); len(entries) != 0 {
+		t.Fatalf("a refused keys store was written to: %v", entries)
+	}
+	// An owner that refuses is heard, and nothing is marked either.
+	refusal := errors.New("the key of the first release must be taken over by hand")
+	if err := Ensure(h.Keys(), StoreKeys, func(int) error { return refusal }); !errors.Is(err, refusal) {
+		t.Fatalf("Ensure with an owner that refuses = %v", err)
+	}
+	if v, _ := ReadFormat(h.Keys(), StoreKeys); v != 0 {
+		t.Fatalf("after the owner refused, the keys store reads %d", v)
+	}
+
+	// An owner that takes the key over gets a current store, once.
+	var found []int
+	adopt := func(v int) error {
+		found = append(found, v)
+		b, err := os.ReadFile(h.FirstKey())
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(h.Keys(), "signing.key"), b, 0o600)
+	}
+	if err := Ensure(h.Keys(), StoreKeys, adopt); err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 1 || found[0] != 0 {
+		t.Errorf("upgrade was called with %v, want one call with 0", found)
+	}
+	// From then on the store is current, with the old file still where the
+	// users of the first release look for it.
+	if err := Ensure(h.Keys(), StoreKeys, func(int) error { t.Error("upgrade called on a current keys store"); return nil }); err != nil {
+		t.Errorf("Ensure after the key was taken over: %v", err)
+	}
+	if b, err := os.ReadFile(h.FirstKey()); err != nil || string(b) != seed {
+		t.Errorf("the first key was touched: %q, %v", b, err)
+	}
+
+	// The key in the home concerns the keys store alone.
+	for _, s := range []Store{StoreImages, StoreState, StoreReceipts} {
+		if err := Ensure(h.StoreDir(s), s, func(int) error { t.Errorf("upgrade called on the fresh %s store", s); return nil }); err != nil {
+			t.Errorf("the %s store of a home with a first key: %v", s, err)
+		}
+	}
+	// And a keys store that holds something sandmeter did not write is
+	// still refused as that, key or no key.
+	other, err := NewHome(filepath.Join(t.TempDir(), "sandmeter"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(other.Keys(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{other.FirstKey(), filepath.Join(other.Keys(), "id_ed25519")} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Ensure(other.Keys(), StoreKeys, adopt); !errors.Is(err, ErrUnknownContent) {
+		t.Errorf("a keys store with foreign content = %v, want ErrUnknownContent", err)
 	}
 }
 

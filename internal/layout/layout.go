@@ -36,6 +36,17 @@
 // the same instant, one creates or upgrades the store and the other finds it
 // done.
 //
+// # The signing key of the first release
+//
+// The first release of sandmeter had no keys store. It kept its signing key
+// directly in the home, as "receipt.key", with the public half beside it
+// (FirstKeyFile, FirstPublicKeyFile). Every record it signed verifies under
+// that key and under no other. A home that still holds it is not a home
+// without a key: the format rule gives its keys store to the store's owner
+// as an older one, and the owner takes that key over or refuses to start,
+// with a message. It never creates a second key beside the first: a key is
+// not replaced without the operator having decided it.
+//
 // # The client
 //
 // The unprivileged client keeps what it fetched from the service in the
@@ -183,6 +194,35 @@ func (h Home) Receipts() string { return filepath.Join(h.Dir, "receipts") }
 
 // Keys returns the directory of the signing key.
 func (h Home) Keys() string { return filepath.Join(h.Dir, "keys") }
+
+// Names of the two files in which the first release of sandmeter kept its
+// signing key, directly in the home and outside any store.
+const (
+	// FirstKeyFile holds the private key: one line, the standard base64 of
+	// the 32-byte Ed25519 seed, mode 0600.
+	FirstKeyFile = "receipt.key"
+	// FirstPublicKeyFile holds the public half: one line, the standard base64
+	// of the 32-byte key. Users of the first release verify with this file.
+	FirstPublicKeyFile = "receipt.key.pub"
+)
+
+// FirstKey returns where the first release kept its signing key in this
+// home, and FirstPublicKey where it kept the public half.
+//
+// Invariant, held by the owner of the keys store: a home that holds this key
+// never gets another one silently. While the keys store holds nothing and
+// this file exists, the store is an older store (format 0) and Ensure hands
+// it to the owner's upgrade, which does one of two things: it takes the key
+// over as the key of the store, under the store's own layout and with its
+// public half, leaving the two files where users of the first release look
+// for them; or it refuses, and its message names this path and says what
+// the operator can do. An owner that has no upgrade for the keys store is
+// refused by Ensure. No code path creates a new key in such a home.
+func (h Home) FirstKey() string { return filepath.Join(h.Dir, FirstKeyFile) }
+
+// FirstPublicKey returns where the first release kept the public half of
+// its signing key: see FirstKey.
+func (h Home) FirstPublicKey() string { return filepath.Join(h.Dir, FirstPublicKeyFile) }
 
 // Session returns the directory of one session. The name is the text of an
 // identifier, which is a plain file name by construction.
@@ -338,6 +378,18 @@ var firstLayout = map[Store][]string{
 	StoreReceipts: {"*-*.json"},
 }
 
+// firstBeside names, for a store, the file that the first release kept
+// beside the directory of the store instead of inside one: it had no keys
+// store, and its signing key lay directly in the home.
+//
+// Invariant: a store that holds nothing while that file lies beside it is
+// format 0, never a store nobody wrote yet. Read as fresh, the keys store
+// would be marked as current with no key in it, its owner would create one,
+// and from then on records would be signed by a key that nobody chose.
+var firstBeside = map[Store]string{
+	StoreKeys: FirstKeyFile,
+}
+
 // formatTemp is the pattern of the temporary name under which the format
 // file is written before it is renamed. Such a file exists only while its
 // writer holds the lock of the store: one that is found by the next holder
@@ -353,7 +405,10 @@ const formatTemp = ".format-*"
 //     filesystem made for the store, and the temporary file of a write of
 //     the format file that did not finish;
 //   - 0 when there is no format file and the directory holds what the first
-//     release of sandmeter wrote, before stores had one;
+//     release of sandmeter wrote, before stores had one; and, for the keys
+//     store, when the directory does not exist or holds nothing and the
+//     signing key of the first release lies beside it, in the directory
+//     above (FirstKeyFile);
 //   - ErrUnknownContent when there is no format file and the directory holds
 //     anything else.
 //
@@ -367,6 +422,14 @@ const formatTemp = ".format-*"
 func ReadFormat(dir string, s Store) (int, error) {
 	fd, err := openDir(dir, 0)
 	if errors.Is(err, unix.ENOENT) {
+		if name, ok := firstBeside[s]; ok {
+			switch _, err := os.Lstat(filepath.Join(filepath.Dir(dir), name)); {
+			case err == nil:
+				return 0, nil
+			case !errors.Is(err, os.ErrNotExist):
+				return 0, fmt.Errorf("look for %s beside the %s store %s: %w", name, s, strconv.Quote(dir), err)
+			}
+		}
 		return -1, nil
 	}
 	if err != nil {
@@ -537,12 +600,38 @@ func (d *storeDir) readUnmarked(s Store) (int, error) {
 	}
 	switch {
 	case content == 0:
+		beside, err := d.firstBeside(s)
+		if err != nil {
+			return 0, err
+		}
+		if beside {
+			return 0, nil
+		}
 		return -1, nil
 	case first:
 		return 0, nil
 	}
 	return 0, fmt.Errorf("%s has no format file and %w (%s): it is not taken for the %s store. Move the directory away, or give sandmeter an empty one",
 		strconv.Quote(d.path), ErrUnknownContent, plural(content, "entry", "entries"), s)
+}
+
+// firstBeside reports whether the file the first release kept beside this
+// store, if it kept one, is there: in the directory above, whatever kind of
+// file it is. What to make of it is the owner's business.
+func (d *storeDir) firstBeside(s Store) (bool, error) {
+	name, ok := firstBeside[s]
+	if !ok {
+		return false, nil
+	}
+	var st unix.Stat_t
+	err := unix.Fstatat(d.fd, "../"+name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("look for %s beside the %s store %s: %w", name, s, strconv.Quote(d.path), err)
+	}
+	return true, nil
 }
 
 // mark writes the format file of the current format. The file is written
@@ -648,6 +737,13 @@ func (d *storeDir) narrow() error {
 // by store: images can be pulled again, receipts and keys are never
 // discarded.
 //
+// The keys store has one older format that is not in its directory: a home
+// in which the first release left its signing key (see FirstKey). While that
+// key is there and the keys store holds nothing, the store is format 0 and
+// upgrade is called with 0, for the owner to take the key over or to refuse.
+// Marked as a fresh store instead, it would get a new key, and the key that
+// signed every record so far would have been replaced without a word.
+//
 // Last its mode, and only once the content made the directory sandmeter's:
 // it holds nothing, the current format, or an older one that upgrade is
 // about to be called for. If the mode then gives anything to the group or to
@@ -721,6 +817,12 @@ func EnsureContext(ctx context.Context, dir string, s Store, upgrade func(found 
 		return fmt.Errorf("%s holds format %d of the %s store and this sandmeter reads up to %d: %w; upgrade sandmeter, or move the directory away to start from an empty one",
 			strconv.Quote(dir), found, s, current, ErrNewerFormat)
 	case older && upgrade == nil:
+		if name, beside := firstBeside[s]; beside && found == 0 {
+			old := filepath.Join(filepath.Dir(dir), name)
+			return fmt.Errorf("the keys store %s is empty and the home holds the signing key of the first sandmeter release, %s (%w): nothing took that key over, and no second key is created beside it. "+
+				"Move the file away only if a new key is what you want: the records signed so far then verify under its public half alone",
+				strconv.Quote(dir), strconv.Quote(old), ErrOlderFormat)
+		}
 		return fmt.Errorf("%s holds format %d of the %s store and this sandmeter reads only %d: %w; move the directory away to start from an empty one",
 			strconv.Quote(dir), found, s, current, ErrOlderFormat)
 	}
