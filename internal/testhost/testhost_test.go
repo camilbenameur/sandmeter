@@ -96,19 +96,24 @@ func run(f func()) (completed bool) {
 	return true
 }
 
-// fakeHost is a machine with exactly the given properties.
-func fakeHost(env string, root bool, files ...string) host {
+// fakeHost is a machine with exactly the given properties: paths that exist
+// (and can be executed), "overlay", "PATH:tool" for a tool found in PATH,
+// "NAME=value" for an environment variable and "hostname:NAME".
+func fakeHost(env string, root bool, properties ...string) host {
 	has := map[string]bool{}
-	for _, f := range files {
-		has[f] = true
+	vars := map[string]string{EnvRequire: env}
+	hostname := ""
+	for _, p := range properties {
+		if name, value, ok := strings.Cut(p, "="); ok && !strings.HasPrefix(p, "/") {
+			vars[name] = value
+		} else if name, ok := strings.CutPrefix(p, "hostname:"); ok {
+			hostname = name
+		} else {
+			has[p] = true
+		}
 	}
 	return host{
-		getenv: func(k string) string {
-			if k == EnvRequire {
-				return env
-			}
-			return ""
-		},
+		getenv: func(k string) string { return vars[k] },
 		geteuid: func() int {
 			if root {
 				return 0
@@ -131,10 +136,32 @@ func fakeHost(env string, root bool, files ...string) host {
 			}
 			return "", errors.New("not found")
 		},
+		isExec: func(p string) bool { return has[p] },
+		hostname: func() (string, error) {
+			if hostname == "" {
+				return "", errors.New("no host name")
+			}
+			return hostname, nil
+		},
 	}
 }
 
 const cgroupFile = "/sys/fs/cgroup/cgroup.controllers"
+
+// corpus is a host that has every tool of the corpus but the given ones.
+func corpus(without ...string) []string {
+	var out []string
+	for _, tool := range CorpusTools {
+		missing := false
+		for _, w := range without {
+			missing = missing || w == tool
+		}
+		if !missing {
+			out = append(out, "PATH:"+tool)
+		}
+	}
+	return out
+}
 
 func TestRequire(t *testing.T) {
 	everything := []string{cgroupFile, "overlay", "/usr/local/bin/runsc"}
@@ -159,6 +186,25 @@ func TestRequire(t *testing.T) {
 		{name: "runsc missing", host: fakeHost("", true), need: []string{Runsc}, skipped: "runsc is not installed"},
 		{name: "the internet is never assumed", host: fakeHost("", true, everything...), need: []string{Internet}, skipped: "allowed only where"},
 		{name: "the internet where the job says so", host: fakeHost("internet", true), need: []string{Internet}, completed: true},
+		{name: "all turns a missing tool into a failure", host: fakeHost("all", true, everything...), need: []string{Root, IP}, failed: `lacks the prerequisite "ip"`},
+		{name: "all does not require the package", host: fakeHost("all", true, everything...), need: []string{Root, Package}, skipped: "no /usr/bin/sandmeterd"},
+		{name: "the package where the job says so", host: fakeHost("all,package", true, everything...), need: []string{Package}, failed: `lacks the prerequisite "package"`},
+		{name: "the package without its socket unit", host: fakeHost("", true, "/usr/bin/sandmeterd"), need: []string{Package}, skipped: "no sandmeter.socket unit"},
+		{name: "the package installed", host: fakeHost("package", true, "/usr/bin/sandmeterd", "/usr/lib/systemd/system/sandmeter.socket"), need: []string{Package}, completed: true},
+		{name: "ip found through PATH", host: fakeHost("ip", false, "PATH:ip"), need: []string{IP}, completed: true},
+		{name: "no systemd", host: fakeHost("", true), need: []string{Systemd}, skipped: "systemd does not run this host"},
+		{name: "systemd", host: fakeHost("systemd", true, "/run/systemd/system"), need: []string{Systemd}, completed: true},
+		{name: "a corpus with two tools missing", host: fakeHost("corpus", false, corpus("node", "gcc")...), need: []string{Corpus}, failed: "not installed: gcc, node"},
+		{name: "a missing corpus tool is a skip where nothing requires it", host: fakeHost("root", false, corpus("ssh")...), need: []string{Corpus}, skipped: "not installed: ssh"},
+		{name: "the whole corpus", host: fakeHost("corpus", false, corpus()...), need: []string{Corpus}, completed: true},
+		{name: "a host nobody marked", host: fakeHost("", true, "hostname:runner-1"), need: []string{Throwaway}, skipped: EnvThrowaway + " is not set"},
+		{name: "a flag is not a host name", host: fakeHost("all", true, "hostname:runner-1", EnvThrowaway+"=1"), need: []string{Throwaway}, failed: `is "1" and this machine is "runner-1"`},
+		{name: "the mark of another machine", host: fakeHost("throwaway", true, "hostname:devbox", EnvThrowaway+"=runner-1"), need: []string{Throwaway}, failed: `this machine is "devbox"`},
+		{name: "a host without a name is never a throwaway", host: fakeHost("", true, EnvThrowaway+"="), need: []string{Throwaway}, skipped: "cannot be read"},
+		{name: "a throwaway host", host: fakeHost("throwaway", true, "hostname:runner-1", EnvThrowaway+"=runner-1"), need: []string{Throwaway}, completed: true},
+		{name: "no directory of binaries", host: fakeHost("", true), need: []string{Binaries}, skipped: EnvBin + " is not set"},
+		{name: "a directory that lacks two commands", host: fakeHost("binaries", true, EnvBin+"=/w/bin", "/w/bin/sandmeter", "/w/bin/sandmeterd"), need: []string{Binaries}, failed: "holds no executable sandmeter-probe, sandmeter-lab"},
+		{name: "the four commands", host: fakeHost("all", true, EnvBin+"=/w/bin", "/w/bin/sandmeter", "/w/bin/sandmeterd", "/w/bin/sandmeter-probe", "/w/bin/sandmeter-lab"), need: []string{Binaries}, completed: true},
 		{name: "a misspelt prerequisite in the call", host: fakeHost("", true, everything...), need: []string{"rooot"}, failed: `"rooot" is not a prerequisite`},
 		{name: "a misspelt prerequisite after a missing one", host: fakeHost("", false), need: []string{Root, "cgroups"}, failed: `"cgroups" is not a prerequisite`},
 		{name: "a misspelt prerequisite in the variable", host: fakeHost("root,runc", true, everything...), need: []string{Root}, failed: `names "runc"`},
@@ -182,6 +228,35 @@ func TestRequire(t *testing.T) {
 	}
 }
 
+// TestAllRequiresEverythingButThePackage: a job that says "all" has
+// promised a runner on which nothing may skip, and the list it stands for is
+// the whole closed list minus the one prerequisite that needs an installation.
+func TestAllRequiresEverythingButThePackage(t *testing.T) {
+	required, err := parseRequired("all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range Prerequisites {
+		if required[p] != (p != Package) {
+			t.Errorf("all requires %s: %v", p, required[p])
+		}
+	}
+	if len(required) != len(Prerequisites)-1 {
+		t.Errorf("all stands for %d prerequisites of %d", len(required), len(Prerequisites))
+	}
+	// Every name of the closed list has a probe: none falls through to "not a
+	// prerequisite" on a host that has nothing.
+	nothing := fakeHost("", false)
+	for _, p := range Prerequisites {
+		if ok, why := nothing.has(p, nil); ok || why == "" || why == "not a prerequisite" {
+			t.Errorf("has(%s) on an empty host = %v, %q", p, ok, why)
+		}
+	}
+	if _, err := parseRequired("all,everything"); err == nil {
+		t.Error("an unknown name beside all is accepted")
+	}
+}
+
 func TestRequireOnThisHost(t *testing.T) {
 	// The real probes agree with the obvious facts about this process.
 	ok, _ := realHost.has(Root, nil)
@@ -190,6 +265,41 @@ func TestRequireOnThisHost(t *testing.T) {
 	}
 	if _, why := realHost.has("nonsense", nil); why == "" {
 		t.Error("an unknown prerequisite has no reason")
+	}
+	// This machine is a throwaway host exactly when the variable names it.
+	name, err := os.Hostname()
+	if err != nil {
+		t.Skip("this machine has no host name")
+	}
+	t.Setenv(EnvThrowaway, name)
+	if ok, why := realHost.has(Throwaway, nil); !ok {
+		t.Errorf("the variable holds the host name %q and the host is not a throwaway: %s", name, why)
+	}
+	t.Setenv(EnvThrowaway, name+"-other")
+	if ok, _ := realHost.has(Throwaway, nil); ok {
+		t.Error("the name of another machine marks this one")
+	}
+	// A directory of built commands is judged by what it holds.
+	dir := t.TempDir()
+	t.Setenv(EnvBin, dir)
+	for i, name := range Commands {
+		if ok, _ := realHost.has(Binaries, nil); ok {
+			t.Fatalf("the directory holds %d of %d commands and passes", i, len(Commands))
+		}
+		mode := os.FileMode(0o755)
+		if err := os.WriteFile(Binary(name), nil, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ok, why := realHost.has(Binaries, nil); !ok {
+		t.Errorf("the directory holds every command: %s", why)
+	}
+	// A file that cannot be executed is not a built command.
+	if err := os.Chmod(Binary(Commands[0]), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := realHost.has(Binaries, nil); ok {
+		t.Error("a file without an execute bit passes for a command")
 	}
 }
 

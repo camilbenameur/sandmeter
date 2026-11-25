@@ -43,8 +43,19 @@ import (
 // EnvRequire names the environment variable that lists, separated by
 // commas, the prerequisites that must be present: a test that needs one of
 // them fails instead of skipping when it is missing. The word "all" stands
-// for every prerequisite this package knows.
+// for every prerequisite this package knows except Package, which only the
+// jobs that install the package ask for.
 const EnvRequire = "SANDMETER_REQUIRE"
+
+// EnvThrowaway names the environment variable that marks a machine as one
+// that is thrown away after the run: it holds the machine's own host name.
+// A name, not a flag, so that a value copied from a job definition into a
+// shell on another machine marks nothing.
+const EnvThrowaway = "SANDMETER_THROWAWAY_HOST"
+
+// EnvBin names the environment variable that holds the directory of the
+// built commands (see Commands).
+const EnvBin = "SANDMETER_BIN"
 
 // The prerequisites.
 const (
@@ -56,14 +67,53 @@ const (
 	Overlay = "overlay"
 	// Runsc: the gVisor runtime is installed.
 	Runsc = "runsc"
+	// IP: the ip tool of iproute2 is installed.
+	IP = "ip"
+	// Systemd: systemd is the service manager of this host.
+	Systemd = "systemd"
 	// Internet: the test may reach hosts on the public internet. Nothing
 	// probes for it: it holds only where SANDMETER_REQUIRE says so, so that
 	// a test never dials out from a machine that did not ask for it.
 	Internet = "internet"
+	// Corpus: every tool of CorpusTools is installed.
+	Corpus = "corpus"
+	// Throwaway: the test may change a setting of the whole host, because
+	// SANDMETER_THROWAWAY_HOST holds this machine's host name. It is the one
+	// rule for code that does so; nothing else unlocks it.
+	Throwaway = "throwaway"
+	// Binaries: SANDMETER_BIN names a directory that holds every command of
+	// Commands, built.
+	Binaries = "binaries"
+	// Package: the release package is installed: /usr/bin/sandmeterd and the
+	// socket unit of systemd.
+	Package = "package"
 )
 
 // Prerequisites is the closed list of prerequisites.
-var Prerequisites = []string{Root, Cgroup2, Overlay, Runsc, Internet}
+var Prerequisites = []string{Root, Cgroup2, Overlay, Runsc, IP, Systemd, Internet, Corpus, Throwaway, Binaries, Package}
+
+// CorpusTools lists the programs that the tests of the syscall filter run
+// under it: what a coding agent runs most. The prerequisite Corpus holds
+// when each of them is found in PATH.
+var CorpusTools = []string{"sh", "python3", "git", "go", "gcc", "node", "curl", "tar", "ssh"}
+
+// Commands lists the commands of the module, by the names their built files
+// have in the directory of SANDMETER_BIN.
+var Commands = []string{"sandmeter", "sandmeterd", "sandmeter-probe", "sandmeter-lab"}
+
+// Binary returns the path of a built command in the directory that
+// SANDMETER_BIN names. A test calls it after Require(t, Binaries).
+func Binary(name string) string {
+	return filepath.Join(os.Getenv(EnvBin), name)
+}
+
+// socketUnits are the places where a package or an administrator installs
+// the socket unit.
+var socketUnits = []string{
+	"/usr/lib/systemd/system/sandmeter.socket",
+	"/lib/systemd/system/sandmeter.socket",
+	"/etc/systemd/system/sandmeter.socket",
+}
 
 // TB is the part of testing.TB this package uses.
 type TB interface {
@@ -82,6 +132,9 @@ type host struct {
 	readFile func(string) ([]byte, error)
 	exists   func(string) bool
 	lookPath func(string) (string, error)
+	// isExec reports whether a path is a regular file that can be executed.
+	isExec   func(string) bool
+	hostname func() (string, error)
 }
 
 var realHost = host{
@@ -90,6 +143,11 @@ var realHost = host{
 	readFile: os.ReadFile,
 	exists:   func(path string) bool { _, err := os.Stat(path); return err == nil },
 	lookPath: exec.LookPath,
+	isExec: func(path string) bool {
+		fi, err := os.Stat(path)
+		return err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0
+	},
+	hostname: os.Hostname,
 }
 
 // passed counts the calls of Require that found every prerequisite.
@@ -102,6 +160,9 @@ var passed atomic.Int64
 //
 // A name that is not in Prerequisites fails the test, in a call and in the
 // variable alike: a typing error must not turn into a skip.
+//
+// A test that calls Require should not also skip for a reason of its own:
+// where the job requires everything, it counts a skipped test as a failure.
 func Require(t TB, prerequisites ...string) {
 	t.Helper()
 	require(t, realHost, prerequisites)
@@ -145,7 +206,9 @@ func parseRequired(v string) (map[string]bool, error) {
 		case name == "":
 		case name == "all":
 			for _, p := range Prerequisites {
-				required[p] = true
+				if p != Package {
+					required[p] = true
+				}
 			}
 		case known(name):
 			required[name] = true
@@ -197,11 +260,74 @@ func (h host) has(p string, required map[string]bool) (ok bool, why string) {
 			return true, ""
 		}
 		return false, "runsc is not installed"
+	case IP:
+		if _, err := h.lookPath("ip"); err == nil {
+			return true, ""
+		}
+		return false, "the ip tool (iproute2) is not installed"
+	case Systemd:
+		// The test that systemd documents for "this host was booted with
+		// systemd".
+		if h.exists("/run/systemd/system") {
+			return true, ""
+		}
+		return false, "systemd does not run this host (no /run/systemd/system)"
 	case Internet:
 		if required[Internet] {
 			return true, ""
 		}
 		return false, "reaching the internet is allowed only where " + EnvRequire + " lists it"
+	case Corpus:
+		var missing []string
+		for _, tool := range CorpusTools {
+			if _, err := h.lookPath(tool); err != nil {
+				missing = append(missing, tool)
+			}
+		}
+		if len(missing) == 0 {
+			return true, ""
+		}
+		return false, "not installed: " + strings.Join(missing, ", ")
+	case Throwaway:
+		// The invariant of every test that changes host-wide state: the
+		// variable must name this very machine. An empty value, a flag such
+		// as "1" and the name of another machine unlock nothing.
+		mark := h.getenv(EnvThrowaway)
+		name, err := h.hostname()
+		switch {
+		case err != nil || name == "":
+			return false, "the host name of this machine cannot be read, so nothing can mark it as a throwaway host"
+		case mark == "":
+			return false, EnvThrowaway + " is not set: set it to this machine's host name, and only on a machine that is thrown away after the run"
+		case mark != name:
+			return false, fmt.Sprintf("%s is %q and this machine is %q: the variable must hold the host name of the machine it was set for", EnvThrowaway, mark, name)
+		}
+		return true, ""
+	case Binaries:
+		dir := h.getenv(EnvBin)
+		if dir == "" {
+			return false, EnvBin + " is not set: build the commands into a directory and name it there"
+		}
+		var missing []string
+		for _, name := range Commands {
+			if !h.isExec(filepath.Join(dir, name)) {
+				missing = append(missing, name)
+			}
+		}
+		if len(missing) == 0 {
+			return true, ""
+		}
+		return false, fmt.Sprintf("%s=%s holds no executable %s", EnvBin, dir, strings.Join(missing, ", "))
+	case Package:
+		if !h.isExec("/usr/bin/sandmeterd") {
+			return false, "the package is not installed: no /usr/bin/sandmeterd"
+		}
+		for _, unit := range socketUnits {
+			if h.exists(unit) {
+				return true, ""
+			}
+		}
+		return false, "the package is not installed: no sandmeter.socket unit"
 	}
 	return false, "not a prerequisite"
 }
