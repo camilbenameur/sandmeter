@@ -256,6 +256,18 @@ func (w *walker) visit(d *level, name string) {
 	}
 	w.stats.Scanned++
 
+	// Invariant: a name is one path component. Every call below resolves it
+	// relative to the descriptor of its directory, so it leads nowhere but
+	// into that directory, as long as it holds no separator. The kernel
+	// hands out no such name for the filesystems the layers live on, and
+	// ParseDirent has dropped "." and ".."; a name with a separator would
+	// come from a filesystem that cannot be trusted with anything, and
+	// ends the walk.
+	if strings.IndexByte(name, '/') >= 0 {
+		w.fail(fmt.Errorf("diff: directory %q of the upper layer lists the name %q, which is not one path component", d.path, name))
+		return
+	}
+
 	long := d.joinedLen(name) > w.b.PathBytes
 	if long {
 		w.reason(receipt.DiffReasonPath)

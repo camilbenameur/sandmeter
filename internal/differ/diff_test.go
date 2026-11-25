@@ -793,6 +793,29 @@ func TestUnreadableLowerLayerIsAnError(t *testing.T) {
 	}
 }
 
+// Every system call of the walk takes one name relative to the descriptor
+// of its directory. A name that is more than one path component would lead
+// out of that directory: it is refused before any call sees it.
+func TestNameWithASeparatorIsRefused(t *testing.T) {
+	outside := t.TempDir()
+	mkfile(t, outside, "secret", "must not be read")
+	upper := layer(t, nil, "d inner")
+	fd, err := openRoot(upper)
+	check(t, err)
+	defer unix.Close(fd)
+
+	rel, err := filepath.Rel(upper, outside)
+	check(t, err)
+	for _, name := range []string{"inner/..", "../" + filepath.Base(upper), rel + "/secret", "/etc/hostname"} {
+		w := &walker{ctx: context.Background(), b: DefaultBudget(), xattrs: kernelXattrs{}}
+		w.visit(&level{fd: fd}, name)
+		res, err := w.result()
+		if err == nil || res.Diff.Status != receipt.DiffError || len(res.Diff.Entries) != 0 || w.stats.FilesHashed != 0 {
+			t.Errorf("name %q: status %q, %d entries, error %v; want the walk to end without touching it", name, res.Diff.Status, len(res.Diff.Entries), err)
+		}
+	}
+}
+
 // The walk holds one descriptor per layer for each level it is in, and no
 // more: a deep tree cannot use up the descriptors of the service.
 func TestDescriptorsAreBoundedByDepthAndLayers(t *testing.T) {
