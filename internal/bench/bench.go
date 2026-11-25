@@ -1,355 +1,545 @@
-// Package bench measures the cost of isolation: how long a sandboxed command
-// takes to start, how long snapshots take, how much slower CPU and I/O work
-// runs than the same binaries without isolation, and how many sandboxes run
-// at once. Every number is printed with the machine and versions it came
-// from; numbers from different machines are not comparable.
+// Package bench measures what a sandboxed command costs: how long it takes
+// to run one in a session that is already started and in a session started
+// for it, how long snapshots and restores take, how much slower CPU and I/O
+// work runs than the same binaries without isolation, and what starting
+// many sandboxes at once adds.
+//
+// Every figure is wall time measured on the host, around the call a user of
+// the sandbox would make, and every column of the rendered table is defined
+// under it in those terms. The duration that the backend reports for a
+// command covers the command alone; it is kept as a row of its own, under
+// that name, and never passed off as the cost of a sandboxed command.
+//
+// A record carries the machine, the versions and every sample it was
+// computed from; numbers from different machines are not comparable. It
+// does not carry the machine's name.
+//
+// The package starts no sandbox itself: it measures through the two small
+// interfaces it declares, Sandboxes and Session.
 package bench
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"os"
-	"os/exec"
-	"runtime"
-	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
-	"github.com/camilbenameur/sandmeter/internal/engine"
-	"github.com/camilbenameur/sandmeter/internal/prototype/policy"
+	"github.com/camilbenameur/sandmeter/policy"
 )
 
-// Options select how much to measure.
+// Sandboxes starts the sessions that are measured.
+type Sandboxes interface {
+	// Probe says whether a backend can start a sandbox on this host,
+	// without starting one. It returns ErrUnknownBackend, wrapped, for a
+	// name that is not a backend.
+	Probe(ctx context.Context, backend string) (BackendInfo, error)
+	// Start starts a session on a backend.
+	Start(ctx context.Context, backend string, opts StartOptions) (Session, error)
+}
+
+// ErrUnknownBackend is what Probe wraps for a name that is not a backend.
+var ErrUnknownBackend = errors.New("unknown backend")
+
+// BackendInfo describes a backend that can run.
+type BackendInfo struct {
+	// Version is the version of the runtime the backend wraps, if any.
+	Version string
+}
+
+// StartOptions is what a measured session is started with.
+type StartOptions struct {
+	Image  string
+	Policy policy.Policy
+}
+
+// Session is one started sandbox.
+type Session interface {
+	Info() SessionInfo
+	// Run executes argv in the sandbox, waits for it and writes its signed
+	// record: the call a user of the sandbox makes for one command.
+	Run(ctx context.Context, argv []string) (Result, error)
+	// Snapshot freezes the writable layer and Restore goes back to a
+	// snapshot.
+	Snapshot(ctx context.Context) (string, error)
+	Restore(ctx context.Context, id string) error
+	Stop(ctx context.Context) error
+}
+
+// SessionInfo is what the benchmark needs to know about a session's image.
+type SessionInfo struct {
+	ImageDigest string
+	// Layers are the directories of the image's layers, bottom layer first:
+	// the baseline makes its root from them.
+	Layers []string
+}
+
+// Result is the outcome of one command.
+type Result struct {
+	ExitCode int
+	// Killed says why the sandbox killed the command; empty when it did not.
+	Killed string
+	Stderr []byte
+	// Duration is the run time of the command as the backend reports it.
+	Duration time.Duration
+}
+
+// Build identifies the program that measures.
+type Build struct {
+	Version, Commit string
+}
+
+// Options select how much to measure, and with what.
 type Options struct {
-	Image       string
-	Backends    []string
-	StartRuns   int // runs of "true" for start latency
-	SnapRuns    int // snapshot + restore cycles
-	Concurrency int // sandboxes started at once for the density test
+	Image string
+	// Backends are measured in this order.
+	Backends []string
+	// StartRuns is the number of samples of each start latency.
+	StartRuns int
+	// SnapRuns is the number of snapshot and restore cycles.
+	SnapRuns int
+	// Concurrency is the number of sandboxes started at once.
+	Concurrency int
+	// OverheadRuns is the number of samples of each overhead workload on
+	// each side; at least MinOverheadRuns.
+	OverheadRuns int
+	// CPUSeconds is how long the CPU loop is sized to run. A loop shorter
+	// than 5 s gives a ratio that the rendered record marks as unfit to
+	// publish.
+	CPUSeconds float64
+	// AllowMissingBaseline lets a run succeed when the baseline could not
+	// be measured: the ratios are then absent, with the reason.
+	AllowMissingBaseline bool
+	// IDBase and IDCount are the host ids the image's layers were extracted
+	// with: root of the baseline's child is mapped to them.
+	IDBase, IDCount uint32
+	// StateDir is a directory of the filesystem that holds the sandboxes'
+	// writable layers. The baseline writes its own next to them, and the
+	// record names the filesystem type.
+	StateDir string
+	Build    Build
+	// Now is the clock for the record's date; nil means time.Now.
+	Now func() time.Time
+	// Log receives progress lines; it may be nil.
+	Log func(string)
+
+	// newBaseline replaces NewBaseline in tests.
+	newBaseline func(info SessionInfo) (baselineRunner, error)
 }
 
-// Stat summarises durations in milliseconds.
-type Stat struct {
-	N              int
-	P50, P90, P99  float64
-	Min, Max, Mean float64
+// baselineRunner is the part of Baseline the measures use.
+type baselineRunner interface {
+	Run(ctx context.Context, script string) (BaselineRun, error)
+	Close() error
 }
 
-func summarise(ds []time.Duration) Stat {
-	if len(ds) == 0 {
-		return Stat{}
-	}
-	ms := make([]float64, len(ds))
-	sum := 0.0
-	for i, d := range ds {
-		ms[i] = float64(d.Microseconds()) / 1000
-		sum += ms[i]
-	}
-	sort.Float64s(ms)
-	q := func(p float64) float64 {
-		// Nearest-rank percentile: no interpolation, every value is a real sample.
-		i := int(p*float64(len(ms))+0.999999) - 1
-		if i < 0 {
-			i = 0
-		}
-		if i >= len(ms) {
-			i = len(ms) - 1
-		}
-		return ms[i]
-	}
-	return Stat{N: len(ms), P50: q(0.5), P90: q(0.9), P99: q(0.99), Min: ms[0], Max: ms[len(ms)-1], Mean: sum / float64(len(ms))}
-}
+// maxCPUSeconds keeps the CPU loop well inside the time limit of one
+// command under the default policy, on both sides and on a busy machine.
+const maxCPUSeconds = 30
 
-// BackendResult holds the measures of one backend.
-type BackendResult struct {
-	Backend  string
-	Version  string
-	Start    Stat // Exec of "true", end to end on the host side
-	Snapshot Stat
-	Restore  Stat
-	// CPU and IO compare the sandbox with a chroot into the same image
-	// layers (same binaries, no namespaces, no cgroup limits, no seccomp).
-	CPUSandbox, CPUBaseline Stat
-	IOSandbox, IOBaseline   Stat
-	// Density: Concurrency sandboxes running "sleep" at once.
-	DensityOK     int
-	DensityWallMS float64
-	DensityErr    string
-}
+// MinOverheadRuns is the least number of samples from which a minimum, a
+// median and a maximum are printed.
+const MinOverheadRuns = 10
 
-// Results is a full benchmark run.
-type Results struct {
-	Host     string
-	Kernel   string
-	CPUs     int
-	MemoryMB int64
-	Image    string
-	Digest   string
-	Date     time.Time
-	Backends []BackendResult
-}
-
-// Workloads, run with busybox sh from the image.
+// Sizes of the workloads that no option changes.
 const (
-	cpuWork = `i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done`
-	ioWork  = `dd if=/dev/zero of=/workspace/bench.bin bs=1M count=128 conv=fsync 2>/dev/null && rm /workspace/bench.bin`
+	// ioBytes is the size of the file the I/O workload copies.
+	ioBytes = 128 << 20
+	// restoreFileCount is the number of files created before the restore
+	// that is not the best case.
+	restoreFileCount = 1000
+	// sleepSeconds is how long each sandbox of the concurrency measure
+	// sleeps.
+	sleepSeconds = 2
+	// calibrationLoops is the size of the loop that is timed once to size
+	// the CPU workload.
+	calibrationLoops = 300_000
 )
 
-// Run measures every backend in opts.
-func Run(ctx context.Context, e *engine.Engine, opts Options, now time.Time) (Results, error) {
-	res := Results{CPUs: runtime.NumCPU(), Image: opts.Image, Date: now}
-	res.Host, _ = os.Hostname()
-	res.Kernel = kernel()
-	res.MemoryMB = memTotalMB()
-	for _, name := range opts.Backends {
-		br, digest, err := runBackend(ctx, e, name, opts)
-		if err != nil {
-			return res, fmt.Errorf("%s: %w", name, err)
+// Validate checks the options and puts the backend names in their plain
+// form. It is the whole check of what a command line can get wrong: nothing
+// is measured before it passes.
+func (o *Options) Validate() error {
+	var names []string
+	seen := map[string]bool{}
+	for _, name := range o.Backends {
+		name = strings.TrimSpace(name)
+		switch {
+		case name == "":
+			return errors.New("bench: an empty backend name (check the commas of -backends)")
+		case seen[name]:
+			return fmt.Errorf("bench: backend %q is listed twice", name)
 		}
-		res.Digest = digest
-		res.Backends = append(res.Backends, br)
+		seen[name] = true
+		names = append(names, name)
 	}
-	return res, nil
+	if len(names) == 0 {
+		return errors.New("bench: no backend to measure")
+	}
+	o.Backends = names
+	for _, n := range []struct {
+		name  string
+		value int
+	}{{"-n", o.StartRuns}, {"-snapshots", o.SnapRuns}, {"-concurrency", o.Concurrency}} {
+		if n.value < 1 {
+			return fmt.Errorf("bench: %s must be at least 1, got %d", n.name, n.value)
+		}
+	}
+	if o.OverheadRuns < MinOverheadRuns {
+		return fmt.Errorf("bench: -overhead-runs must be at least %d, got %d: a minimum, a median and a maximum of fewer samples say little", MinOverheadRuns, o.OverheadRuns)
+	}
+	if !(o.CPUSeconds > 0) || o.CPUSeconds > maxCPUSeconds {
+		return fmt.Errorf("bench: -cpu-seconds must be above 0 and at most %d, got %v", maxCPUSeconds, o.CPUSeconds)
+	}
+	if o.Image == "" {
+		return errors.New("bench: no image")
+	}
+	return nil
 }
 
-func benchPolicy() policy.Policy {
-	p := policy.Default()
-	p.Limits.Memory = "1GiB"
-	p.Limits.PIDs = 512
-	p.Limits.CPU = 1
-	p.Limits.Wall = "120s"
-	return p
+func (o *Options) logf(format string, args ...any) {
+	if o.Log != nil {
+		o.Log(fmt.Sprintf(format, args...))
+	}
 }
 
-func runBackend(ctx context.Context, e *engine.Engine, name string, opts Options) (BackendResult, string, error) {
-	br := BackendResult{Backend: name}
-	if v, ok := e.Backends[name].(engine.Versioner); ok {
-		br.Version = v.Version()
+// benchPolicy is the policy of every measured session: the built-in
+// default, so that what is measured is what a session gets when its policy
+// says nothing.
+func benchPolicy() policy.Policy { return policy.Default() }
+
+// Run measures every backend of opts, in order.
+//
+// Every backend is probed before the first is measured: a backend that
+// cannot run on this host fails the run at once, instead of after the
+// others were measured for nothing. A failure during the measures is
+// different: the record then holds everything measured so far, with the
+// failure marked on the backend it happened in, and is returned together
+// with the error.
+func Run(ctx context.Context, sb Sandboxes, opts Options) (Record, error) {
+	if err := opts.Validate(); err != nil {
+		return Record{}, err
 	}
-	s, err := e.Start(ctx, name, opts.Image, benchPolicy())
+	now := time.Now
+	if opts.Now != nil {
+		now = opts.Now
+	}
+	rec := Record{
+		Schema: Schema, Date: now().UTC(), Image: opts.Image,
+		Environment: environment(opts.StateDir, opts.Build),
+		Settings: Settings{
+			StartRuns: opts.StartRuns, SnapshotRuns: opts.SnapRuns, Concurrency: opts.Concurrency,
+			OverheadRuns: opts.OverheadRuns, CPUSeconds: opts.CPUSeconds, IOBytes: ioBytes, SleepSeconds: sleepSeconds,
+		},
+		Backends: []Backend{},
+	}
+	infos := make([]BackendInfo, len(opts.Backends))
+	for i, name := range opts.Backends {
+		info, err := sb.Probe(ctx, name)
+		if err != nil {
+			return rec, fmt.Errorf("bench: nothing was measured: %w", err)
+		}
+		infos[i] = info
+	}
+	for i, name := range opts.Backends {
+		opts.logf("%s: measuring", name)
+		br := Backend{Backend: name, Version: infos[i].Version}
+		err := measure(ctx, sb, opts, &br)
+		// A backend that failed before its first measure has samples of
+		// nothing; its measures still read as empty lists, not as null.
+		br.fill()
+		if err != nil {
+			br.Error = err.Error()
+			rec.Backends = append(rec.Backends, br)
+			rec.Error = fmt.Sprintf("backend %s failed: %v", name, err)
+			if rest := opts.Backends[i+1:]; len(rest) > 0 {
+				rec.Error += "; not measured: " + strings.Join(rest, ", ")
+			}
+			return rec, fmt.Errorf("bench: %s: %w", name, err)
+		}
+		rec.Backends = append(rec.Backends, br)
+	}
+	return rec, nil
+}
+
+// fill gives every measure that was not taken an empty list of samples.
+func (b *Backend) fill() {
+	for _, m := range []*Measure{&b.ExecWarm, &b.ColdSession, &b.CommandOnly, &b.Snapshot, &b.RestoreEmpty, &b.RestoreFiles,
+		&b.CPU.Sandbox, &b.CPU.Baseline, &b.IO.Sandbox, &b.IO.Baseline} {
+		if m.Samples == nil {
+			m.Samples = []float64{}
+		}
+	}
+}
+
+// stopTimeout bounds the stop of a session, which must happen even when the
+// run was cancelled.
+const stopTimeout = 2 * time.Minute
+
+func stop(ctx context.Context, s Session) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTimeout)
+	defer cancel()
+	return s.Stop(ctx)
+}
+
+// timed runs argv in s and returns the wall time of the call, seen from
+// here, and the duration the backend reports. A command that does not exit
+// with status 0 is an error: every workload of the benchmark must succeed
+// for its time to mean anything.
+func timed(ctx context.Context, s Session, argv ...string) (wall, reported time.Duration, err error) {
+	start := time.Now()
+	res, err := s.Run(ctx, argv)
+	wall = time.Since(start)
 	if err != nil {
-		return br, "", err
+		return 0, 0, fmt.Errorf("%s: %w", strings.Join(argv, " "), err)
 	}
-	defer s.Stop(context.Background())
-	digest := s.Image.Digest
-
-	timeRun := func(argv ...string) (time.Duration, error) {
-		o, err := s.Run(ctx, argv)
-		if err != nil {
-			return 0, err
+	if res.ExitCode != 0 || res.Killed != "" {
+		why := fmt.Sprintf("exit status %d", res.ExitCode)
+		if res.Killed != "" {
+			why = "killed: " + res.Killed
 		}
-		if o.Result.ExitCode != 0 {
-			return 0, fmt.Errorf("%v: exit %d: %s", argv, o.Result.ExitCode, o.Result.Stderr)
-		}
-		return o.Result.Duration, nil
+		return 0, 0, fmt.Errorf("%s: %s: %s", strings.Join(argv, " "), why, clip(strings.TrimSpace(string(res.Stderr)), 300))
 	}
+	return wall, res.Duration, nil
+}
 
-	// Warm up caches (page cache of the image, runsc binary) once.
-	if _, err := timeRun("true"); err != nil {
-		return br, digest, err
+// measure takes every measure of one backend, filling br as it goes: when
+// it returns an error, br holds what was measured before it.
+func measure(ctx context.Context, sb Sandboxes, opts Options, br *Backend) (err error) {
+	start := StartOptions{Image: opts.Image, Policy: benchPolicy()}
+	s, err := sb.Start(ctx, br.Backend, start)
+	if err != nil {
+		return fmt.Errorf("start a session: %w", err)
 	}
-	var starts []time.Duration
+	defer func() {
+		if stopErr := stop(ctx, s); stopErr != nil && err == nil {
+			err = fmt.Errorf("stop the session: %w", stopErr)
+		}
+	}()
+	info := s.Info()
+	br.ImageDigest = info.ImageDigest
+
+	// Exec in a warm session. One run first, unmeasured, to fill the caches
+	// (the page cache of the image, the runtime's binary).
+	if _, _, err := timed(ctx, s, "true"); err != nil {
+		return err
+	}
+	var warm, reported []time.Duration
 	for i := 0; i < opts.StartRuns; i++ {
-		d, err := timeRun("true")
+		w, r, err := timed(ctx, s, "true")
 		if err != nil {
-			return br, digest, err
+			return err
 		}
-		starts = append(starts, d)
+		warm, reported = append(warm, w), append(reported, r)
 	}
-	br.Start = summarise(starts)
+	br.ExecWarm, br.CommandOnly = summarise(warm), summarise(reported)
 
-	var snaps, restores []time.Duration
-	if _, err := timeRun("sh", "-c", "dd if=/dev/zero of=/workspace/blob bs=1M count=64 2>/dev/null"); err != nil {
-		return br, digest, err
+	// Cold session: start, one command, stop.
+	var cold []time.Duration
+	for i := 0; i < opts.StartRuns; i++ {
+		t0 := time.Now()
+		cs, err := sb.Start(ctx, br.Backend, start)
+		if err != nil {
+			return fmt.Errorf("cold session %d: start: %w", i, err)
+		}
+		_, _, runErr := timed(ctx, cs, "true")
+		stopErr := stop(ctx, cs)
+		if err := errors.Join(runErr, stopErr); err != nil {
+			return fmt.Errorf("cold session %d: %w", i, err)
+		}
+		cold = append(cold, time.Since(t0))
+	}
+	br.ColdSession = summarise(cold)
+
+	if err := measureSnapshots(ctx, s, opts, br); err != nil {
+		return err
+	}
+	if err := measureOverhead(ctx, s, info, opts, br); err != nil {
+		return err
+	}
+	return measureConcurrency(ctx, sb, start, opts, br)
+}
+
+// measureSnapshots times snapshots and the two kinds of restore.
+func measureSnapshots(ctx context.Context, s Session, opts Options, br *Backend) error {
+	br.RestoreFileCount = restoreFileCount
+	// Something of a realistic size below the snapshots.
+	if _, _, err := timed(ctx, s, "sh", "-c", "dd if=/dev/zero of=/workspace/blob bs=1M count=64 2>/dev/null"); err != nil {
+		return err
 	}
 	base, err := s.Snapshot(ctx)
 	if err != nil {
-		return br, digest, err
+		return fmt.Errorf("snapshot: %w", err)
 	}
+	var snaps, empty, files []time.Duration
+	defer func() {
+		br.Snapshot, br.RestoreEmpty, br.RestoreFiles = summarise(snaps), summarise(empty), summarise(files)
+	}()
 	for i := 0; i < opts.SnapRuns; i++ {
-		if _, err := timeRun("sh", "-c", fmt.Sprintf("echo %d > /workspace/n", i)); err != nil {
-			return br, digest, err
+		if _, _, err := timed(ctx, s, "sh", "-c", fmt.Sprintf("echo %d > /workspace/n", i)); err != nil {
+			return err
 		}
 		t0 := time.Now()
 		if _, err := s.Snapshot(ctx); err != nil {
-			// The snapshot chain is capped; stop measuring rather than fail.
+			// A backend caps the number of snapshots of a session. That is
+			// not a failure of the benchmark, but the reader must know that
+			// fewer were measured than asked.
+			br.SnapshotNote = fmt.Sprintf("%d of the %d snapshots asked for were measured, then the backend refused another: %v", len(snaps), opts.SnapRuns, err)
 			break
 		}
 		snaps = append(snaps, time.Since(t0))
+		// The snapshot left the writable layer empty: this restore has
+		// nothing to discard.
 		t0 = time.Now()
 		if err := s.Restore(ctx, base); err != nil {
-			return br, digest, err
+			return fmt.Errorf("restore: %w", err)
 		}
-		restores = append(restores, time.Since(t0))
+		empty = append(empty, time.Since(t0))
 	}
-	br.Snapshot, br.Restore = summarise(snaps), summarise(restores)
-
-	// Overhead against a chroot into the same layers.
-	upperRoot := mergedRoot(s)
-	var cpuS, cpuB, ioS, ioB []time.Duration
-	for i := 0; i < 5; i++ {
-		d, err := timeRun("sh", "-c", cpuWork)
-		if err != nil {
-			return br, digest, err
+	fill := fmt.Sprintf("i=0; while [ $i -lt %d ]; do : > /workspace/f$i; i=$((i+1)); done", restoreFileCount)
+	for i := 0; i < opts.SnapRuns; i++ {
+		if _, _, err := timed(ctx, s, "sh", "-c", fill); err != nil {
+			return err
 		}
-		cpuS = append(cpuS, d)
-		d, err = timeRun("sh", "-c", ioWork)
-		if err != nil {
-			return br, digest, err
-		}
-		ioS = append(ioS, d)
-		if upperRoot != "" {
-			if d, err := chrootRun(ctx, upperRoot, cpuWork); err == nil {
-				cpuB = append(cpuB, d)
-			}
-			if d, err := chrootRun(ctx, upperRoot, ioWork); err == nil {
-				ioB = append(ioB, d)
-			}
-		}
-	}
-	br.CPUSandbox, br.CPUBaseline = summarise(cpuS), summarise(cpuB)
-	br.IOSandbox, br.IOBaseline = summarise(ioS), summarise(ioB)
-
-	// Density.
-	n := opts.Concurrency
-	if n > 0 {
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-		ok := 0
-		var firstErr error
 		t0 := time.Now()
-		for i := 0; i < n; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				ds, err := e.Start(ctx, name, opts.Image, benchPolicy())
-				if err == nil {
-					defer ds.Stop(context.Background())
-					var o engine.Output
-					o, err = ds.Run(ctx, []string{"sleep", "2"})
-					if err == nil && o.Result.ExitCode != 0 {
-						err = fmt.Errorf("exit %d", o.Result.ExitCode)
-					}
-				}
-				mu.Lock()
-				defer mu.Unlock()
-				if err == nil {
-					ok++
-				} else if firstErr == nil {
-					firstErr = err
-				}
-			}()
+		if err := s.Restore(ctx, base); err != nil {
+			return fmt.Errorf("restore after %d files: %w", restoreFileCount, err)
 		}
-		wg.Wait()
-		br.DensityOK = ok
-		br.DensityWallMS = float64(time.Since(t0).Milliseconds())
-		if firstErr != nil {
-			br.DensityErr = firstErr.Error()
-		}
+		files = append(files, time.Since(t0))
 	}
-	return br, digest, nil
+	return nil
 }
 
-// mergedRoot returns the mounted overlay of a session, for the baseline.
-func mergedRoot(s *engine.Session) string {
-	if m, ok := s.Sandbox().(interface{ Merged() string }); ok {
-		return m.Merged()
-	}
-	return ""
+// The two overhead workloads. Both are plain busybox shell, touch nothing
+// under /dev, and are run word for word on both sides.
+func cpuScript(loops int64) string {
+	return fmt.Sprintf("i=0; while [ $i -lt %d ]; do i=$((i+1)); done", loops)
 }
 
-// chrootRun runs a workload with the image's busybox in a plain chroot.
-func chrootRun(ctx context.Context, root, script string) (time.Duration, error) {
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", script)
-	cmd.Path = "/bin/sh"
-	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
-	cmd.Dir = "/"
-	cmd.SysProcAttr = &syscall.SysProcAttr{Chroot: root}
-	t0 := time.Now()
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return 0, fmt.Errorf("chroot baseline: %w: %s", err, out)
-	}
-	return time.Since(t0), nil
-}
+const ioScript = "dd if=/workspace/seed of=/workspace/bench.bin bs=1M conv=fsync 2>&1 && rm /workspace/bench.bin"
 
-func kernel() string {
-	var u syscall.Utsname
-	if err := syscall.Uname(&u); err != nil {
-		return "unknown"
-	}
-	b := make([]byte, 0, len(u.Release))
-	for _, c := range u.Release {
-		if c == 0 {
-			break
-		}
-		b = append(b, byte(c))
-	}
-	return string(b)
-}
-
-func memTotalMB() int64 {
-	data, err := os.ReadFile("/proc/meminfo")
+// measureOverhead runs the CPU and I/O workloads in the sandbox and in the
+// baseline, interleaved, so that both sides see the same machine load.
+func measureOverhead(ctx context.Context, s Session, info SessionInfo, opts Options, br *Backend) error {
+	// Size the CPU loop on this machine: time a short loop in the sandbox,
+	// by the backend's own clock, and scale it to the time asked for.
+	_, reported, err := timed(ctx, s, "sh", "-c", cpuScript(calibrationLoops))
 	if err != nil {
-		return 0
+		return err
 	}
-	var kb int64
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "MemTotal:") {
-			fmt.Sscanf(strings.TrimPrefix(line, "MemTotal:"), "%d", &kb)
+	if reported <= 0 {
+		return errors.New("the backend reported no duration for the calibration loop")
+	}
+	loops := int64(float64(calibrationLoops) * opts.CPUSeconds / reported.Seconds())
+	loops = max(loops, calibrationLoops)
+	cpu := cpuScript(loops)
+	br.CPU.Work, br.IO.Work = loops, ioBytes
+
+	// The file the I/O workload copies, made once on each side.
+	if _, _, err := timed(ctx, s, "sh", "-c", fmt.Sprintf("dd if=/dev/zero of=/workspace/seed bs=1M count=%d 2>/dev/null", ioBytes>>20)); err != nil {
+		return err
+	}
+	newBaseline := opts.newBaseline
+	if newBaseline == nil {
+		newBaseline = func(info SessionInfo) (baselineRunner, error) {
+			return NewBaseline(info.Layers, opts.IDBase, opts.IDCount, opts.StateDir, ioBytes)
 		}
 	}
-	return kb / 1024
+	baseline, baseErr := newBaseline(info)
+	if baseErr != nil {
+		baseline = nil
+		br.CPU.BaselineError, br.IO.BaselineError = baseErr.Error(), baseErr.Error()
+	} else {
+		defer func() {
+			if err := baseline.Close(); err != nil {
+				opts.logf("%s: %v", br.Backend, err)
+			}
+		}()
+	}
+
+	var cpuS, cpuB, ioS, ioB []time.Duration
+	defer func() {
+		br.CPU.Sandbox, br.CPU.Baseline = summarise(cpuS), summarise(cpuB)
+		br.IO.Sandbox, br.IO.Baseline = summarise(ioS), summarise(ioB)
+	}()
+	// base runs one workload in the baseline and keeps its time. The first
+	// failure ends the baseline of that workload: its error is kept and
+	// shown, and no ratio is made from the samples taken before it.
+	base := func(script string, o *Overhead, samples *[]time.Duration) {
+		if baseline == nil || o.BaselineError != "" {
+			return
+		}
+		run, err := baseline.Run(ctx, script)
+		if err != nil {
+			o.BaselineError = err.Error()
+			return
+		}
+		proof := run.Proof
+		br.BaselineChild = &proof
+		*samples = append(*samples, run.Wall)
+	}
+	for i := 0; i < opts.OverheadRuns; i++ {
+		w, _, err := timed(ctx, s, "sh", "-c", cpu)
+		if err != nil {
+			return err
+		}
+		cpuS = append(cpuS, w)
+		base(cpu, &br.CPU, &cpuB)
+		if w, _, err = timed(ctx, s, "sh", "-c", ioScript); err != nil {
+			return err
+		}
+		ioS = append(ioS, w)
+		base(ioScript, &br.IO, &ioB)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if !opts.AllowMissingBaseline {
+		for _, o := range []struct {
+			name string
+			o    Overhead
+		}{{"CPU", br.CPU}, {"I/O", br.IO}} {
+			if o.o.BaselineError != "" {
+				return fmt.Errorf("the %s baseline could not be measured, so there is no ratio (-allow-missing-baseline accepts that): %s", o.name, o.o.BaselineError)
+			}
+		}
+	}
+	return nil
 }
 
-// Markdown renders the results as tables.
-func (r Results) Markdown() string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Machine: %d vCPU, %d MB RAM, kernel %s. Image %s (%s). %s.\n\n",
-		r.CPUs, r.MemoryMB, r.Kernel, r.Image, short(r.Digest), r.Date.UTC().Format("2006-01-02"))
-	fmt.Fprintf(&b, "| Backend | Start p50 | Start p90 | Start p99 | Snapshot p50 | Restore p50 | CPU loop vs chroot | 128 MiB fsync write vs chroot | %s |\n", "Concurrent sandboxes")
-	fmt.Fprintf(&b, "|---|---|---|---|---|---|---|---|---|\n")
-	for _, x := range r.Backends {
-		fmt.Fprintf(&b, "| %s | %.1f ms | %.1f ms | %.1f ms | %.1f ms | %.1f ms | %s | %s | %s |\n",
-			name(x), x.Start.P50, x.Start.P90, x.Start.P99, x.Snapshot.P50, x.Restore.P50,
-			ratio(x.CPUSandbox, x.CPUBaseline), ratio(x.IOSandbox, x.IOBaseline), density(x))
+// measureConcurrency starts opts.Concurrency sessions at once, each running
+// a sleep, and records how long the whole took above the sleep.
+func measureConcurrency(ctx context.Context, sb Sandboxes, start StartOptions, opts Options, br *Backend) error {
+	n := opts.Concurrency
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ok := 0
+	var firstErr error
+	t0 := time.Now()
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := sb.Start(ctx, br.Backend, start)
+			if err == nil {
+				_, _, err = timed(ctx, s, "sleep", fmt.Sprint(sleepSeconds))
+				err = errors.Join(err, stop(ctx, s))
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				ok++
+			} else if firstErr == nil {
+				firstErr = err
+			}
+		}()
 	}
-	fmt.Fprintf(&b, "\nStart = host-side wall time of running `true` in a fresh sandbox (namespaces, cgroup, init, exec, teardown); n=%d per backend. Overhead ratios compare medians of 5 runs against a plain chroot into the same image layers, which still pays process start but no isolation.\n", firstN(r))
-	return b.String()
-}
-
-func name(x BackendResult) string {
-	if x.Version != "" {
-		return fmt.Sprintf("%s (%s)", x.Backend, x.Version)
+	wg.Wait()
+	wall := float64(time.Since(t0).Microseconds()) / 1000
+	br.Concurrency = Concurrency{Requested: n, OK: ok, WallMS: wall, SleepMS: sleepSeconds * 1000, AboveSleepMS: wall - sleepSeconds*1000}
+	if firstErr != nil {
+		br.Concurrency.Error = firstErr.Error()
 	}
-	return x.Backend
-}
-
-func ratio(s, base Stat) string {
-	if s.N == 0 || base.N == 0 || base.P50 == 0 {
-		return "n/a"
-	}
-	return fmt.Sprintf("%.0f ms vs %.0f ms (x%.2f)", s.P50, base.P50, s.P50/base.P50)
-}
-
-func density(x BackendResult) string {
-	if x.DensityErr != "" {
-		return fmt.Sprintf("%d ok in %.0f ms (first error: %s)", x.DensityOK, x.DensityWallMS, x.DensityErr)
-	}
-	return fmt.Sprintf("%d ok in %.0f ms", x.DensityOK, x.DensityWallMS)
-}
-
-func firstN(r Results) int {
-	if len(r.Backends) == 0 {
-		return 0
-	}
-	return r.Backends[0].Start.N
-}
-
-func short(h string) string {
-	if len(h) > 19 {
-		return h[:19]
-	}
-	return h
+	return ctx.Err()
 }

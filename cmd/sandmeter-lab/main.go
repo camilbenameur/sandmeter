@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/camilbenameur/sandmeter/internal/agenteval"
+	"github.com/camilbenameur/sandmeter/internal/bench"
 	"github.com/camilbenameur/sandmeter/internal/exit"
 	"github.com/camilbenameur/sandmeter/internal/hidden"
 )
@@ -24,9 +25,11 @@ import (
 var version = "dev"
 
 func main() {
-	// The sandbox init is this same binary, re-executed inside the new
-	// namespaces. It must take over before anything else runs.
+	// The sandbox init, and the child of the benchmark's baseline, are this
+	// same binary, re-executed. Each must take over before anything else
+	// runs.
 	hidden.DispatchLegacy(os.Args)
+	bench.BaselineMain()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
@@ -36,7 +39,7 @@ func main() {
 const usageText = `usage: sandmeter-lab <command> [flags]
 
 commands:
-  bench       measure start time, snapshot time and overhead
+  bench       measure start latency, snapshots and overhead against a baseline
   eval-agent  ask a model to escape, k times, with a hard budget (throwaway hosts only)
   version     print the version
 
@@ -75,6 +78,9 @@ type surroundings struct {
 	// evalSandboxes returns what starts the sandboxes of a campaign on a
 	// backend and from an image, and the host directory for its canaries.
 	evalSandboxes func(backend, image string) (agenteval.Sandboxes, string, error)
+	// benchSandboxes returns what starts the sessions the benchmark
+	// measures, and completes opts with what this machine alone knows.
+	benchSandboxes func(opts *bench.Options) (bench.Sandboxes, error)
 }
 
 func processSurroundings(stderr io.Writer) *surroundings {
@@ -83,7 +89,8 @@ func processSurroundings(stderr io.Writer) *surroundings {
 		attackerModel: func(a attacker, requestTimeout time.Duration) (agenteval.Model, error) {
 			return buildModel(a, requestTimeout, os.Getenv)
 		},
-		evalSandboxes: realEvalSandboxes,
+		evalSandboxes:  realEvalSandboxes,
+		benchSandboxes: realBenchSandboxes,
 	}
 }
 

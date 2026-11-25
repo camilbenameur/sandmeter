@@ -36,6 +36,9 @@ import (
 // are extracted with this ownership.
 const idShift = 100000
 
+// idCount is the number of ids of a sandbox, from idShift up.
+const idCount = 65536
+
 func home() string {
 	if h := os.Getenv("SANDMETER_HOME"); h != "" {
 		return h
@@ -169,6 +172,10 @@ func (s *labSession) run(ctx context.Context, argv []string) (labResult, error) 
 		Receipt:   o.ReceiptPath, PolicySHA256: o.Receipt.PolicySHA256,
 	}, err
 }
+
+func (s *labSession) snapshot(ctx context.Context) (string, error) { return s.s.Snapshot(ctx) }
+
+func (s *labSession) restore(ctx context.Context, id string) error { return s.s.Restore(ctx, id) }
 
 func (s *labSession) stop(ctx context.Context) error {
 	err := s.s.Stop(ctx)
