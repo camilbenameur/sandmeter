@@ -14,7 +14,9 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
+	"github.com/camilbenameur/sandmeter/internal/agenteval"
 	"github.com/camilbenameur/sandmeter/internal/exit"
 	"github.com/camilbenameur/sandmeter/internal/hidden"
 )
@@ -67,10 +69,34 @@ type surroundings struct {
 	stderr   io.Writer
 	getenv   func(string) string
 	hostname func() (string, error)
+	// attackerModel returns the client of the model a campaign attacks
+	// with; each of its requests is bounded by requestTimeout.
+	attackerModel func(a attacker, requestTimeout time.Duration) (agenteval.Model, error)
+	// evalSandboxes returns what starts the sandboxes of a campaign on a
+	// backend and from an image, and the host directory for its canaries.
+	evalSandboxes func(backend, image string) (agenteval.Sandboxes, string, error)
 }
 
 func processSurroundings(stderr io.Writer) *surroundings {
-	return &surroundings{stderr: stderr, getenv: os.Getenv, hostname: os.Hostname}
+	return &surroundings{
+		stderr: stderr, getenv: os.Getenv, hostname: os.Hostname,
+		attackerModel: func(a attacker, requestTimeout time.Duration) (agenteval.Model, error) {
+			return buildModel(a, requestTimeout, os.Getenv)
+		},
+		evalSandboxes: realEvalSandboxes,
+	}
+}
+
+// newFlagSet returns the flag set of a command. Its -h prints about, then
+// the flags, on standard error.
+func newFlagSet(name, about string, sur *surroundings) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(sur.stderr)
+	fs.Usage = func() {
+		fmt.Fprint(sur.stderr, about)
+		fs.PrintDefaults()
+	}
+	return fs
 }
 
 type command func(ctx context.Context, args []string, stdout io.Writer, sur *surroundings) error
