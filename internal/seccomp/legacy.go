@@ -86,11 +86,13 @@ var archOptional = map[string]bool{
 
 // Default returns the deny list used by the sandbox.
 //
-// chroot is denied. It needs CAP_SYS_CHROOT, which the sandboxed process
-// should not hold anyway, and the sandbox already switches roots with
-// pivot_root before the filter is installed. Allowing chroot would only
-// matter to tools such as fakeroot or debootstrap, which are not what an
-// agent sandbox runs.
+// chroot is denied. The sandbox already switches roots with pivot_root
+// before the filter is installed. The table of kept capabilities
+// (internal/caps) leaves CAP_SYS_CHROOT out, but the backends that call this
+// function still drop capabilities from a list of their own, which keeps it:
+// for them the filter, not the capability set, is what refuses the call.
+// Allowing chroot would only matter to tools such as fakeroot or
+// debootstrap, which are not what an agent sandbox runs.
 //
 // personality is denied, which also makes the harmless personality(0xffffffff)
 // query fail with EPERM. A few tools (setarch, some test runners) call it; for
