@@ -1,15 +1,16 @@
+//go:build linux
+
 package seccomp
 
 import "golang.org/x/sys/unix"
 
 // nativeArch is the AUDIT_ARCH value the filter accepts.
-const nativeArch = unix.AUDIT_ARCH_X86_64
+const nativeArch = unix.AUDIT_ARCH_AARCH64
 
-// x32Bit marks x32-ABI syscall numbers. They share AUDIT_ARCH_X86_64, so the
-// arch check alone would let them bypass a number-based deny list.
-const x32Bit = 0x40000000
+// x32Bit is zero: arm64 has no x32-style alternate numbering.
+const x32Bit = 0
 
-// syscallNumbers maps syscall names to numbers for amd64. Names the kernel
+// syscallNumbers maps syscall names to numbers for arm64. Names the kernel
 // does not have on this architecture are absent; see archOptional.
 var syscallNumbers = map[string]uint32{
 	"mount":             unix.SYS_MOUNT,
@@ -64,8 +65,4 @@ var syscallNumbers = map[string]uint32{
 	"clone":             unix.SYS_CLONE,
 	"clone3":            unix.SYS_CLONE3,
 	"nfsservctl":        unix.SYS_NFSSERVCTL,
-	"iopl":              unix.SYS_IOPL,
-	"ioperm":            unix.SYS_IOPERM,
-	"uselib":            unix.SYS_USELIB,
-	"_sysctl":           unix.SYS__SYSCTL,
 }

@@ -1,7 +1,11 @@
-// Package seccomp builds and installs a seccomp-BPF deny-list filter by hand.
-//
-// The filter is classic BPF assembled in Go: no libseccomp, no cgo. It is meant
-// for the last step before execve in the sandbox's child process.
+//go:build linux && (amd64 || arm64)
+
+// This file, the two legacy_<arch>.go tables and legacy_test.go are the
+// deny-list filter that the two backends build and install today: Profile,
+// Default, Profile.Names, Profile.DenyNamespaceFlags, Profile.Build and
+// Install. They serve the backends until those select a profile by name, and
+// are deleted then. What they emit does not change in the meantime, and
+// nothing else in the package uses an identifier they declare.
 //
 // What this filter does:
 //
@@ -23,6 +27,7 @@
 //
 // The filter is attached to the calling thread only and is inherited by
 // children and across execve. See Install.
+
 package seccomp
 
 import (
