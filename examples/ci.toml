@@ -1,0 +1,27 @@
+# A job on a CI runner: no network, and everything a command writes held in
+# memory under a hard quota, so that a job can neither fill the runner's disk
+# nor leave anything on it.
+#
+# Needs from the operator (operator-config.toml in this directory grants all
+# of it):
+#   - ceiling.limits: cpu, memory, pids, wall and disk at least as large as
+#     below. The disk quota of the built-in ceiling is 512MiB;
+#   - ceiling.storage: upper = "tmpfs", which the built-in ceiling grants.
+#
+# The writable layer is charged to the memory limit: memory has to hold the
+# quota and what the job's processes use.
+
+version = 2
+
+[limits]
+cpu = 2
+memory = "2GiB"
+pids = 1024
+wall = "30m"
+disk = "1GiB"
+
+[storage]
+upper = "tmpfs"
+
+[network]
+mode = "none"

@@ -1,0 +1,37 @@
+# Fetching packages: a session that reaches the package registries of
+# Python, Node.js and Go through the egress proxy, by name, and nothing else.
+#
+# The default image has none of pip, npm or go. Run this policy with an image
+# that contains the tool it is for:
+#
+#   docker.io/library/python:3.13-alpine   for pip
+#   docker.io/library/node:22-alpine       for npm
+#   docker.io/library/golang:1.27-alpine   for go
+#
+# Needs from the operator (operator-config.toml in this directory grants all
+# of it):
+#   - ceiling.network: mode = "proxy" and these destinations in allow;
+#   - ceiling.limits: memory and wall at least as large as below;
+#   - images.allow: the image, and either images.pull = true or the image
+#     pulled beforehand by root.
+#
+# A registry that accepts uploads is a way out for whatever the sandbox can
+# read. Keep the list to what the task needs.
+
+version = 2
+
+[limits]
+memory = "1GiB"
+wall = "10m"
+
+[network]
+mode = "proxy"
+# An entry without a port is for port 443, where the proxy also requires a
+# TLS handshake that names the host.
+allow = [
+  "pypi.org",
+  "files.pythonhosted.org",
+  "registry.npmjs.org",
+  "proxy.golang.org",
+  "sum.golang.org",
+]
