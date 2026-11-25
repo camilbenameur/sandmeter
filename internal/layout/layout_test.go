@@ -500,6 +500,85 @@ func TestEnsureClosesTheStoreItUses(t *testing.T) {
 	}
 }
 
+// TestARefusedDirectoryKeepsItsMode: the path of a store is the operator's
+// choice. One that names, by mistake, a directory other users share must be
+// refused as it stands. Closing it to everybody else first, and refusing it
+// afterwards, would break the host on the way to saying no.
+func TestARefusedDirectoryKeepsItsMode(t *testing.T) {
+	for name, tc := range map[string]struct {
+		store   Store
+		mode    os.FileMode
+		prepare func(t *testing.T, dir string)
+		upgrade func(int) error
+		want    error
+	}{
+		"content sandmeter did not write": {
+			store: StoreState, mode: 0o755,
+			prepare: func(t *testing.T, dir string) {
+				if err := os.Mkdir(filepath.Join(dir, "projects"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			upgrade: func(int) error { return errors.New("upgrade called") },
+			want:    ErrUnknownContent,
+		},
+		"a directory everybody writes to": {
+			store: StoreState, mode: 0o777 | os.ModeSticky,
+			prepare: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, "somebody-elses.tmp"), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: ErrUnknownContent,
+		},
+		"a store of a newer sandmeter": {
+			store: StoreReceipts, mode: 0o750,
+			prepare: func(t *testing.T, dir string) { writeFormat(t, dir, "receipts 7\n") },
+			upgrade: func(int) error { return errors.New("upgrade called") },
+			want:    ErrNewerFormat,
+		},
+		"an older store that nobody upgrades": {
+			store: StoreImages, mode: 0o755,
+			prepare: func(t *testing.T, dir string) {
+				if err := os.Mkdir(filepath.Join(dir, "layers"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: ErrOlderFormat,
+		},
+		"a format file nobody can read": {
+			store: StoreKeys, mode: 0o755,
+			prepare: func(t *testing.T, dir string) { writeFormat(t, dir, "keys one\n") },
+			upgrade: func(int) error { return errors.New("upgrade called") },
+		},
+	} {
+		dir := t.TempDir()
+		tc.prepare(t, dir)
+		if err := os.Chmod(dir, tc.mode); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = Ensure(dir, tc.store, tc.upgrade)
+		if err == nil || (tc.want != nil && !errors.Is(err, tc.want)) {
+			t.Errorf("%s: Ensure = %v, want a refusal (%v)", name, err, tc.want)
+		}
+		fi, serr := os.Lstat(dir)
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		if got := fi.Mode() & (os.ModePerm | os.ModeSticky); got != tc.mode {
+			t.Errorf("%s: the directory was refused and its mode went from %v to %v", name, tc.mode, got)
+		}
+		after, _ := os.ReadDir(dir)
+		if len(after) != len(before) {
+			t.Errorf("%s: the directory was refused and holds %v, where it held %v", name, after, before)
+		}
+	}
+}
+
 // together runs fn in several goroutines that start at the same instant, the
 // way the workers of several connections start, and returns their errors.
 func together(callers int, fn func() error) []error {
@@ -708,6 +787,45 @@ func TestReadFormatDoesNotFollowALink(t *testing.T) {
 	if v, err := ReadFormat(dir, StoreImages); err == nil {
 		t.Errorf("ReadFormat followed a link and read %d", v)
 	}
+}
+
+// TestTheFormatFileIsARegularFile: anything else under that name is refused,
+// and at once: opening a FIFO for reading waits for a writer that never
+// comes, and a start of the service must not hang on one.
+func TestTheFormatFileIsARegularFile(t *testing.T) {
+	for name, create := range map[string]func(p string) error{
+		"a FIFO":      func(p string) error { return syscall.Mkfifo(p, 0o600) },
+		"a directory": func(p string) error { return os.Mkdir(p, 0o700) },
+	} {
+		dir := t.TempDir()
+		if err := create(filepath.Join(dir, FormatFile)); err != nil {
+			t.Fatal(err)
+		}
+		done := async(func() error {
+			if v, err := ReadFormat(dir, StoreState); err == nil {
+				return fmt.Errorf("ReadFormat = %d, want an error", v)
+			}
+			if err := Ensure(dir, StoreState, func(int) error { return nil }); err == nil {
+				return errors.New("Ensure accepted the directory")
+			}
+			return nil
+		})
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("%s named %s: %v", name, FormatFile, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s named %s: reading the format still waits", name, FormatFile)
+		}
+	}
+}
+
+// async runs fn in a goroutine and returns the channel its result comes on.
+func async(fn func() error) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- fn() }()
+	return done
 }
 
 func TestEveryStoreHasAFormat(t *testing.T) {

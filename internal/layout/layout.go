@@ -47,12 +47,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -365,54 +365,16 @@ const formatTemp = ".format-*"
 // that of the instant before another process marked the store. A caller that
 // acts on the format calls Ensure, which reads it under the store's lock.
 func ReadFormat(dir string, s Store) (int, error) {
-	// O_NOFOLLOW: the file is ours to write and is never a link. A link here
-	// would mean that someone else shaped the directory.
-	f, err := os.OpenFile(filepath.Join(dir, FormatFile), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if errors.Is(err, os.ErrNotExist) {
-		entries, derr := os.ReadDir(dir)
-		if errors.Is(derr, os.ErrNotExist) {
-			return -1, nil
-		}
-		if derr != nil {
-			return 0, derr
-		}
-		content, first := 0, false
-		for _, e := range entries {
-			if e.Name() == "lost+found" && e.IsDir() {
-				continue
-			}
-			if stale, _ := path.Match(formatTemp, e.Name()); stale && e.Type().IsRegular() {
-				continue
-			}
-			content++
-			for _, pattern := range firstLayout[s] {
-				if ok, _ := path.Match(pattern, e.Name()); ok {
-					first = true
-				}
-			}
-		}
-		switch {
-		case content == 0:
-			return -1, nil
-		case first:
-			return 0, nil
-		}
-		return 0, fmt.Errorf("%s has no format file and %w (%s): it is not taken for the %s store. Move the directory away, or give sandmeter an empty one",
-			strconv.Quote(dir), ErrUnknownContent, plural(content, "entry", "entries"), s)
+	fd, err := openDir(dir, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return -1, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("format file of %s: %w", strconv.Quote(dir), err)
+		return 0, fmt.Errorf("open the %s store %s: %w", s, strconv.Quote(dir), err)
 	}
-	defer f.Close()
-	buf := make([]byte, 64)
-	n, _ := f.Read(buf)
-	line := string(buf[:n])
-	name, num, ok := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
-	v, perr := strconv.Atoi(num)
-	if !ok || name != string(s) || perr != nil || v < 1 || strconv.Itoa(v) != num || !strings.HasSuffix(line, "\n") {
-		return 0, fmt.Errorf("format file of %s: want one line %q with a version, found %q", strconv.Quote(dir), string(s)+" <n>", line)
-	}
-	return v, nil
+	d := &storeDir{fd: fd, path: dir}
+	defer d.close()
+	return d.readFormat(s)
 }
 
 func plural(n int, one, many string) string {
@@ -422,43 +384,236 @@ func plural(n int, one, many string) string {
 	return strconv.Itoa(n) + " " + many
 }
 
-// markCurrent marks dir as holding the current format of the store. The file
-// is written under a temporary name, synced and renamed, so that a crash
-// leaves either the old file or the new one.
+// openDir opens a directory for reading. flags adds to the flags of the
+// open, for a caller that must not follow a link.
+func openDir(dir string, flags int) (int, error) {
+	for {
+		fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|flags, 0)
+		if err != unix.EINTR {
+			return fd, err
+		}
+	}
+}
+
+// storeDir is the directory of a store, held open. Everything the format
+// rule checks, reads and writes goes through this one descriptor, by names
+// relative to it: what was checked is what is read, and what was read is
+// what is narrowed and marked, whatever becomes of the path in the meantime.
+type storeDir struct {
+	fd int
+	// path is the path the directory was opened by, for messages.
+	path string
+	// mode holds the permission bits the directory had when it was opened.
+	mode uint32
+}
+
+func (d *storeDir) close() { unix.Close(d.fd) }
+
+// openat opens an entry of the directory.
+func (d *storeDir) openat(name string, flags int, perm uint32) (int, error) {
+	for {
+		fd, err := unix.Openat(d.fd, name, flags|unix.O_CLOEXEC, perm)
+		if err != unix.EINTR {
+			return fd, err
+		}
+	}
+}
+
+// names lists the directory.
+func (d *storeDir) names() ([]string, error) {
+	// A descriptor of its own for the listing: reading a directory moves the
+	// position of the descriptor it is read through, and this one is read
+	// more than once.
+	fd, err := d.openat(".", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, fmt.Errorf("list the store %s: %w", strconv.Quote(d.path), err)
+	}
+	f := os.NewFile(uintptr(fd), d.path)
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return nil, fmt.Errorf("list the store %s: %w", strconv.Quote(d.path), err)
+	}
+	return names, nil
+}
+
+// kind returns the type bits of an entry of the directory, without
+// following a link, and 0 when no entry has that name any more.
+func (d *storeDir) kind(name string) (uint32, error) {
+	var st unix.Stat_t
+	err := unix.Fstatat(d.fd, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("stat %s in the store %s: %w", strconv.Quote(name), strconv.Quote(d.path), err)
+	}
+	return st.Mode & unix.S_IFMT, nil
+}
+
+// nothing reports whether an entry of the directory is one of the two things
+// that are there on a store nobody used: the lost+found directory of a
+// filesystem made for the store, and the temporary file of a write of the
+// format file that did not finish. Only an entry of the right type counts: a
+// file named lost+found, or a directory named like a temporary, is content
+// like any other. An entry that went away since it was listed is nothing.
+func (d *storeDir) nothing(name string) (bool, error) {
+	temp, _ := path.Match(formatTemp, name)
+	if name != "lost+found" && !temp {
+		return false, nil
+	}
+	kind, err := d.kind(name)
+	if err != nil {
+		return false, err
+	}
+	return kind == 0 || (temp && kind == unix.S_IFREG) || (!temp && kind == unix.S_IFDIR), nil
+}
+
+// readFormat is ReadFormat on the open directory.
+func (d *storeDir) readFormat(s Store) (int, error) {
+	// O_NOFOLLOW: the file is ours to write and is never a link. A link here
+	// would mean that someone else shaped the directory. O_NONBLOCK: nor is
+	// it a FIFO, and opening one must not wait for a writer.
+	fd, err := d.openat(FormatFile, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return d.readUnmarked(s)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("format file of %s: %w", strconv.Quote(d.path), err)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return 0, fmt.Errorf("format file of %s: %w", strconv.Quote(d.path), err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return 0, fmt.Errorf("format file of %s: it is not a regular file", strconv.Quote(d.path))
+	}
+	buf := make([]byte, 64)
+	n := 0
+	for n < len(buf) {
+		m, err := unix.Read(fd, buf[n:])
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("format file of %s: %w", strconv.Quote(d.path), err)
+		}
+		if m == 0 {
+			break
+		}
+		n += m
+	}
+	line := string(buf[:n])
+	name, num, ok := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
+	v, perr := strconv.Atoi(num)
+	if !ok || name != string(s) || perr != nil || v < 1 || strconv.Itoa(v) != num || !strings.HasSuffix(line, "\n") {
+		return 0, fmt.Errorf("format file of %s: want one line %q with a version, found %q", strconv.Quote(d.path), string(s)+" <n>", line)
+	}
+	return v, nil
+}
+
+// readUnmarked answers for a directory without a format file.
+func (d *storeDir) readUnmarked(s Store) (int, error) {
+	names, err := d.names()
+	if err != nil {
+		return 0, err
+	}
+	content, first := 0, false
+	for _, name := range names {
+		nothing, err := d.nothing(name)
+		if err != nil {
+			return 0, err
+		}
+		if nothing {
+			continue
+		}
+		content++
+		for _, pattern := range firstLayout[s] {
+			if ok, _ := path.Match(pattern, name); ok {
+				first = true
+			}
+		}
+	}
+	switch {
+	case content == 0:
+		return -1, nil
+	case first:
+		return 0, nil
+	}
+	return 0, fmt.Errorf("%s has no format file and %w (%s): it is not taken for the %s store. Move the directory away, or give sandmeter an empty one",
+		strconv.Quote(d.path), ErrUnknownContent, plural(content, "entry", "entries"), s)
+}
+
+// mark writes the format file of the current format. The file is written
+// under a temporary name, synced and renamed, so that a crash leaves either
+// the old file or the new one.
 //
 // The caller holds the lock of the store. There is no exported way to write
 // a format file: Ensure is the only writer, so that every write, and every
 // removal of a temporary file, happens under that lock.
-func markCurrent(dir string, s Store) error {
-	tmp, err := os.CreateTemp(dir, formatTemp)
-	if err != nil {
-		return err
+func (d *storeDir) mark(s Store) error {
+	fail := func(err error) error {
+		return fmt.Errorf("write the format file of the %s store %s: %w", s, strconv.Quote(d.path), err)
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := fmt.Fprintf(tmp, "%s %d\n", s, CurrentFormat(s)); err != nil {
-		tmp.Close()
-		return err
+	var (
+		tmp string
+		fd  int
+		err error
+	)
+	for attempt := 0; ; attempt++ {
+		tmp = strings.TrimSuffix(formatTemp, "*") + strconv.FormatUint(rand.Uint64(), 36)
+		fd, err = d.openat(tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, uint32(FileMode))
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, unix.EEXIST) || attempt == 100 {
+			return fail(err)
+		}
 	}
-	if err := tmp.Chmod(FileMode); err != nil {
-		tmp.Close()
-		return err
+	f := os.NewFile(uintptr(fd), filepath.Join(d.path, tmp))
+	written := false
+	defer func() {
+		if !written {
+			unix.Unlinkat(d.fd, tmp, 0)
+		}
+	}()
+	if _, err := fmt.Fprintf(f, "%s %d\n", s, CurrentFormat(s)); err != nil {
+		f.Close()
+		return fail(err)
 	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
+	// The mode the file was created with went through the umask.
+	if err := f.Chmod(FileMode); err != nil {
+		f.Close()
+		return fail(err)
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fail(err)
 	}
-	if err := os.Rename(tmp.Name(), filepath.Join(dir, FormatFile)); err != nil {
-		return err
+	if err := f.Close(); err != nil {
+		return fail(err)
 	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
+	if err := unix.Renameat(d.fd, tmp, d.fd, FormatFile); err != nil {
+		return fail(err)
 	}
-	defer d.Close()
-	return d.Sync()
+	written = true
+	if err := unix.Fsync(d.fd); err != nil {
+		return fail(err)
+	}
+	return nil
+}
+
+// narrow closes the directory to everybody but its owner, when it is not.
+func (d *storeDir) narrow() error {
+	if d.mode&0o077 == 0 {
+		return nil
+	}
+	if err := unix.Fchmod(d.fd, uint32(DirMode)); err != nil {
+		return fmt.Errorf("close the store %s, which has mode %04o, to other users: %w", strconv.Quote(d.path), d.mode, err)
+	}
+	d.mode = uint32(DirMode)
+	return nil
 }
 
 // Ensure applies the format rule to the store in dir and returns nil only
@@ -468,14 +623,10 @@ func markCurrent(dir string, s Store) error {
 // First the directory itself. One that does not exist is created with mode
 // DirMode. One that exists must be a real directory, not a symbolic link,
 // and belong to the user sandmeter runs as: anything else is ErrUnsafeDir
-// and nothing is touched. If its mode gives anything to the group or to
-// others, it is narrowed to DirMode, on the descriptor the checks were made
-// on: a store kept from a release that created it wider, or a directory an
-// operator made for it, is closed before it is used and not merely
-// reported. The directories above it are not Ensure's: the host probe
-// checks them.
+// and nothing is touched. The directories above it are not Ensure's: the
+// host probe checks them.
 //
-// Then its content:
+// Then its content, read through the descriptor those checks were made on:
 //
 //   - Nothing in it: it is marked.
 //   - The current format: nothing to do. (In both cases, a temporary file
@@ -496,6 +647,21 @@ func markCurrent(dir string, s Store) error {
 // Whether old content may be discarded is the owner's decision and differs
 // by store: images can be pulled again, receipts and keys are never
 // discarded.
+//
+// Last its mode, and only once the content made the directory sandmeter's:
+// it holds nothing, the current format, or an older one that upgrade is
+// about to be called for. If the mode then gives anything to the group or to
+// others, it is narrowed to DirMode on the same descriptor, before upgrade
+// runs and before anything is written: a store kept from a release that
+// created it wider, or an empty directory an operator made for it, is closed
+// before it is used and not merely reported.
+//
+// A directory that is refused is left exactly as it was, mode included:
+// ErrUnsafeDir, ErrUnknownContent, ErrNewerFormat, ErrOlderFormat without an
+// upgrade, and a format file that cannot be read change nothing. The path of
+// a store is the operator's choice, and one that names by mistake a
+// directory other users share must not close it to them on the way to
+// refusing it.
 //
 // # The lock
 //
@@ -530,13 +696,13 @@ func EnsureContext(ctx context.Context, dir string, s Store, upgrade func(found 
 	if ctx.Err() != nil {
 		return fmt.Errorf("the %s store %s was not opened: %w", s, strconv.Quote(dir), context.Cause(ctx))
 	}
-	fd, err := closeDir(dir)
+	d, err := openStore(dir)
 	if err != nil {
 		return err
 	}
 	// Closing the descriptor releases the lock, on every way out.
-	defer unix.Close(fd)
-	if err := lockDir(ctx, fd, dir, s); err != nil {
+	defer d.close()
+	if err := d.lock(ctx, s); err != nil {
 		return err
 	}
 	// Invariant: from here to the return, this process is the only one that
@@ -544,98 +710,97 @@ func EnsureContext(ctx context.Context, dir string, s Store, upgrade func(found 
 	// that creates, renames or removes a file whose name begins with
 	// ".format". What is read below is therefore still true when it is acted
 	// upon.
-	found, err := ReadFormat(dir, s)
+	found, err := d.readFormat(s)
 	if err != nil {
 		return err
 	}
 	current := CurrentFormat(s)
+	older := found != -1 && found < current
 	switch {
-	case found == -1:
-	case found == current:
-		return removeStaleTemps(dir)
 	case found > current:
 		return fmt.Errorf("%s holds format %d of the %s store and this sandmeter reads up to %d: %w; upgrade sandmeter, or move the directory away to start from an empty one",
 			strconv.Quote(dir), found, s, current, ErrNewerFormat)
-	default:
-		if upgrade == nil {
-			return fmt.Errorf("%s holds format %d of the %s store and this sandmeter reads only %d: %w; move the directory away to start from an empty one",
-				strconv.Quote(dir), found, s, current, ErrOlderFormat)
-		}
+	case older && upgrade == nil:
+		return fmt.Errorf("%s holds format %d of the %s store and this sandmeter reads only %d: %w; move the directory away to start from an empty one",
+			strconv.Quote(dir), found, s, current, ErrOlderFormat)
+	}
+	// Invariant: the mode of a directory changes only here, after its content
+	// made it sandmeter's: it holds nothing, the format this build reads, or
+	// an older one whose owner is about to upgrade it. Every refusal is above
+	// this line, and leaves the directory as it was found.
+	if err := d.narrow(); err != nil {
+		return err
+	}
+	if older {
 		if err := upgrade(found); err != nil {
 			return fmt.Errorf("%s holds format %d of the %s store, older than %d: %w", strconv.Quote(dir), found, s, current, err)
 		}
 	}
-	if err := removeStaleTemps(dir); err != nil {
+	if err := d.removeStaleTemps(); err != nil {
 		return err
 	}
-	return markCurrent(dir, s)
+	if found == current {
+		return nil
+	}
+	return d.mark(s)
 }
 
-// closeDir makes sure that dir is a directory of this user that nobody else
-// can enter, creating it when it does not exist, and returns a descriptor of
-// it for the caller to lock and to close.
+// openStore opens the directory of a store for the format rule, creating it
+// when it does not exist. It changes nothing of a directory that exists.
 //
 // Invariant: a store is a real directory, owned by the user sandmeter runs
-// as, with no permission for the group or for others. The checks and the
-// change of mode are made on one descriptor opened without following a
-// link, so that what was checked is what was narrowed.
-func closeDir(dir string) (int, error) {
-	open := func() (int, error) {
-		return unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	}
-	fd, err := open()
+// as. The checks are made on a descriptor opened without following a link,
+// and everything that follows goes through that descriptor.
+func openStore(dir string) (*storeDir, error) {
+	fd, err := openDir(dir, unix.O_NOFOLLOW)
 	if errors.Is(err, unix.ENOENT) {
 		if err := os.MkdirAll(dir, DirMode); err != nil {
-			return -1, err
+			return nil, err
 		}
-		fd, err = open()
+		fd, err = openDir(dir, unix.O_NOFOLLOW)
 	}
 	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
-		return -1, fmt.Errorf("%s is a symbolic link or is not a directory: %w; a store is a directory of its own. Remove it, or give sandmeter another path",
+		return nil, fmt.Errorf("%s is a symbolic link or is not a directory: %w; a store is a directory of its own. Remove it, or give sandmeter another path",
 			strconv.Quote(dir), ErrUnsafeDir)
 	}
 	if err != nil {
-		return -1, fmt.Errorf("open the store %s: %w", strconv.Quote(dir), err)
+		return nil, fmt.Errorf("open the store %s: %w", strconv.Quote(dir), err)
 	}
+	d := &storeDir{fd: fd, path: dir}
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		unix.Close(fd)
-		return -1, fmt.Errorf("stat the store %s: %w", strconv.Quote(dir), err)
+		d.close()
+		return nil, fmt.Errorf("stat the store %s: %w", strconv.Quote(dir), err)
 	}
 	if euid := uint32(os.Geteuid()); st.Uid != euid {
-		unix.Close(fd)
-		return -1, fmt.Errorf("%s belongs to uid %d and sandmeter runs as uid %d: %w; give it to that user with chown, or give sandmeter another path",
+		d.close()
+		return nil, fmt.Errorf("%s belongs to uid %d and sandmeter runs as uid %d: %w; give it to that user with chown, or give sandmeter another path",
 			strconv.Quote(dir), st.Uid, euid, ErrUnsafeDir)
 	}
-	if st.Mode&0o077 != 0 {
-		if err := unix.Fchmod(fd, uint32(DirMode)); err != nil {
-			unix.Close(fd)
-			return -1, fmt.Errorf("close the store %s, which has mode %04o, to other users: %w", strconv.Quote(dir), st.Mode&0o7777, err)
-		}
-	}
-	return fd, nil
+	d.mode = st.Mode & 0o7777
+	return d, nil
 }
 
 // lockWaitMax is the longest pause between two attempts to take the lock of
 // a store when the wait can be cancelled.
 const lockWaitMax = 50 * time.Millisecond
 
-// lockDir takes the exclusive lock of the store whose directory is open on
-// fd. The lock belongs to that descriptor: it is released when the
-// descriptor is closed, and by the kernel when the process dies, so that a
-// crash never leaves a store locked.
+// lock takes the exclusive lock of the store. The lock belongs to the
+// descriptor of the directory: it is released when the descriptor is
+// closed, and by the kernel when the process dies, so that a crash never
+// leaves a store locked.
 //
 // With a context that cannot be cancelled the wait is the kernel's own. With
 // one that can, the lock is tried again and again, at short intervals, so
 // that the wait ends when the context does: a blocked flock cannot be
 // interrupted from another goroutine.
-func lockDir(ctx context.Context, fd int, dir string, s Store) error {
+func (d *storeDir) lock(ctx context.Context, s Store) error {
 	failed := func(err error) error {
-		return fmt.Errorf("lock the %s store %s: %w; a store needs a filesystem on which a directory can be locked (flock)", s, strconv.Quote(dir), err)
+		return fmt.Errorf("lock the %s store %s: %w; a store needs a filesystem on which a directory can be locked (flock)", s, strconv.Quote(d.path), err)
 	}
 	if ctx.Done() == nil {
 		for {
-			switch err := unix.Flock(fd, unix.LOCK_EX); err {
+			switch err := unix.Flock(d.fd, unix.LOCK_EX); err {
 			case nil:
 				return nil
 			case unix.EINTR:
@@ -646,7 +811,7 @@ func lockDir(ctx context.Context, fd int, dir string, s Store) error {
 	}
 	wait := time.Millisecond
 	for {
-		switch err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err {
+		switch err := unix.Flock(d.fd, unix.LOCK_EX|unix.LOCK_NB); err {
 		case nil:
 			return nil
 		case unix.EWOULDBLOCK, unix.EINTR:
@@ -658,7 +823,7 @@ func lockDir(ctx context.Context, fd int, dir string, s Store) error {
 		case <-ctx.Done():
 			timer.Stop()
 			return fmt.Errorf("the %s store %s is locked by another sandmeter process, which is creating or upgrading it, and the wait for it ended: %w",
-				s, strconv.Quote(dir), context.Cause(ctx))
+				s, strconv.Quote(d.path), context.Cause(ctx))
 		case <-timer.C:
 		}
 		if wait *= 2; wait > lockWaitMax {
@@ -668,19 +833,27 @@ func lockDir(ctx context.Context, fd int, dir string, s Store) error {
 }
 
 // removeStaleTemps removes what a write of the format file that did not
-// finish left in dir: regular files under its temporary name, and nothing
-// else. The caller holds the lock of the store, so no such file belongs to a
-// write that is still going on.
-func removeStaleTemps(dir string) error {
-	entries, err := os.ReadDir(dir)
+// finish left in the directory: regular files under its temporary name, and
+// nothing else. The caller holds the lock of the store, so no such file
+// belongs to a write that is still going on.
+func (d *storeDir) removeStaleTemps() error {
+	names, err := d.names()
 	if err != nil {
 		return err
 	}
-	for _, e := range entries {
-		if stale, _ := path.Match(formatTemp, e.Name()); stale && e.Type().IsRegular() {
-			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
+	for _, name := range names {
+		if stale, _ := path.Match(formatTemp, name); !stale {
+			continue
+		}
+		kind, err := d.kind(name)
+		if err != nil {
+			return err
+		}
+		if kind != unix.S_IFREG {
+			continue
+		}
+		if err := unix.Unlinkat(d.fd, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("remove the leftover %s from the store %s: %w", strconv.Quote(name), strconv.Quote(d.path), err)
 		}
 	}
 	return nil
