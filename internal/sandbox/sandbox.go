@@ -581,6 +581,12 @@ type ExecOptions struct {
 	// stream is discarded: the command is not stopped, and never blocks, on
 	// behalf of a reader that went away. A caller that wants the command to
 	// end with its reader cancels the context.
+	//
+	// A writer that does not return is another matter: the backend has no
+	// buffer of its own to put the output in, so the stream waits, and the
+	// command with it once its pipe is full. A caller whose writer can stall
+	// (a connection whose peer stopped reading) bounds each write with a
+	// deadline, which turns the stall into the error above.
 	Stdout io.Writer
 	Stderr io.Writer
 	// Timeout shortens the wall limit for this command. Zero means the

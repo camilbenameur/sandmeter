@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -197,6 +198,60 @@ func TestHashingTeeConcurrentWrites(t *testing.T) {
 	// Whatever the interleaving, the hash is that of the bytes delivered.
 	if s.Bytes != 8000 || s.Delivered != 8000 || s.SHA256 != sum(dst.String()) {
 		t.Errorf("concurrent writes: %+v, destination %d bytes", s, dst.Len())
+	}
+}
+
+// stalled is a destination whose reader stopped reading without going away:
+// a write to it does not return until release is closed.
+type stalled struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *stalled) Write(p []byte) (int, error) {
+	s.entered <- struct{}{}
+	<-s.release
+	return len(p), nil
+}
+
+// TestTheAccountOfAStreamDoesNotWaitForItsReader: the record of a command is
+// built from the account of its streams. A client that leaves its socket
+// open and stops reading must not be able to keep that account from being
+// taken, and with it the record from being written.
+func TestTheAccountOfAStreamDoesNotWaitForItsReader(t *testing.T) {
+	dst := &stalled{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	tee := NewUncappedHashingTee(dst)
+	// A write of nothing does not reach the destination, stalled or not.
+	tee.Write(nil)
+	wrote := make(chan struct{})
+	go func() {
+		tee.Write([]byte("stuck"))
+		close(wrote)
+	}()
+	<-dst.entered
+
+	got := make(chan StreamSum, 1)
+	go func() { got <- tee.Sum() }()
+	select {
+	case s := <-got:
+		// Everything written is accounted for; what the destination has not
+		// returned from is not called delivered.
+		if want := (StreamSum{SHA256: sum("stuck"), Bytes: 5}); s != want {
+			t.Errorf("Sum during a stalled write = %+v, want %+v", s, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Sum waits for a destination that does not return")
+	}
+	// The write itself is as slow as its destination: the tee has no buffer.
+	select {
+	case <-wrote:
+		t.Fatal("Write returned before the destination did")
+	default:
+	}
+	close(dst.release)
+	<-wrote
+	if s := tee.Sum(); s.Delivered != 5 || s.Bytes != 5 || s.Err != nil {
+		t.Errorf("once the destination returned: %+v", s)
 	}
 }
 

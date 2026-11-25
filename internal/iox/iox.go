@@ -4,10 +4,16 @@
 //
 // They have one rule in common. The bytes come from a program in a sandbox
 // and the reader may be slow, gone or small. A writer of this package
-// therefore never fails and never blocks on behalf of its reader's limits:
-// Write always reports that it took everything, so the program never sees a
-// broken pipe because a cap was reached, and what could not be kept or
-// delivered is counted exactly instead of being dropped in silence.
+// therefore never fails: Write always reports that it took everything, so
+// the program never sees a broken pipe because a cap was reached or a reader
+// went away, and what could not be kept or delivered is counted exactly
+// instead of being dropped in silence.
+//
+// The buffers of this package never block either. A HashingTee writes to a
+// destination that somebody else owns, and is as slow as that destination: a
+// write to it returns when the destination has returned. What the tee
+// guarantees there, and what it asks of the owner of the destination, is in
+// its own comment.
 package iox
 
 import (
@@ -89,13 +95,40 @@ type StreamSum struct {
 // Write never fails and never returns a short count. A HashingTee is safe
 // for use by several goroutines; the bytes of concurrent writes are hashed
 // and delivered in the order the writes are served.
+//
+// # A destination that stalls
+//
+// The tee has no buffer: Write hands the bytes to the destination and
+// returns when the destination does. A destination that blocks therefore
+// holds the stream back, and with it whoever produces the stream, like any
+// full pipe. That is right for a reader that is slow and wrong for one that
+// stopped reading without going away, such as a client that left its socket
+// open and no longer reads it: the command would wait on it for ever.
+//
+// The tee cannot tell the two apart; the owner of the destination can. A
+// destination that may stall is given a deadline by its owner (the service
+// sets a write deadline on the connection), so that a write to it returns,
+// with an error, after a bounded time. The tee then stops delivering, as
+// after any error, and the stream goes on being hashed and counted.
+//
+// Sum never waits for the destination. It answers while a write is stuck in
+// it, with every byte written so far in the hash and in Bytes, and with
+// Delivered as of the last write the destination returned from. The account
+// of a stream can always be taken, whatever its reader does.
 type HashingTee struct {
-	mu  sync.Mutex
+	// wmu serialises writes, from the hash to the destination: bytes are
+	// hashed and delivered in one order. It is held while the destination is
+	// written to, and Sum does not take it.
+	wmu sync.Mutex
 	dst io.Writer
 	// capped says that limit applies. It is a field of its own, and not a
 	// value of limit, so that no arithmetic on a budget can produce "no cap".
-	capped    bool
-	limit     int64
+	capped bool
+	limit  int64
+
+	// mu guards the account below. It is never held across a write to the
+	// destination, which is what lets Sum answer while one is stuck.
+	mu        sync.Mutex
 	h         hash.Hash
 	bytes     int64
 	delivered int64
@@ -124,29 +157,19 @@ func NewUncappedHashingTee(dst io.Writer) *HashingTee {
 	return &HashingTee{dst: dst, h: sha256.New()}
 }
 
-// Write implements io.Writer. It always returns len(p) and a nil error.
+// Write implements io.Writer. It always returns len(p) and a nil error. It
+// returns when the destination has returned from the write of these bytes:
+// see the type's comment for a destination that stalls.
 func (t *HashingTee) Write(p []byte) (int, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.h.Write(p)
-	t.bytes += int64(len(p))
-	if t.dst == nil || t.err != nil || len(p) == 0 {
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	out := t.account(p)
+	if len(out) == 0 {
 		return len(p), nil
 	}
-	out := p
-	if t.capped {
-		// Invariant: a capped tee never hands its destination more than its
-		// limit, and a limit of zero is a limit.
-		room := t.limit - t.delivered
-		if room <= 0 {
-			t.truncated = true
-			return len(p), nil
-		}
-		if int64(len(out)) > room {
-			out = out[:room]
-			t.truncated = true
-		}
-	}
+	// Invariant: the account is not locked while the destination is written
+	// to. A destination that never returns then costs this stream its
+	// delivery, and nobody the account of what was written.
 	n, err := t.dst.Write(out)
 	if n < 0 {
 		n = 0
@@ -154,21 +177,53 @@ func (t *HashingTee) Write(p []byte) (int, error) {
 	if n > len(out) {
 		n = len(out)
 	}
-	t.delivered += int64(n)
 	if err == nil && n < len(out) {
 		err = io.ErrShortWrite
 	}
+	t.mu.Lock()
+	t.delivered += int64(n)
 	if err != nil {
 		// Invariant: after the first error the destination gets nothing more.
 		// A reader that went away must not be written to again, and the
 		// command behind this stream keeps running regardless.
 		t.err = err
 	}
+	t.mu.Unlock()
 	return len(p), nil
 }
 
+// account hashes and counts p, and returns the part of it that is to be
+// handed to the destination: none without a destination, after its first
+// error, or once the cap is reached. The caller holds wmu.
+func (t *HashingTee) account(p []byte) []byte {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.h.Write(p)
+	t.bytes += int64(len(p))
+	if t.dst == nil || t.err != nil || len(p) == 0 {
+		return nil
+	}
+	if !t.capped {
+		return p
+	}
+	// Invariant: a capped tee never hands its destination more than its
+	// limit, and a limit of zero is a limit.
+	room := t.limit - t.delivered
+	if room <= 0 {
+		t.truncated = true
+		return nil
+	}
+	if int64(len(p)) > room {
+		t.truncated = true
+		return p[:room]
+	}
+	return p
+}
+
 // Sum returns the account of the stream so far. It may be called while
-// writes go on.
+// writes go on, and it does not wait for one that is stuck in the
+// destination: the bytes of that write are in the hash and in Bytes, and not
+// yet in Delivered.
 func (t *HashingTee) Sum() StreamSum {
 	t.mu.Lock()
 	defer t.mu.Unlock()
