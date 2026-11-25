@@ -169,7 +169,12 @@ func New() *Fake {
 			Backends:     []ctl.BackendInfo{{Name: policy.BackendNative, Isolation: "none (test double)", Scope: receipt.ScopeInitAndWorkload}},
 			DefaultImage: image,
 			Ceiling:      policy.BuiltinCeiling(),
-			KeyID:        "clienttest",
+			// The budgets of the default operator file.
+			Budgets: ctl.Budgets{
+				Sessions: ctl.AtMost(8), Commands: ctl.AtMost(4), Connections: ctl.AtMost(16),
+				WorkspaceBytes: ctl.AtMost(2 << 30), WorkspaceEntries: ctl.AtMost(200000), ReceiptBytes: ctl.AtMost(1 << 30),
+			},
+			KeyID: "clienttest",
 		},
 		ImagesReply: ctl.ImagesReply{Default: image, Images: []ctl.ImageInfo{{Reference: image, Digest: image[len(image)-71:]}}, Allow: []string{}},
 	}

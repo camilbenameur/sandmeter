@@ -2,6 +2,9 @@ package ctl
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/camilbenameur/sandmeter/internal/exit"
@@ -310,7 +313,8 @@ type InfoReply struct {
 	// carries for it.
 	Ceiling       policy.Ceiling `json:"ceiling"`
 	CeilingSHA256 string         `json:"ceiling_sha256"`
-	// Budgets are the caller's budgets.
+	// Budgets are the caller's budgets. A client checks them with
+	// Budgets.Validate before it reads one.
 	Budgets Budgets `json:"budgets"`
 	// KeyID and PublicKey identify the key the service signs records with:
 	// the key identifier of the envelopes, and the public key as a PKIX PEM
@@ -334,22 +338,103 @@ type BackendInfo struct {
 	Scope string `json:"scope"`
 }
 
-// Budgets are the limits the operator sets for one user. Zero means that the
-// operator set no limit of that kind.
+// Bound is an upper bound the worker tells a client: a positive amount, or
+// explicitly none. The zero Bound says neither and is not valid.
+//
+// Invariant: zero never means "no limit", here as everywhere else. A bound
+// that the worker forgot to fill in must not read as the absence of one, and
+// a client must not have to guess whether a zero it received is a bound that
+// allows nothing. A client checks every bound it receives (Budgets.Validate,
+// Accept.Validate) and treats a reply that holds one that is not valid as a
+// malformed message: it ends the conversation.
+type Bound struct {
+	// Max is the largest amount allowed. It is positive, and zero when
+	// Unlimited is set.
+	Max int64 `json:"max"`
+	// Unlimited says that there is no bound of this kind.
+	Unlimited bool `json:"unlimited"`
+}
+
+// AtMost returns the Bound of max, which must be positive.
+func AtMost(max int64) Bound { return Bound{Max: max} }
+
+// NoBound returns the Bound that says there is none.
+func NoBound() Bound { return Bound{Unlimited: true} }
+
+// Valid reports whether b is a positive amount or an explicit absence.
+func (b Bound) Valid() bool {
+	if b.Unlimited {
+		return b.Max == 0
+	}
+	return b.Max > 0
+}
+
+// Get returns the amount and true, or zero and false when there is no bound.
+// A Bound that is not valid reads as a bound of its amount and never as
+// none: code that skipped the check then applies the harshest reading, a
+// bound of zero, under which nothing is sent or started.
+func (b Bound) Get() (max int64, bounded bool) {
+	if b.Unlimited && b.Max == 0 {
+		return 0, false
+	}
+	return b.Max, true
+}
+
+// Allows reports whether an amount of n is within the bound.
+func (b Bound) Allows(n int64) bool {
+	max, bounded := b.Get()
+	return !bounded || n <= max
+}
+
+// namedBound is a bound with the name of the key that holds it.
+type namedBound struct {
+	name string
+	b    Bound
+}
+
+// invalidBounds returns the names of the bounds that are not valid.
+func invalidBounds(bounds ...namedBound) []string {
+	var bad []string
+	for _, n := range bounds {
+		if !n.b.Valid() {
+			bad = append(bad, n.name)
+		}
+	}
+	return bad
+}
+
+// Budgets are the limits the operator sets for one user. Each is a Bound: an
+// amount, or none where the operator set no limit of that kind. None is
+// always said (Unlimited), never implied by a zero or by a field left out.
 type Budgets struct {
 	// Sessions is how many sessions the user may have at once, and Commands
 	// how many commands may run at once across them.
-	Sessions int `json:"sessions"`
-	Commands int `json:"commands"`
+	Sessions Bound `json:"sessions"`
+	Commands Bound `json:"commands"`
 	// WorkspaceBytes and WorkspaceEntries bound one imported project.
-	WorkspaceBytes   int64 `json:"workspace_bytes"`
-	WorkspaceEntries int64 `json:"workspace_entries"`
+	WorkspaceBytes   Bound `json:"workspace_bytes"`
+	WorkspaceEntries Bound `json:"workspace_entries"`
 	// ReceiptBytes bounds the records the service keeps for the user. When
 	// it is reached new commands are refused; no record is ever deleted to
 	// make room.
-	ReceiptBytes int64 `json:"receipt_bytes"`
+	ReceiptBytes Bound `json:"receipt_bytes"`
 	// Connections is how many connections the user may hold at once.
-	Connections int `json:"connections"`
+	Connections Bound `json:"connections"`
+}
+
+// Validate reports the budgets that are neither an amount nor explicitly
+// none: the sign of a reply that was not filled in. A client calls it on the
+// budgets of an InfoReply before it reads them.
+func (b Budgets) Validate() error {
+	bad := invalidBounds(
+		namedBound{"sessions", b.Sessions}, namedBound{"commands", b.Commands},
+		namedBound{"workspace_bytes", b.WorkspaceBytes}, namedBound{"workspace_entries", b.WorkspaceEntries},
+		namedBound{"receipt_bytes", b.ReceiptBytes}, namedBound{"connections", b.Connections},
+	)
+	if len(bad) == 0 {
+		return nil
+	}
+	return fmt.Errorf("budgets: %s: a budget is a positive amount or explicitly unlimited, never zero or left out", strings.Join(bad, ", "))
 }
 
 // Probe asks for the report of the host probe.
@@ -534,9 +619,31 @@ type Start struct {
 type Accept struct {
 	// MaxBytes and MaxEntries are the budget of the stream: the sum of the
 	// sizes of its files and the number of its entries. A stream beyond
-	// either is refused whole.
-	MaxBytes   int64 `json:"max_bytes"`
-	MaxEntries int64 `json:"max_entries"`
+	// either is refused whole, so a client that already knows it is over
+	// (Bound.Allows) stops before it sends anything.
+	//
+	// Each is a Bound, and a zero is never one: a client that read a zero as
+	// "send nothing" or as "send anything" would be guessing. MaxBytes says
+	// Unlimited when the operator set no limit on the size of a project;
+	// the free-space floor of the state filesystem still applies while the
+	// stream is extracted. MaxEntries is always an amount: whatever the
+	// operator's budget, a stream holds no more entries than an import
+	// manifest can list.
+	MaxBytes   Bound `json:"max_bytes"`
+	MaxEntries Bound `json:"max_entries"`
+}
+
+// Validate reports whether the budget of the stream is well formed: both
+// bounds valid, and the number of entries bounded. A client calls it before
+// it sends the stream.
+func (a Accept) Validate() error {
+	if bad := invalidBounds(namedBound{"max_bytes", a.MaxBytes}, namedBound{"max_entries", a.MaxEntries}); len(bad) != 0 {
+		return fmt.Errorf("accept: %s: a bound is a positive amount or explicitly unlimited, never zero or left out", strings.Join(bad, ", "))
+	}
+	if _, bounded := a.MaxEntries.Get(); !bounded {
+		return errors.New("accept: max_entries: the number of entries of a stream always has a bound")
+	}
+	return nil
 }
 
 // Abort tells the worker that the client cannot complete the stream it was

@@ -386,7 +386,7 @@ func TestMessagesReadBack(t *testing.T) {
 		&InfoReply{Mode: ModeService, Build: Build{Version: "0.1.0"}, UID: 1000,
 			Backends:     []BackendInfo{{Name: policy.BackendNative, Isolation: "linux namespaces", Scope: receipt.ScopeInitAndWorkload}},
 			DefaultImage: "example.test/base@sha256:" + hash, Ceiling: policy.BuiltinCeiling(), CeilingSHA256: hash,
-			Budgets: Budgets{Sessions: 8, Commands: 4, WorkspaceBytes: 2 << 30, WorkspaceEntries: 200000, ReceiptBytes: 1 << 30, Connections: 16},
+			Budgets: Budgets{Sessions: AtMost(8), Commands: AtMost(4), WorkspaceBytes: NoBound(), WorkspaceEntries: AtMost(200000), ReceiptBytes: AtMost(1 << 30), Connections: AtMost(16)},
 			KeyID:   "k1", PublicKey: "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"},
 		&Probe{},
 		&ProbeReply{Report: report, Capabilities: []policy.Capabilities{report.Capabilities(policy.BackendNative)}},
@@ -401,7 +401,7 @@ func TestMessagesReadBack(t *testing.T) {
 		&Record{Session: id, Seq: 2},
 		&RecordReply{RecordInfo: RecordInfo{Seq: 2, Kind: receipt.KindCommand, Bytes: 4096}},
 		&Start{Policy: "version = 2\n", Image: "example.test/base:1", Backend: policy.BackendNative, Workspace: true, Env: []EnvVar{{Name: "TOKEN", Value: "s3cret"}}},
-		&Accept{MaxBytes: 2 << 30, MaxEntries: 200000},
+		&Accept{MaxBytes: AtMost(2 << 30), MaxEntries: AtMost(200000)},
 		&Abort{Reason: "a file changed while it was read"},
 		&Started{Session: id, Backend: policy.BackendNative, ImageRequested: "example.test/base:1", ImageDigest: "sha256:" + hash,
 			Policy: json.RawMessage(`{"version":2}`), PolicySHA256: hash, CeilingSHA256: hash,
@@ -464,6 +464,98 @@ func TestMessagesReadBack(t *testing.T) {
 	for _, spec := range Kinds {
 		if !covered[spec.Kind] {
 			t.Errorf("no sample of kind %q: a new message needs one here", spec.Kind)
+		}
+	}
+}
+
+// TestABoundIsAnAmountOrExplicitlyNone: a budget the worker reports, and the
+// budget of a stream it accepts, never use zero for "no limit". A reply that
+// was not filled in would otherwise read as a user without any budget, and
+// an accept with a zero as "send nothing" to one client and "send anything"
+// to another.
+func TestABoundIsAnAmountOrExplicitlyNone(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		b       Bound
+		valid   bool
+		max     int64
+		bounded bool
+	}{
+		{"an amount", AtMost(8), true, 8, true},
+		{"one", AtMost(1), true, 1, true},
+		{"none", NoBound(), true, 0, false},
+		// What is not valid never reads as "no bound".
+		{"the zero value", Bound{}, false, 0, true},
+		{"a negative amount", AtMost(-1), false, -1, true},
+		{"none with an amount", Bound{Max: 5, Unlimited: true}, false, 5, true},
+	} {
+		max, bounded := tc.b.Get()
+		if tc.b.Valid() != tc.valid || max != tc.max || bounded != tc.bounded {
+			t.Errorf("%s: Valid %v, Get %d %v; want %v, %d %v", tc.name, tc.b.Valid(), max, bounded, tc.valid, tc.max, tc.bounded)
+		}
+	}
+	if !AtMost(8).Allows(8) || AtMost(8).Allows(9) || !NoBound().Allows(1<<62) {
+		t.Error("Allows does not follow the bound")
+	}
+	if (Bound{}).Allows(1) {
+		t.Error("a bound nobody filled in allows something")
+	}
+
+	// On the wire both members are always written: neither null nor an
+	// absent key stands for "none".
+	full := Budgets{Sessions: AtMost(8), Commands: AtMost(4), WorkspaceBytes: NoBound(), WorkspaceEntries: AtMost(200000), ReceiptBytes: AtMost(1 << 30), Connections: AtMost(16)}
+	b, err := json.Marshal(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wire = `{"sessions":{"max":8,"unlimited":false},"commands":{"max":4,"unlimited":false},"workspace_bytes":{"max":0,"unlimited":true},` +
+		`"workspace_entries":{"max":200000,"unlimited":false},"receipt_bytes":{"max":1073741824,"unlimited":false},"connections":{"max":16,"unlimited":false}}`
+	if string(b) != wire {
+		t.Errorf("budgets on the wire:\n %s\nwant\n %s", b, wire)
+	}
+	if err := full.Validate(); err != nil {
+		t.Errorf("budgets that are all filled in: %v", err)
+	}
+
+	// A reply the worker did not fill in is found, field by field.
+	var info InfoReply
+	if err := strict([]byte(`{"mode":"service"}`), &info); err != nil {
+		t.Fatal(err)
+	}
+	err = info.Budgets.Validate()
+	for _, name := range []string{"sessions", "commands", "workspace_bytes", "workspace_entries", "receipt_bytes", "connections"} {
+		if err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("budgets nobody filled in: Validate = %v, want it to name %s", err, name)
+		}
+	}
+	half := full
+	half.Connections = Bound{}
+	if err := half.Validate(); err == nil || !strings.Contains(err.Error(), "connections") || strings.Contains(err.Error(), "sessions") {
+		t.Errorf("one budget left out: Validate = %v", err)
+	}
+	// A bare number, the form in which zero meant "none", is not a bound.
+	if err := json.Unmarshal([]byte(`{"sessions":8}`), new(Budgets)); err == nil {
+		t.Error("a budget written as a bare number was decoded")
+	}
+
+	// The budget of a stream.
+	for name, a := range map[string]Accept{
+		"nothing filled in":   {},
+		"bytes left out":      {MaxEntries: AtMost(200000)},
+		"entries left out":    {MaxBytes: NoBound()},
+		"no bound on entries": {MaxBytes: AtMost(2 << 30), MaxEntries: NoBound()},
+		"a negative bound":    {MaxBytes: AtMost(-1), MaxEntries: AtMost(200000)},
+	} {
+		if err := a.Validate(); err == nil {
+			t.Errorf("an accept with %s is valid", name)
+		}
+	}
+	for name, a := range map[string]Accept{
+		"both bounded":            {MaxBytes: AtMost(2 << 30), MaxEntries: AtMost(200000)},
+		"no limit on the project": {MaxBytes: NoBound(), MaxEntries: AtMost(200000)},
+	} {
+		if err := a.Validate(); err != nil {
+			t.Errorf("an accept with %s: %v", name, err)
 		}
 	}
 }

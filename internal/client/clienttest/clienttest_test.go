@@ -39,6 +39,10 @@ func TestQuestions(t *testing.T) {
 	if err != nil || info.Mode != ctl.ModeService || len(info.Backends) != 1 || info.DefaultImage == "" {
 		t.Errorf("Info = %+v, %v", info, err)
 	}
+	// What the double answers passes the checks a client makes on a reply.
+	if err := info.Budgets.Validate(); err != nil {
+		t.Errorf("the budgets of the double: %v", err)
+	}
 	probe, err := f.Probe(ctx)
 	if err != nil || probe.Report.Validate() != nil || len(probe.Capabilities) != 1 || !probe.Capabilities[0].Usable() {
 		t.Errorf("Probe = %+v, %v", probe, err)
