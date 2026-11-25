@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Prepares a throwaway CI runner for the root tests: installs the pinned
-# gVisor release and, while the routed network mode exists, turns on what it
-# needs. It changes the host: never run it on a machine you care about.
+# Prepares a throwaway CI runner for the root tests: loads the overlay
+# module, turns on what the routed network mode needs while that mode
+# exists, and installs the pinned gVisor release. It changes the host: never
+# run it on a machine you care about.
 set -euo pipefail
 
 if [ "${CI:-}" != "true" ]; then
@@ -11,6 +12,23 @@ fi
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/../.." && pwd)
+
+# The tests ask for the overlay filesystem by reading the list of the
+# filesystems the kernel has loaded; on a runner where nothing mounted an
+# overlay yet, the module is not in it.
+sudo modprobe overlay
+
+# The routed network mode forwards packets from a veth pair to the uplink
+# and filters them with nftables. All of this goes away with the mode.
+if [ -d "$repo/internal/netpolicy" ]; then
+  sudo sysctl -q -w net.ipv4.ip_forward=1
+  # Docker on the runner sets the iptables FORWARD policy to DROP, which
+  # would drop forwarded packets that the mode's own nftables table accepts.
+  if command -v iptables > /dev/null; then
+    sudo iptables -P FORWARD ACCEPT
+  fi
+  nft --version || sudo apt-get install -y -qq nftables
+fi
 
 # The release and its checksums change together: gvisor.sha512 holds one
 # line per architecture, named after the release, with the content of the
@@ -37,8 +55,8 @@ curl -fsSL --retry 3 -o "$work/$archive" \
 # The product refuses a runsc that is a symbolic link or that somebody other
 # than root could replace. So runsc is installed as a regular file of root in
 # /usr/local/bin, with the helper programs of the release in gvisor-bin
-# beside it, as the archive lays them out. --no-same-owner: the files belong to
-# root whatever the archive says.
+# beside it, as the archive lays them out. --no-same-owner: the files belong
+# to root whatever the archive says.
 bin=/usr/local/bin
 sudo rm -rf "$bin/runsc" "$bin/gvisor-bin"
 sudo tar --zstd --no-same-owner --no-same-permissions -xf "$work/$archive" -C "$bin" runsc gvisor-bin
@@ -59,29 +77,13 @@ fi
 for dir in / /usr /usr/local "$bin" "$bin/gvisor-bin"; do
   owner=$(stat -c '%u' "$dir")
   mode=$(stat -c '%a' "$dir")
-  # The last two digits of the mode are those of the group and of the others;
-  # 2, 3, 6 and 7 hold the write bit.
+  # The last two digits of the mode are those of the group and of the
+  # others; 2, 3, 6 and 7 hold the write bit.
   case "$owner $mode" in
     "0 "*[2367]? | "0 "*[2367]) echo "setup-host.sh: $dir (mode $mode) can be written by its group or by everybody" >&2; exit 1 ;;
     "0 "*) ;;
     *) echo "setup-host.sh: $dir belongs to uid $owner, not to root" >&2; exit 1 ;;
   esac
 done
+
 "$bin/runsc" --version
-
-# The tests ask for the overlay filesystem by reading the list of the
-# filesystems the kernel has loaded; on a runner where nothing mounted an
-# overlay yet, the module is not in it.
-sudo modprobe overlay
-
-# The routed network mode forwards packets from a veth pair to the uplink
-# and filters them with nftables. All of this goes away with the mode.
-if [ -d "$repo/internal/netpolicy" ]; then
-  sudo sysctl -q -w net.ipv4.ip_forward=1
-  # Docker on the runner sets the iptables FORWARD policy to DROP, which
-  # would drop forwarded packets that the mode's own nftables table accepts.
-  if command -v iptables > /dev/null; then
-    sudo iptables -P FORWARD ACCEPT
-  fi
-  nft --version || sudo apt-get install -y -qq nftables
-fi
