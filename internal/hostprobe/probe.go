@@ -85,7 +85,8 @@ type Options struct {
 	// Trials says whether the checks that create something may run.
 	Trials Trials
 	// Host is the machine. The zero value is the real one; tests replace
-	// the functions they need.
+	// the functions they need. One function has no real answer and is set
+	// by the program that probes: Host.UsernsTrial.
 	Host Host
 
 	// timeout replaces CheckTimeout in the tests of this package.

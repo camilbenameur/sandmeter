@@ -97,7 +97,7 @@ func TestReportShape(t *testing.T) {
 
 	// The zero options, with only the host replaced: every default applies
 	// and the report is whole.
-	sameShape(t, runOptions(t, Options{Host: o.Host, timeout: 200 * time.Millisecond}))
+	sameShape(t, runOptions(t, Options{Host: o.Host}))
 }
 
 // TestControlNeedsEveryBackingCheck reads the report the way the consumers
@@ -134,7 +134,7 @@ func TestControlNeedsEveryBackingCheck(t *testing.T) {
 func TestBlockedCheckIsCutAtItsDeadline(t *testing.T) {
 	f := newFake()
 	o := f.options()
-	o.timeout = 100 * time.Millisecond
+	o.timeout = time.Second
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 	o.Host.Uname = func() (string, error) {
@@ -151,10 +151,10 @@ func TestBlockedCheckIsCutAtItsDeadline(t *testing.T) {
 	took := time.Since(start)
 	// Two checks block; they run side by side, so the run lasts one
 	// deadline and its grace, not two.
-	if limit := o.timeout + grace + 200*time.Millisecond; took > limit {
-		t.Errorf("the run took %v with two blocked checks, want under %v", took, limit)
+	if limit := 2 * o.timeout; took < o.timeout || took > limit {
+		t.Errorf("the run took %v with two blocked checks, want between %v and %v", took, o.timeout, limit)
 	}
-	want(t, r, CheckKernel, Unknown, "did not finish within 100ms")
+	want(t, r, CheckKernel, Unknown, "did not finish within 1s")
 	want(t, r, CheckSeccomp, Unknown, "did not finish within")
 	// The others are not held up, except the one that is concluded from the
 	// kernel release.

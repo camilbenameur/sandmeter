@@ -189,7 +189,9 @@ func (f *fake) options() Options {
 		MinFreeBytes:  1 << 30,
 		MinFreeInodes: 10000,
 		Host:          f.host(),
-		timeout:       500 * time.Millisecond,
+		// Long enough that a loaded machine never cuts a check that does
+		// not block; the tests about the deadline set their own.
+		timeout: 5 * time.Second,
 	}
 }
 

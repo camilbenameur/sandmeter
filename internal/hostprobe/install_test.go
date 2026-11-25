@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -262,15 +263,22 @@ func TestRealCommand(t *testing.T) {
 	}
 
 	// A program that does not end is stopped at the deadline.
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	_, err = realCommand(ctx, "/bin/sleep", "30")
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("a program that outlasts the deadline: %v", err)
+	if _, err := os.Stat("/bin/sleep"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err = realCommand(ctx, "/bin/sleep", "30")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("a program that outlasts the deadline: %v", err)
+		}
+		if took := time.Since(start); took > 2*time.Second {
+			t.Errorf("stopping it took %v", took)
+		}
 	}
-	if took := time.Since(start); took > 2*time.Second {
-		t.Errorf("stopping it took %v", took)
+
+	// A program that fails says so through the error.
+	if _, err := realCommand(context.Background(), "/nonexistent/program"); err == nil {
+		t.Error("a program that does not exist ran")
 	}
 
 	// Output beyond the bound is dropped, not kept.
