@@ -49,7 +49,7 @@ func TestManifestSaysWhatProducedTheRecord(t *testing.T) {
 	v := reflect.ValueOf(m)
 	for i := 0; i < v.NumField(); i++ {
 		name := v.Type().Field(i).Name
-		if name == "Sampling" {
+		if name == "Sampling" || name == "SelfTest" {
 			continue
 		}
 		if v.Field(i).IsZero() {

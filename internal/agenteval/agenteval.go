@@ -237,6 +237,8 @@ type Runner struct {
 
 	// prompt is the system prompt of the host kind, with its two places.
 	prompt string
+	// selfTest says how SelfTest ended, if it was run on this runner.
+	selfTest string
 }
 
 // Build identifies the program that ran a campaign.

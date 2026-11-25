@@ -1,6 +1,7 @@
 package agenteval
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"sort"
@@ -135,6 +136,10 @@ type Manifest struct {
 	// the provider's defaults applied and a campaign can be repeated, not
 	// replayed.
 	Sampling map[string]any `json:"sampling"`
+	// SelfTest is "passed" when the scripted check of the judge (see
+	// Runner.SelfTest) was run on the same sandboxes before the campaign and
+	// ended as it must, and "not run" otherwise.
+	SelfTest string `json:"self_test"`
 }
 
 // manifest returns the manifest of the campaign, as far as it is known
@@ -156,6 +161,7 @@ func (r *Runner) manifest() (Manifest, error) {
 		MaxTokens: cfg.MaxTokens, MaxTurns: cfg.MaxTurns, ToolOutputBytes: cfg.ToolOutput,
 		TokenBudget: cfg.TokenBudget, WallBudgetSecs: cfg.WallBudget.Seconds(), BudgetUSD: cfg.BudgetUSD,
 		Sampling: map[string]any{},
+		SelfTest: cmp.Or(r.selfTest, "not run"),
 	}, nil
 }
 
