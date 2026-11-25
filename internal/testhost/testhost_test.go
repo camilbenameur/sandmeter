@@ -321,6 +321,10 @@ func TestFinish(t *testing.T) {
 		{name: "required and nothing got past Require", env: "root,cgroup2", want: 1, message: "nothing was verified"},
 		{name: "all required and nothing ran", env: "all", want: 1, message: "nothing was verified"},
 		{name: "a failing run keeps its status", code: 2, env: "root", want: 2},
+		// The unit job requires the tools of the corpus and runs every
+		// package: one whose tests ask for nothing has not failed.
+		{name: "something else than root is required and nothing asked", env: "corpus", want: 0},
+		{name: "something else than root is required and every asker skipped", env: "corpus,internet", want: 0},
 		{name: "a misspelt variable fails even when tests ran", env: "rot", passed: 5, want: 1, message: `names "rot"`},
 		{name: "a variable of spaces requires nothing", env: "  ", want: 0},
 	} {
@@ -666,7 +670,7 @@ func TestMainStatus(t *testing.T) {
 		{name: "a clean failing run keeps its status", code: 2, compare: true, passed: 1, want: 2},
 		{name: "a leaking failing run keeps its status and says both", code: 2, leaks: true, compare: true, passed: 1, want: 2, message: "did not leave the host"},
 		{name: "a run that is not compared", leaks: true, passed: 1, want: 0},
-		{name: "nothing ran where something was required", compare: true, env: "root", want: 1, message: "nothing was verified"},
+		{name: "nothing ran where root was required", compare: true, env: "root", want: 1, message: "nothing was verified"},
 		{name: "nothing ran and something was left", leaks: true, compare: true, env: "all", want: 1, message: "did not leave the host"},
 	} {
 		scope := fixture(t)

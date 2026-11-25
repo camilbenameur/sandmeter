@@ -11,7 +11,7 @@
 //
 // Did any test run? A test binary whose filter matches nothing, or whose
 // every test skipped, exits with success. Main, called from TestMain, fails
-// the binary when SANDMETER_REQUIRE is set and no test got past Require.
+// the binary when SANDMETER_REQUIRE lists root and no test got past Require.
 //
 // Did the test leave the host as it found it? A sandbox that leaks a mount,
 // a cgroup or a process passes every assertion about its own result.
@@ -338,10 +338,13 @@ func (h host) has(p string, required map[string]bool) (ok bool, why string) {
 // os.Exit(m.Run()). It runs the tests and returns their exit status, with
 // two additions.
 //
-// When SANDMETER_REQUIRE is set and no test got past Require, the status is
-// a failure. That is the case of a filter that matches nothing and of a
-// package whose every test skipped, on a runner that was told what it must
-// be able to run: a run that verified nothing is not a success.
+// When SANDMETER_REQUIRE lists root (or says "all") and no test got past
+// Require, the status is a failure. That is the case of a filter that
+// matches nothing and of a package whose every test skipped, in the job
+// that exists to run the tests that need root: a run that verified nothing
+// is not a success there. A job that requires something else, such as the
+// tools of the corpus for the unit tests, runs every package of the module,
+// and most of them rightly ask for nothing: the rule does not apply to it.
 //
 // When the test process is root, the host is read before the first test and
 // compared after the last, as AssertClean does around one test, and a
@@ -409,11 +412,12 @@ func finish(code int, requireEnv string, passed int64, stderr io.Writer) int {
 	if code != 0 {
 		return code
 	}
-	if _, err := parseRequired(requireEnv); err != nil {
+	required, err := parseRequired(requireEnv)
+	if err != nil {
 		fmt.Fprintf(stderr, "testhost: %v\n", err)
 		return 1
 	}
-	if strings.TrimSpace(requireEnv) != "" && passed == 0 {
+	if required[Root] && passed == 0 {
 		fmt.Fprintf(stderr, "testhost: %s=%s and no test got past its prerequisites: nothing was verified, which is a failure here\n", EnvRequire, requireEnv)
 		return 1
 	}
