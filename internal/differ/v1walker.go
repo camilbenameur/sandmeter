@@ -1,9 +1,3 @@
-// Package differ computes the change set of a sandbox's writable overlay
-// layer from the host side: the receipt.Diff that every receipt signs.
-//
-// The directory it reads is controlled by the sandboxed program, so nothing
-// here follows a link, blocks on what it finds, or fails because one entry
-// is hard to read. DiffUpper states the rules.
 package differ
 
 import (
