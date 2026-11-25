@@ -15,70 +15,108 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// headers is an archive of n entries made by entry, written as it is read,
-// so that an archive of hundreds of thousands of entries never sits in
-// memory.
+// headers is an archive of n empty entries, made as it is read, so that an
+// archive of hundreds of thousands of entries never sits in memory. The
+// header blocks are written by hand: archive/tar's writer takes most of the
+// time of such a test otherwise.
 type headers struct {
 	n, i  int
-	entry func(i int) tar.Header
-	buf   bytes.Buffer
-	tw    *tar.Writer
-	err   error
+	entry func(i int) (name string, typeflag byte)
+	block [512]byte
+	rest  []byte
+	tail  int
 }
 
 func (h *headers) Read(p []byte) (int, error) {
-	for h.buf.Len() == 0 {
+	if len(h.rest) == 0 {
 		switch {
-		case h.err != nil:
-			return 0, h.err
 		case h.i < h.n:
-			hdr := h.entry(h.i)
+			name, typeflag := h.entry(h.i)
 			h.i++
-			if err := h.tw.WriteHeader(&hdr); err != nil {
-				h.err = err
-			}
+			h.block = rawHeader(name, typeflag)
+			h.rest = h.block[:]
+		case h.tail < 2:
+			// Two blocks of zeros end an archive.
+			h.tail++
+			h.block = [512]byte{}
+			h.rest = h.block[:]
 		default:
-			h.err = h.tw.Close()
-			if h.err == nil {
-				h.err = io.EOF
-			}
+			return 0, io.EOF
 		}
 	}
-	return h.buf.Read(p)
+	n := copy(p, h.rest)
+	h.rest = h.rest[n:]
+	return n, nil
 }
 
-func stream(t *testing.T, n int, entry func(i int) tar.Header) io.Reader {
-	t.Helper()
-	h := &headers{n: n, entry: entry}
-	h.tw = tar.NewWriter(&h.buf)
+// rawHeader returns the header block of an empty entry in the ustar format.
+func rawHeader(name string, typeflag byte) [512]byte {
+	var h [512]byte
+	if len(name) > 100 {
+		panic("rawHeader: name too long")
+	}
+	copy(h[0:100], name)
+	octal(h[100:108], 0o644)
+	octal(h[108:116], 0)
+	octal(h[116:124], 0)
+	octal(h[124:136], 0)
+	octal(h[136:148], 0)
+	h[156] = typeflag
+	copy(h[257:265], "ustar\x0000")
+	octal(h[329:337], 1)
+	octal(h[337:345], 3)
+	copy(h[148:156], "        ")
+	sum := 0
+	for _, c := range h {
+		sum += int(c)
+	}
+	copy(h[148:156], fmt.Sprintf("%06o\x00 ", sum))
 	return h
+}
+
+func stream(t *testing.T, n int, entry func(i int) (string, byte)) io.Reader {
+	t.Helper()
+	return &headers{n: n, entry: entry}
 }
 
 func TestEntryCapCountsEveryHeader(t *testing.T) {
 	dst, _ := sandboxDirs(t)
 	const limit = 200_000
-	// The same few names over and over: an entry that replaces an earlier
-	// one creates no inode and still counts.
-	r := stream(t, limit+1, func(i int) tar.Header {
-		return tar.Header{Typeflag: tar.TypeReg, Name: fmt.Sprintf("f%d", i%8), Mode: 0o644}
-	})
+	// 200,001 headers of nothing: the same directory over and over. An
+	// entry that creates no inode still counts.
+	r := stream(t, limit+1, func(i int) (string, byte) { return "d/", tar.TypeDir })
 	stats, err := Extract(context.Background(), r, dst, Options{Whiteouts: WhiteoutRecord, MaxEntries: limit, MaxBytes: 1})
 	if !errors.Is(err, ErrLimit) || !strings.Contains(err.Error(), "200000 entries") {
 		t.Fatalf("err = %v, want the entry limit", err)
 	}
-	if stats.Entries != limit+1 || stats.Files != limit {
-		t.Fatalf("stopped after %d headers and %d files, want %d and %d", stats.Entries, stats.Files, limit+1, limit)
+	if stats.Entries != limit+1 || stats.Dirs != limit {
+		t.Fatalf("stopped after %d headers and %d directories, want %d and %d", stats.Entries, stats.Dirs, limit+1, limit)
 	}
-	if stats.Bytes != 0 {
-		t.Fatalf("empty files counted %d bytes", stats.Bytes)
+}
+
+func TestEntryCapBoundsTheInodes(t *testing.T) {
+	dst, _ := sandboxDirs(t)
+	const limit = 2000
+	// Empty files cost no byte, so the cap on bytes says nothing about
+	// them: without a cap on entries they are as many inodes as the
+	// archive likes.
+	r := stream(t, limit+1, func(i int) (string, byte) { return fmt.Sprintf("f%d", i), tar.TypeReg })
+	stats, err := Extract(context.Background(), r, dst, Options{Whiteouts: WhiteoutRecord, MaxEntries: limit, MaxBytes: 1})
+	if !errors.Is(err, ErrLimit) {
+		t.Fatalf("err = %v, want the entry limit", err)
+	}
+	if stats.Files != limit || stats.Bytes != 0 {
+		t.Fatalf("%d files and %d bytes written, want %d and 0", stats.Files, stats.Bytes, limit)
+	}
+	ents, err := os.ReadDir(dst)
+	if err != nil || len(ents) != limit {
+		t.Fatalf("%d entries in the destination (%v), want %d", len(ents), err, limit)
 	}
 }
 
 func TestEntryCapCountsSkippedEntries(t *testing.T) {
 	dst, _ := sandboxDirs(t)
-	r := stream(t, 11, func(i int) tar.Header {
-		return tar.Header{Typeflag: tar.TypeFifo, Name: fmt.Sprintf("fifo%d", i), Mode: 0o600}
-	})
+	r := stream(t, 11, func(i int) (string, byte) { return fmt.Sprintf("fifo%d", i), tar.TypeFifo })
 	_, err := Extract(context.Background(), r, dst, Options{Whiteouts: WhiteoutRecord, MaxEntries: 10})
 	if !errors.Is(err, ErrLimit) {
 		t.Fatalf("err = %v: skipped entries must count against the cap", err)
@@ -88,9 +126,7 @@ func TestEntryCapCountsSkippedEntries(t *testing.T) {
 func TestSkippedNamesAreBoundedAndCountsExact(t *testing.T) {
 	dst, _ := sandboxDirs(t)
 	const n = 50_000
-	r := stream(t, n, func(i int) tar.Header {
-		return tar.Header{Typeflag: tar.TypeChar, Name: fmt.Sprintf("dev/c%d", i), Devmajor: 1, Devminor: int64(i), Mode: 0o600}
-	})
+	r := stream(t, n, func(i int) (string, byte) { return fmt.Sprintf("dev/c%d", i), tar.TypeChar })
 	stats, err := Extract(context.Background(), r, dst, Options{Whiteouts: WhiteoutRecord})
 	if err != nil {
 		t.Fatal(err)
@@ -107,11 +143,11 @@ func TestSkippedNamesAreBoundedAndCountsExact(t *testing.T) {
 func TestWhiteoutListsAreBounded(t *testing.T) {
 	dst, _ := sandboxDirs(t)
 	const n = 250
-	r := stream(t, 2*n, func(i int) tar.Header {
+	r := stream(t, 2*n, func(i int) (string, byte) {
 		if i < n {
-			return tar.Header{Typeflag: tar.TypeReg, Name: fmt.Sprintf("d/.wh.gone%d", i), Mode: 0o644}
+			return fmt.Sprintf("d/.wh.gone%d", i), tar.TypeReg
 		}
-		return tar.Header{Typeflag: tar.TypeReg, Name: fmt.Sprintf("o%d/.wh..wh..opq", i), Mode: 0o644}
+		return fmt.Sprintf("o%d/.wh..wh..opq", i), tar.TypeReg
 	})
 	stats, err := Extract(context.Background(), r, dst, Options{Whiteouts: WhiteoutRecord})
 	if err != nil {
@@ -228,11 +264,11 @@ func TestRememberedNamesAreBounded(t *testing.T) {
 func TestCancelledContextStopsAtTheNextEntry(t *testing.T) {
 	dst, _ := sandboxDirs(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	r := stream(t, 1000, func(i int) tar.Header {
+	r := stream(t, 1000, func(i int) (string, byte) {
 		if i == 10 {
 			cancel()
 		}
-		return tar.Header{Typeflag: tar.TypeReg, Name: fmt.Sprintf("f%d", i), Mode: 0o644}
+		return fmt.Sprintf("f%d", i), tar.TypeReg
 	})
 	stats, err := Extract(ctx, r, dst, Options{Whiteouts: WhiteoutRecord})
 	if !errors.Is(err, context.Canceled) {

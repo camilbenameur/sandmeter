@@ -170,8 +170,8 @@ func TestExtractNULName(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	e := &extractor{ctx: context.Background(), root: root, dirs: map[string]dirMeta{}, removed: map[string]uint64{},
-		maxBytes: 100, maxEntry: 10, maxDepth: 10, maxName: 10, maxPath: 100, buf: make([]byte, 512)}
+	e := &extractor{ctx: context.Background(), root: root, dirs: map[string]dirMeta{}, removed: map[string]uint64{}, hidden: map[string]uint64{},
+		maxBytes: 100, maxEntry: 10, maxDepth: 10, maxName: 10, maxPath: 100, idRange: DefaultIDRange, maxKept: 1 << 10, buf: make([]byte, 512)}
 	err = e.entry(&tar.Header{Typeflag: tar.TypeReg, Name: "a\x00b"}, bytes.NewReader(nil))
 	if err == nil || !strings.Contains(err.Error(), "NUL") {
 		t.Fatalf("err = %v, want NUL error", err)
@@ -184,17 +184,12 @@ func TestExtractNULName(t *testing.T) {
 }
 
 func TestExtractSymlinkParentEscape(t *testing.T) {
-	cases := map[string]string{
+	for label, target := range map[string]string{
 		"relative": "../outside",
 		"deep":     "../../../../../../tmp",
-		"absolute": "", // filled in below with the sibling path
-	}
-	for label, target := range cases {
+	} {
 		t.Run(label, func(t *testing.T) {
 			dst, sibling := sandboxDirs(t)
-			if target == "" {
-				target = sibling
-			}
 			_, err := Extract(context.Background(), buildTar(t,
 				linkE("link", target),
 				fileE("link/evil", "pwn", 0o644),
@@ -207,6 +202,27 @@ func TestExtractSymlinkParentEscape(t *testing.T) {
 				t.Fatalf("symlink itself should have been stored: %v", err)
 			}
 		})
+	}
+}
+
+// An absolute link is absolute inside the tree, as it is for a process whose
+// root is the tree: what is written behind it lands in the destination, at
+// the place the link names there, and never at that path of the host.
+func TestExtractAbsoluteSymlinkParentStaysInside(t *testing.T) {
+	dst, sibling := sandboxDirs(t)
+	_, err := Extract(context.Background(), buildTar(t,
+		linkE("link", sibling),
+		fileE("link/evil", "pwn", 0o644),
+	), dst, Options{Whiteouts: WhiteoutRecord})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEmpty(t, sibling)
+	if got, _ := os.Readlink(filepath.Join(dst, "link")); got != sibling {
+		t.Fatalf("the link was stored as %q, want %q verbatim", got, sibling)
+	}
+	if got := readFile(t, filepath.Join(dst, sibling, "evil")); got != "pwn" {
+		t.Fatalf("content behind the link = %q", got)
 	}
 }
 
@@ -282,8 +298,10 @@ func TestExtractWhiteoutsRecorded(t *testing.T) {
 	if strings.Join(stats.OpaquePaths, ",") != "opq" {
 		t.Fatalf("opaque paths = %v", stats.OpaquePaths)
 	}
-	if _, err := os.Lstat(filepath.Join(dst, "d/gone")); err == nil {
-		t.Fatal("whited-out file still present in the same layer")
+	// A whiteout deletes from the layers below. What the same archive put
+	// under the name stays.
+	if got := readFile(t, filepath.Join(dst, "d/gone")); got != "x" {
+		t.Fatalf("content of the archive under a name it whites out = %q", got)
 	}
 	if _, err := os.Lstat(filepath.Join(dst, "d/.wh.gone")); err == nil {
 		t.Fatal("whiteout marker file was created")
@@ -429,17 +447,20 @@ func TestExtractMtime(t *testing.T) {
 }
 
 func TestExtractIDShiftOverflow(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("covered by the integration test when root")
-	}
 	dst, _ := sandboxDirs(t)
-	e := fileE("f", "x", 0o644)
-	e.hdr.Uid = 1 << 31
-	stats, err := Extract(context.Background(), buildTar(t, e), dst, Options{IDShift: 1 << 31, Whiteouts: WhiteoutRecord})
-	// The range check runs even when chown is skipped, so a bad layer fails
-	// the same way for root and non-root callers.
-	if err == nil {
-		t.Fatal("expected out-of-range error")
+	// A shift that leaves no room for the range below 2^32-1 is refused
+	// before anything is read, for root and non-root callers alike.
+	_, err := Extract(context.Background(), buildTar(t, fileE("f", "x", 0o644)), dst, Options{IDShift: 1<<32 - 65536, Whiteouts: WhiteoutRecord})
+	if err == nil || !strings.Contains(err.Error(), "id shift") {
+		t.Fatalf("err = %v, want a refusal of the shift", err)
+	}
+	assertEmpty(t, dst)
+	if os.Geteuid() == 0 {
+		return
+	}
+	stats, err := Extract(context.Background(), buildTar(t, fileE("f", "x", 0o644)), dst, Options{IDShift: 1 << 31, Whiteouts: WhiteoutRecord})
+	if err != nil {
+		t.Fatal(err)
 	}
 	if !stats.OwnershipSkipped {
 		t.Fatal("OwnershipSkipped should be set for non-root")
@@ -448,15 +469,19 @@ func TestExtractIDShiftOverflow(t *testing.T) {
 
 func TestExtractDirThenWhiteoutOfIt(t *testing.T) {
 	dst, _ := sandboxDirs(t)
-	_, err := Extract(context.Background(), buildTar(t,
+	stats, err := Extract(context.Background(), buildTar(t,
 		dirE("a/", 0o755), dirE("a/b/", 0o700), fileE("a/b/f", "x", 0o644),
 		fileE("a/.wh.b", "", 0o644),
 	), dst, Options{Whiteouts: WhiteoutRecord})
 	if err != nil {
 		t.Fatalf("extract: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(dst, "a", "b")); !os.IsNotExist(err) {
-		t.Fatalf("a/b should be gone: %v", err)
+	// The directory of the archive stays, and hides the one below.
+	if got := readFile(t, filepath.Join(dst, "a", "b", "f")); got != "x" {
+		t.Fatalf("a/b/f = %q", got)
+	}
+	if stats.Whiteouts != 1 || stats.Opaques != 1 || strings.Join(stats.OpaquePaths, ",") != "a/b" {
+		t.Fatalf("stats = %+v, want a/b whited out and opaque", stats)
 	}
 }
 
