@@ -1,0 +1,26 @@
+# Gates of the continuous integration that are not enforced yet.
+#
+# One gate name per line; what follows a "#" says what must exist before the
+# line is removed. A gate listed here still runs when it can, and its result
+# shows as a warning on the run ("pending gate NAME: passed|failed|absent");
+# a gate that is not listed fails the run when it fails. A release is not
+# made while this file names a gate.
+#
+# scripts/ci/gate.sh reads the plain names, scripts/ci/check-repo.sh the
+# names that begin with "leak:" (a package whose root tests do not compare
+# the host yet) and "pin:" (a workflow that still names a moving action tag
+# or a moving runner image).
+
+kill-tests       # until "sudo sandmeter run" starts its worker itself and "sandmeterd gc" exists
+quickstart       # until the quick start of the documents can be extracted (internal/doctest/cmd/quickstart) and the service answers an unprivileged user
+e2e              # until test/e2e/ci.sh exists
+package-service  # until the package holds the service and its socket unit is enabled by the install
+
+leak:internal/cgroup     # until its root tests call testhost.AssertClean, or its TestMain calls testhost.Main
+leak:internal/differ     # same
+leak:internal/engine     # same
+leak:internal/image      # same
+leak:internal/netpolicy  # until the package is deleted with the routed network mode
+
+pin:eval-agent.yml  # until every action is pinned by commit and the runner image by its version
+pin:measure.yml     # same
