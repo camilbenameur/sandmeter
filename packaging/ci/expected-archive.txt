@@ -1,0 +1,13 @@
+# Members of sandmeter_<version>_linux_<arch>.tar.gz, below the directory
+# it unpacks into: mode, owner/group, path. Held by packaging/ci/snapshot.sh.
+-rw-r--r-- root/root LICENSE
+-rw-r--r-- root/root README.md
+-rw-r--r-- root/root SECURITY.md
+-rw-r--r-- root/root THIRD_PARTY_NOTICES
+-rwxr-xr-x root/root sandmeter
+-rwxr-xr-x root/root sandmeter-probe
+-rwxr-xr-x root/root sandmeterd
+-rw-r--r-- root/root share/config.toml
+-rw-r--r-- root/root share/systemd/sandmeter.service
+-rw-r--r-- root/root share/systemd/sandmeter.socket
+-rw-r--r-- root/root share/sysusers.d/sandmeter.conf

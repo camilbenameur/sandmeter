@@ -1,0 +1,6 @@
+# Members of sandmeter-lab_<version>_linux_<arch>.tar.gz, below the
+# directory it unpacks into: mode, owner/group, path. Held by
+# packaging/ci/snapshot.sh.
+-rw-r--r-- root/root LICENSE
+-rw-r--r-- root/root THIRD_PARTY_NOTICES
+-rwxr-xr-x root/root sandmeter-lab

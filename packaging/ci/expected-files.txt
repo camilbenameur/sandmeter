@@ -1,0 +1,29 @@
+# What the Debian package holds: mode, owner/group and path of every entry,
+# as "dpkg-deb --contents" prints them. packaging/ci/snapshot.sh fails when
+# the package differs from this list, and packaging/ci/install-check.sh
+# holds the installed files to it. A change here is a change to what the
+# package puts on a host as root: review it as such.
+#
+# No entry has a setuid, setgid or sticky bit, and root owns everything.
+drwxr-xr-x root/root /etc/
+drwxr-xr-x root/root /etc/sandmeter/
+-rw-r--r-- root/root /etc/sandmeter/config.toml
+drwxr-xr-x root/root /usr/
+drwxr-xr-x root/root /usr/bin/
+-rwxr-xr-x root/root /usr/bin/sandmeter
+-rwxr-xr-x root/root /usr/bin/sandmeterd
+drwxr-xr-x root/root /usr/lib/
+drwxr-xr-x root/root /usr/lib/sandmeter/
+-rwxr-xr-x root/root /usr/lib/sandmeter/sandmeter-probe
+drwxr-xr-x root/root /usr/lib/systemd/
+drwxr-xr-x root/root /usr/lib/systemd/system/
+-rw-r--r-- root/root /usr/lib/systemd/system/sandmeter.service
+-rw-r--r-- root/root /usr/lib/systemd/system/sandmeter.socket
+drwxr-xr-x root/root /usr/lib/sysusers.d/
+-rw-r--r-- root/root /usr/lib/sysusers.d/sandmeter.conf
+drwxr-xr-x root/root /usr/share/
+drwxr-xr-x root/root /usr/share/doc/
+drwxr-xr-x root/root /usr/share/doc/sandmeter/
+-rw-r--r-- root/root /usr/share/doc/sandmeter/CHANGELOG.md
+-rw-r--r-- root/root /usr/share/doc/sandmeter/THIRD_PARTY_NOTICES
+-rw-r--r-- root/root /usr/share/doc/sandmeter/copyright
