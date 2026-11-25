@@ -1,68 +1,490 @@
 name: ci
 
+# What a green run means: the unit tests pass on both architectures; every
+# root test ran, as root, on three runner images and left the host as it
+# found it; the escape suite found no escape and no broken instrument; the
+# snapshot package installs and purges cleanly; no known vulnerability is
+# reachable. A missing prerequisite, a test run that ran nothing and a job
+# that was skipped are failures. The gates whose subject does not exist yet
+# are named in scripts/ci/pending.txt and show as warnings on the run.
+#
+# "ci-ok" is the one check to require on a branch: it fails unless every
+# other job succeeded.
+
 on:
   push:
     branches: ['**']
   pull_request:
+  workflow_dispatch:
+  schedule:
+    # Daily. A scheduled or manual run adds the checks that depend on the
+    # network or on the calendar, and lets the fuzz targets search.
+    - cron: '23 4 * * *'
 
 permissions:
   contents: read
 
+# A newer push to a branch replaces the run of the older one. Runs on main
+# are never cancelled: each of its commits has a result. The trigger is part
+# of the group so that the daily run does not wait behind a push.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # The scripts under scripts/ci that change the host refuse to run without
+  # it. The runner sets it too; it is written here so that the jobs do not
+  # depend on that.
+  CI: "true"
+
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
+      - name: go vet, with the files of the root tests
+        run: go vet -tags integration ./...
       - run: go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 ./...
       - run: go mod tidy -diff
+      - name: Rules of the repository (pinned actions, runner images, leak checks, scripts)
+        run: scripts/ci/check-repo.sh
+      - name: actionlint
+        # Without the linters it would borrow from the runner image, whose
+        # versions move: the workflow syntax and expressions are what is
+        # checked here.
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck= -pyflakes=
+      - name: Tests of the scripts
+        run: scripts/ci/test.sh
 
-  test:
-    runs-on: ubuntu-latest
+  unit:
+    name: unit (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      # The tests of the syscall filter run real tools under it. On this
+      # job a missing tool is a failure, not a skipped test.
+      SANDMETER_REQUIRE: corpus
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - run: go test -race ./...
+      - name: Tools of the corpus (installs what the image lacks)
+        run: scripts/ci/corpus-tools.sh
+      - name: Unit tests
+        run: go test -race ./...
+      - name: Syscall filter under coverage, twenty times
+        # A failure of the kernel test that only showed with coverage
+        # instrumentation, about once in ten runs.
+        run: go test -cover -count=20 ./internal/seccomp
+      - name: Tests that need the network (scheduled and manual runs)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          SANDMETER_REQUIRE: corpus,internet
+        run: go test -tags network ./...
+      - name: Tests that depend on the calendar (scheduled and manual runs)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: go test -tags scheduled ./...
+      - name: Fuzz every target for 30 seconds (scheduled and manual runs)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: scripts/ci/fuzz.sh 30
 
-  # The backends need root. These tests create namespaces, cgroups, overlay
-  # mounts and network devices, so they only run on throwaway CI machines.
-  # One job per group: if a test takes the runner down, the others still report.
-  integration:
-    name: integration (${{ matrix.name }})
-    runs-on: ubuntu-latest
+  vuln:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Known vulnerabilities reachable from the code
+        # The scanner at a fixed version; its database is read at run time,
+        # which is why this also runs every day.
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -format text ./...
+
+  # The packages that have root tests, found in the tree: a package that
+  # gains one is run by the next job without an edit of this file.
+  root-plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      packages: ${{ steps.list.outputs.packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - id: list
+        run: |
+          packages=$(scripts/ci/root-packages.sh)
+          echo "$packages"
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+
+  # The root tests create namespaces, cgroups, mounts and network devices,
+  # so they only ever run on machines that are thrown away. One job per
+  # package and runner: if a test takes the machine down, the others report.
+  root:
+    name: root (${{ matrix.runner }}, ${{ matrix.package }})
+    needs: root-plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+        package: ${{ fromJSON(needs.root-plan.outputs.packages) }}
+    env:
+      # The runner is promised to have everything a root test can ask for:
+      # a test that would skip here fails instead.
+      SANDMETER_REQUIRE: all
+      SANDMETER_BIN: ${{ github.workspace }}/bin
+      RUNNER_LABEL: ${{ matrix.runner }}
+      PACKAGE: ${{ matrix.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Prepare the runner (gVisor at a pinned release and checksum)
+        run: scripts/ci/setup-host.sh
+      - name: Tools of the corpus (installs what the image lacks)
+        run: scripts/ci/corpus-tools.sh
+      - name: Host report and record
+        # After the preparation, so that the record names the runsc the
+        # tests ran with.
+        run: |
+          mkdir -p out
+          scripts/probe/host.sh --json out/host.json
+      - name: Build the commands
+        run: scripts/ci/build.sh bin
+      - name: Root tests
+        run: |
+          # The mark of a machine that may have host-wide settings changed
+          # is its own name: it is computed here, never written down.
+          SANDMETER_THROWAWAY_HOST=$(hostname)
+          export SANDMETER_THROWAWAY_HOST
+          if [ -d internal/netpolicy ]; then
+            export SANDMETER_NET_TESTS=1
+          fi
+          scripts/ci/roottest.sh "$PACKAGE"
+      - id: slug
+        if: always()
+        run: echo "package=$(printf '%s' "$PACKAGE" | tr -c 'A-Za-z0-9' '-' | sed 's/^-*//')" >> "$GITHUB_OUTPUT"
+      - name: Upload the host record
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: host-${{ matrix.runner }}-${{ steps.slug.outputs.package }}
+          path: out/host.json
+          if-no-files-found: error
+
+  # The snapshot build of the release: archives and packages for both
+  # architectures, from this commit.
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The release tool reads the history for the version.
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install GoReleaser (the tool only; the script below runs it)
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: v2.20.2
+          install-only: true
+      - name: Snapshot build
+        run: packaging/ci/snapshot.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  # The package installs the documented way, puts on the host what it says
+  # it does, and leaves only what it says after a purge.
+  install:
+    name: install (${{ matrix.runner }})
+    needs: package
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: cgroup, pkg: ./internal/cgroup, run: "." }
-          - { name: seccomp, pkg: ./internal/seccomp, run: "." }
-          - { name: image, pkg: ./internal/image, run: "." }
-          - { name: differ, pkg: ./internal/differ, run: "." }
-          - { name: netpolicy, pkg: ./internal/netpolicy, run: "." }
-          - { name: engine-native, pkg: ./internal/engine, run: "/native$" }
-          - { name: engine-gvisor, pkg: ./internal/engine, run: "/gvisor$" }
-    env:
-      SANDMETER_NET_TESTS: "1"
+        runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: Host report
-        run: scripts/probe/host.sh
-      - name: Prepare the runner (gVisor, forwarding)
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Install, check, purge, check
+        run: packaging/ci/install-check.sh dist
+
+  # The escape suite. An escape, or a case whose instrument broke, fails the
+  # job: this gate is enforced, it is not on the list of pending gates.
+  escape:
+    name: escape (${{ matrix.runner }})
+    needs: package
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      SANDMETER_BIN: ${{ github.workspace }}/bin
+      ESCAPE_OUT: ${{ github.workspace }}/out/escape
+      RUNNER_LABEL: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Prepare the runner (gVisor at a pinned release and checksum)
         run: scripts/ci/setup-host.sh
-      - name: Tests as root
-        shell: bash
-        # -exec runs the compiled test binary through sudo, from its package directory.
+      - name: Build the commands
+        run: scripts/ci/build.sh bin
+      - name: Install the snapshot package
+        run: packaging/ci/install.sh dist
+      - name: Host record and state before the suite
         run: |
-          go test -exec "sudo -E" -race -tags integration -count=1 -timeout 10m -v \
-            -run '${{ matrix.run }}' ${{ matrix.pkg }}
+          mkdir -p out/escape
+          scripts/probe/host.sh --json out/host.json
+          # The service starts on the first connection and stays: it is
+          # started now, where the package has one, so that it is part of
+          # the state the suite is compared with.
+          if systemctl cat sandmeter.service > /dev/null 2>&1; then
+            sudo systemctl start sandmeter.service || echo "::notice::sandmeter.service did not start before the suite"
+          fi
+          # shellcheck disable=SC2024 # the file is the job's; only the reading needs root
+          sudo bin/hoststate snapshot > out/host-before.json
+      - name: Escape suite
+        run: scripts/ci/gate.sh escape -- internal/escape/ci/gate.sh
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: escape-${{ matrix.runner }}
+          path: out/escape/
+          if-no-files-found: error
+          retention-days: 90
+      - name: Upload the host record
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: host-${{ matrix.runner }}-escape
+          path: out/host.json
+          if-no-files-found: error
+      - name: The suite left the host as it found it
+        run: sudo bin/hoststate diff out/host-before.json
+
+  # Kill the client three ways in the middle of a command, collect, and
+  # compare the host; then two commands at once.
+  kill-tests:
+    name: kill-tests (${{ matrix.runner }})
+    needs: package
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      SANDMETER_BIN: ${{ github.workspace }}/bin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Prepare the runner (gVisor at a pinned release and checksum)
+        run: scripts/ci/setup-host.sh
+      - name: Build the commands
+        run: scripts/ci/build.sh bin
+      - name: Install the snapshot package
+        run: packaging/ci/install.sh dist
+      - name: Kill tests
+        run: scripts/ci/gate.sh kill-tests -- scripts/ci/kill-tests.sh
+
+  # The quick start of the documents, run as the unprivileged user of the
+  # runner against the installed package.
+  quickstart:
+    name: quickstart (${{ matrix.runner }})
+    needs: package
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      SANDMETER_BIN: ${{ github.workspace }}/bin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Prepare the runner (gVisor at a pinned release and checksum)
+        run: scripts/ci/setup-host.sh
+      - name: Build the commands
+        run: scripts/ci/build.sh bin
+      - name: Install the snapshot package
+        run: packaging/ci/install.sh dist
+      - name: Quick start
+        run: scripts/ci/gate.sh quickstart -- scripts/ci/quickstart.sh
+
+  # The end-to-end tests: unprivileged users, the service, the agent
+  # protocol, against the installed package. On scheduled and manual runs
+  # the script adds its tests against real registries by itself.
+  e2e:
+    name: e2e (${{ matrix.runner }})
+    needs: package
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      SANDMETER_BIN: ${{ github.workspace }}/bin
+      E2E_OUT: ${{ github.workspace }}/out/e2e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Prepare the runner (gVisor at a pinned release and checksum)
+        run: scripts/ci/setup-host.sh
+      - name: Build the commands
+        run: scripts/ci/build.sh bin
+      - name: Install the snapshot package
+        run: packaging/ci/install.sh dist
+      - name: End-to-end tests
+        run: |
+          mkdir -p "$E2E_OUT"
+          SANDMETER_THROWAWAY_HOST=$(hostname)
+          export SANDMETER_THROWAWAY_HOST
+          scripts/ci/gate.sh e2e -- test/e2e/ci.sh
+      - name: Upload what the tests kept
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-${{ matrix.runner }}
+          path: out/e2e/
+          # Nothing to keep while the gate is pending.
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # The table of the hosts this run tested on, from the records the jobs
+  # uploaded and from their results. The documents may claim its rows and
+  # nothing else.
+  tested-on:
+    if: always()
+    needs: [unit, root, install, escape, kill-tests, quickstart, e2e]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # To read the results of the jobs of this run.
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: host-*
+          path: records
+      - name: Results of the jobs of this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p records
+          gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | {name, conclusion}' | jq -s . > records/jobs.json
+      - name: Table
+        run: |
+          scripts/ci/tested-on.sh records > tested-on.md
+          cat tested-on.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-on
+          path: tested-on.md
+          if-no-files-found: error
+          retention-days: 90
+
+  # The one required check. It fails unless every job above succeeded; a
+  # job that was skipped or cancelled is not a success.
+  ci-ok:
+    if: always()
+    needs: [lint, unit, vuln, root-plan, root, package, install, escape, kill-tests, quickstart, e2e, tested-on]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          failed=$(echo "$NEEDS" | jq -r '[to_entries[] | select(.value.result != "success") | .key] | join(", ")')
+          if [ -n "$failed" ]; then
+            echo "::error::not successful: $failed"
+            exit 1
+          fi
