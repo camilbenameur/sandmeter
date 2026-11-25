@@ -1,0 +1,310 @@
+package hostprobe
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/camilbenameur/sandmeter/internal/layout"
+	"github.com/camilbenameur/sandmeter/policy"
+)
+
+// This file runs the checks: the options of a run, the deadline that bounds
+// each check and the rule that decides which checks may create something.
+// The checks themselves are in the files beside it, one per subject.
+
+// CheckTimeout is how long one check may take. A check that is not done by
+// then is reported as Unknown and the probe goes on without it.
+const CheckTimeout = 2 * time.Second
+
+// grace is what a check gets, after its deadline, to say itself what timed
+// out: a check that watches its context reports "runsc did not answer",
+// which says more than "the check did not finish".
+const grace = 250 * time.Millisecond
+
+// Trials says whether a run may carry out the checks that create something
+// on the machine: the two that mount an overlay in a scratch directory, and
+// the one that starts a child in namespaces of its own. Every other check
+// only reads.
+type Trials int
+
+const (
+	// TrialsAuto runs them only where they cannot reach the host: the
+	// process is root and its mount namespace is not the one of process 1.
+	// That is the worker of the root service. Anywhere else the three checks
+	// answer Unknown and nothing is created.
+	TrialsAuto Trials = iota
+	// TrialsForced runs them as soon as the process is root, in whatever
+	// mount namespace it is. It is for root tests on a machine that is thrown
+	// away afterwards: the mounts appear in the host's mount table for the
+	// time of the check.
+	TrialsForced
+	// TrialsNever runs none of them.
+	TrialsNever
+)
+
+// Options is what one run of the probe is told about the installation. The
+// values are plain: the caller read them from the operator file, or leaves
+// them zero for the built-in ones. The probe reads no configuration itself.
+type Options struct {
+	// Home is the home directory of the root side. Empty: layout.DefaultHome.
+	Home string
+	// State is the state directory. Empty: the directory "state" inside the
+	// home.
+	State string
+	// IDBase is the host id that root of a sandbox maps to. Zero:
+	// layout.DefaultIDBase.
+	IDBase uint32
+	// CgroupParent is the cgroup under which the service creates its groups,
+	// as a path below the cgroup root ("sandmeter",
+	// "system.slice/sandmeterd.service"). It need not exist yet. Empty: the
+	// cgroup of the probing process.
+	CgroupParent string
+	// Backends lists the enabled backends. Empty: the native backend alone.
+	// A check that concerns one backend only is carried out when that
+	// backend is listed.
+	Backends []string
+	// RunscPath is the absolute path of the runsc binary, and RunscMinimum
+	// the oldest release the gVisor backend accepts, as "release-20261019.0"
+	// or "20261019.0". Both are read only when the gVisor backend is
+	// enabled.
+	RunscPath    string
+	RunscMinimum string
+	// MinFreeBytes and MinFreeInodes are the free-space floor of the state
+	// filesystem. Both are positive: the guard is always on, and a run that
+	// was given no floor says so instead of passing.
+	MinFreeBytes  int64
+	MinFreeInodes int64
+	// Trials says whether the checks that create something may run.
+	Trials Trials
+	// Host is the machine. The zero value is the real one; tests replace
+	// the functions they need.
+	Host Host
+
+	// timeout replaces CheckTimeout in the tests of this package.
+	timeout time.Duration
+}
+
+// probe is one run: the options with their defaults applied, and what
+// several checks share.
+type probe struct {
+	opts    Options
+	host    Host
+	timeout time.Duration
+	// home is the directory tree, and homeErr why the two paths cannot be
+	// used.
+	home    layout.Home
+	homeErr error
+	// cgroups reads the cgroup hierarchy once for the six checks about it.
+	cgroups func() cgroupView
+
+	mu      sync.Mutex
+	release string
+}
+
+func newProbe(o Options) *probe {
+	if o.Home == "" {
+		o.Home = layout.DefaultHome
+	}
+	if o.IDBase == 0 {
+		o.IDBase = layout.DefaultIDBase
+	}
+	if len(o.Backends) == 0 {
+		o.Backends = []string{policy.BackendNative}
+	}
+	p := &probe{opts: o, host: o.Host.withDefaults(), timeout: o.timeout}
+	if p.timeout <= 0 {
+		p.timeout = CheckTimeout
+	}
+	p.home, p.homeErr = layout.NewHome(o.Home, o.State)
+	p.cgroups = sync.OnceValue(p.readCgroups)
+	return p
+}
+
+func (p *probe) enabled(backend string) bool { return slices.Contains(p.opts.Backends, backend) }
+
+// Run probes the host and returns the report: every check of the table
+// Checks, once, in its order. It never fails and never panics. A check that
+// could not be carried out, ran out of time or broke is in the report as
+// Unknown, with the reason.
+//
+// The checks run side by side, each under its own deadline (CheckTimeout),
+// so the whole run takes little more than the slowest of them. Cancelling
+// ctx ends the run early: the checks that were not done are Unknown.
+//
+// Run reads the machine and changes nothing on it, with the exception that
+// Trials describes. It keeps no state: two runs know nothing of each other.
+func Run(ctx context.Context, o Options) Report {
+	p := newProbe(o)
+	report := Blank()
+
+	// Every check that looks at the machine. The table is spelled out so
+	// that reading it is enough to know what a run does.
+	checks := []struct {
+		id CheckID
+		fn func(context.Context) Check
+	}{
+		{CheckPrivilege, p.checkPrivilege},
+		{CheckKernel, p.checkKernel},
+		{CheckInstall, p.checkInstall},
+		{CheckCgroupV2, p.checkCgroupV2},
+		{CheckCgroupCPU, p.checkController("cpu")},
+		{CheckCgroupMemory, p.checkController("memory")},
+		{CheckCgroupSwap, p.checkSwap},
+		{CheckCgroupPIDs, p.checkController("pids")},
+		{CheckCgroupCounters, p.checkCounters},
+		{CheckNamespaces, p.checkNamespaces},
+		{CheckUsernsLimit, p.checkUsernsLimit},
+		{CheckIDRange, p.checkIDRange},
+		{CheckStateSpace, p.checkStateSpace},
+		{CheckOverlay, p.checkOverlay},
+		{CheckTmpfsUpper, p.checkTmpfsUpper},
+		{CheckSeccomp, p.checkSeccomp},
+		{CheckRunsc, p.checkRunsc},
+		{CheckLSM, p.checkLSM},
+		{CheckCorePattern, p.checkCorePattern},
+	}
+	results := make([]Check, len(checks))
+	var wg sync.WaitGroup
+	for i, c := range checks {
+		wg.Go(func() { results[i] = p.bounded(ctx, c.id, c.fn) })
+	}
+	wg.Wait()
+	for _, c := range results {
+		report.Set(c)
+	}
+	p.mu.Lock()
+	report.Kernel = p.release
+	p.mu.Unlock()
+
+	// The one check that is concluded from the others and looks at nothing
+	// itself.
+	report.Set(p.checkProxyListener(report))
+	return report
+}
+
+// bounded runs one check under its deadline and returns its result under
+// the given identifier. A check that panics, or that is still running after
+// the deadline and the grace, is Unknown: a broken check never passes and
+// never takes the probe down with it.
+func (p *probe) bounded(ctx context.Context, id CheckID, fn func(context.Context) Check) Check {
+	ctx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+	done := make(chan Check, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				done <- Check{Outcome: Unknown, Detail: fmt.Sprintf("the check broke: %v", r)}
+			}
+		}()
+		done <- fn(ctx)
+	}()
+
+	var c Check
+	select {
+	case c = <-done:
+	case <-ctx.Done():
+		late := time.NewTimer(grace)
+		defer late.Stop()
+		select {
+		case c = <-done:
+		case <-late.C:
+			// The check is abandoned, not stopped: nothing can interrupt a
+			// system call. Its result, if it ever comes, is dropped.
+			c = Check{Outcome: Unknown, Detail: "the check did not finish within " + p.timeout.String()}
+			if errors.Is(context.Cause(ctx), context.Canceled) {
+				c.Detail = "the probe was cancelled before the check finished"
+			}
+		}
+	}
+	c.ID = id
+	switch c.Outcome {
+	case Yes, No, Unknown:
+	default:
+		c = Check{ID: id, Outcome: Unknown, Detail: fmt.Sprintf("the check returned the outcome %q", c.Outcome)}
+	}
+	return c
+}
+
+// The three ways a check ends.
+
+func yes(format string, args ...any) Check {
+	return Check{Outcome: Yes, Detail: fmt.Sprintf(format, args...)}
+}
+
+func no(fix, format string, args ...any) Check {
+	return Check{Outcome: No, Detail: fmt.Sprintf(format, args...), Fix: fix}
+}
+
+func unknown(fix, format string, args ...any) Check {
+	return Check{Outcome: Unknown, Detail: fmt.Sprintf(format, args...), Fix: fix}
+}
+
+// maxFile bounds what the probe reads from one file: the largest it reads
+// are the account files of a host, and a host with more than this in one of
+// them gets an Unknown, not a partial answer.
+const maxFile = 16 << 20
+
+// errTooLarge is the error of a read that met maxFile.
+var errTooLarge = errors.New("the file is larger than the probe reads")
+
+// read returns the content of a file of the host, named without its leading
+// slash as io/fs wants it.
+func (p *probe) read(name string) (string, error) {
+	f, err := p.host.FS.Open(name)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxFile+1))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxFile {
+		return "", fmt.Errorf("/%s: %w", name, errTooLarge)
+	}
+	return string(b), nil
+}
+
+// readLine is read for the files that hold one value: the content without
+// the space around it.
+func (p *probe) readLine(name string) (string, error) {
+	s, err := p.read(name)
+	return strings.TrimSpace(s), err
+}
+
+// exists reports whether a file of the host is there. An error other than
+// "does not exist" is returned: a file that cannot be examined is not a
+// file that is missing.
+func (p *probe) exists(name string) (bool, error) {
+	_, err := fs.Stat(p.host.FS, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// why shortens an error of the file-system seam to what went wrong: the
+// path is already in the sentence around it.
+func why(err error) string {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return pe.Err.Error()
+	}
+	return err.Error()
+}
+
+// count writes a number with the word it counts.
+func count(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return strconv.Itoa(n) + " " + many
+}
