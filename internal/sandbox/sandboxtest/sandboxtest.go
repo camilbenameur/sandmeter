@@ -51,8 +51,9 @@ type TB interface {
 // NewSpec returns a Spec that every backend accepts as well formed, for a
 // session of its own in a new temporary directory: the limits of the default
 // policy, the writable layer on disk, no network, the default syscall
-// profile, a read-only root and the default id range. A test changes the
-// fields it is about.
+// profile, a read-only root, the working directory of a session that has
+// neither a project nor an image that names one, and the default id range.
+// A test changes the fields it is about.
 func NewSpec(t TB) sandbox.Spec {
 	t.Helper()
 	id, err := ids.New()
@@ -75,6 +76,7 @@ func NewSpec(t TB) sandbox.Spec {
 		Network:        sandbox.Network{Mode: sandbox.NetworkNone},
 		SyscallProfile: policy.ProfileDefault,
 		ReadOnlyRoot:   true,
+		Workdir:        sandbox.DefaultWorkdir(false, ""),
 		IDBase:         layout.DefaultIDBase,
 	}
 }

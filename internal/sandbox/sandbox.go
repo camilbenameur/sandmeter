@@ -316,7 +316,11 @@ type Spec struct {
 	// no NUL byte.
 	Env []string
 	// Workdir is the working directory of commands: an absolute path inside
-	// the sandbox, or empty for "/".
+	// the sandbox. It is never empty, and no backend has a default for it.
+	// The engine decides it before Start: the directory the policy sets, or,
+	// when the policy sets none, DefaultWorkdir. Validate refuses a Spec
+	// without one, so that a session never runs its commands in a directory
+	// that nobody chose and that its records would then sign.
 	Workdir string
 	// Hostname is the host name inside the sandbox, or empty for the
 	// backend's default.
@@ -418,7 +422,11 @@ func (s Spec) Validate() error {
 			bad("environment entry %d is not NAME=value", i)
 		}
 	}
-	if text("the working directory", s.Workdir) && s.Workdir != "" && !strings.HasPrefix(s.Workdir, "/") {
+	switch {
+	case !text("the working directory", s.Workdir):
+	case s.Workdir == "":
+		bad("no working directory: the engine sets the policy's, or DefaultWorkdir when the policy has none")
+	case !strings.HasPrefix(s.Workdir, "/"):
 		bad("the working directory is not an absolute path")
 	}
 	if text("the host name", s.Hostname) && len(s.Hostname) > MaxHostnameBytes {
@@ -464,10 +472,15 @@ func (l Limits) faults(storage StorageMode) []string {
 }
 
 // FromPolicy returns the part of a Spec that a resolved policy decides:
-// Limits, Storage, Network.Mode, Network.Allow, SyscallProfile, ReadOnlyRoot
-// and Workdir. The engine fills the rest: ID, Dir, Layers, Workspace, Floor,
-// Network.DenyExtra, Env (which includes the policy's own variables),
-// Hostname and IDBase.
+// Limits, Storage, Network.Mode, Network.Allow, SyscallProfile, ReadOnlyRoot,
+// and Workdir when the policy sets one. The engine fills the rest: ID, Dir,
+// Layers, Workspace, Floor, Network.DenyExtra, Env (which includes the
+// policy's own variables), Hostname and IDBase.
+//
+// A policy that sets no working directory leaves Workdir empty here, and an
+// empty Workdir is not a Spec a backend takes: the engine replaces it with
+// DefaultWorkdir, which needs two things the policy does not know, whether a
+// project was imported and what the image says.
 //
 // A limit that is nil in the policy becomes NoLimit: nothing is in force for
 // it, whether "unlimited" was granted or a default was not applied. A limit
@@ -528,6 +541,33 @@ func FromPolicy(n policy.Normal) (Spec, error) {
 		return Spec{}, fmt.Errorf("%w: the policy in force cannot be turned into a sandbox: %s", ErrInvalid, strings.Join(faults, "; "))
 	}
 	return s, nil
+}
+
+// WorkspaceDir is where the imported project is inside a sandbox.
+const WorkspaceDir = "/workspace"
+
+// DefaultWorkdir returns the working directory of the commands of a session
+// whose policy sets none: WorkspaceDir when a project was imported; else the
+// working directory the image's configuration names; else "/". It is the one
+// statement of that rule: the policy's comments, the engine and the records
+// follow it.
+//
+// project says whether the session has a project, and fromImage is the
+// working directory of the image's configuration, which may be empty. An
+// image names its directory in text somebody else wrote: one that is not an
+// absolute path in valid UTF-8 without a NUL byte is not used.
+//
+// The directory a command ran in is recorded with the command. The policy in
+// force keeps saying that it sets none: its hash does not depend on the
+// image or on the project.
+func DefaultWorkdir(project bool, fromImage string) string {
+	switch {
+	case project:
+		return WorkspaceDir
+	case strings.HasPrefix(fromImage, "/") && utf8.ValidString(fromImage) && !strings.ContainsRune(fromImage, 0):
+		return fromImage
+	}
+	return "/"
 }
 
 // ExecOptions are the options of one command.

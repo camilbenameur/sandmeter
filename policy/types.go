@@ -227,8 +227,8 @@ type Process struct {
 	// registering the server.
 	EnvPass []string `toml:"env_pass,omitempty" json:"env_pass,omitempty"`
 	// Workdir is the working directory of commands, an absolute path inside
-	// the sandbox. Empty means the image's own, or /workspace when a project
-	// was imported.
+	// the sandbox. Empty leaves it to the session: /workspace when a project
+	// was imported, else the working directory the image names, else /.
 	Workdir string `toml:"workdir,omitempty" json:"workdir,omitempty"`
 }
 
@@ -446,7 +446,12 @@ type NormalProcess struct {
 	// EnvPass holds the names passed from the client's environment, sorted
 	// and de-duplicated. Never the values. It is empty, never nil.
 	EnvPass []string `json:"env_pass"`
-	// Workdir is the working directory, or empty for the image's own.
+	// Workdir is the working directory the policy sets, or empty when it
+	// sets none. Empty is not a directory, and resolving a policy does not
+	// fill it in: it depends on the session, not on the policy. The session
+	// then runs its commands in /workspace when a project was imported, else
+	// in the working directory the image names, else in /. The directory a
+	// command ran in is recorded with that command.
 	Workdir string `json:"workdir"`
 }
 

@@ -226,7 +226,7 @@ func TestTheZeroSpecIsNotASandbox(t *testing.T) {
 	}
 	for _, want := range []string{
 		"no session identifier", "the session directory", "the cpu limit", "the memory limit", "the task limit", "the wall limit",
-		"the disk quota", "storage mode", "the free-space floor", "network mode", "syscall profile", "id base 0",
+		"the disk quota", "storage mode", "the free-space floor", "network mode", "syscall profile", "no working directory", "id base 0",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal of the zero Spec does not mention %q:\n%v", want, err)
@@ -252,7 +252,8 @@ func TestValidate(t *testing.T) {
 		"no filter":                      func(s *Spec) { s.SyscallProfile = policy.ProfileOff },
 		"no project, no layers":          func(s *Spec) { s.Layers, s.Workspace = nil, "" },
 		"a project":                      func(s *Spec) { s.Workspace = s.Dir + "/workspace-layer" },
-		"defaults of the backend":        func(s *Spec) { s.Workdir, s.Hostname, s.Env = "", "", nil },
+		"defaults of the backend":        func(s *Spec) { s.Hostname, s.Env = "", nil },
+		"the root as working directory":  func(s *Spec) { s.Workdir = "/" },
 		"the lowest id base":             func(s *Spec) { s.IDBase = IDCount },
 		"the highest id base":            func(s *Spec) { s.IDBase = layout.MaxID - layout.ReservedIDs + 1 },
 	} {
@@ -292,6 +293,7 @@ func TestValidate(t *testing.T) {
 		"env without a value":     {func(s *Spec) { s.Env = []string{"OK=1", "NAME"} }, "environment entry 1"},
 		"env with a NUL":          {func(s *Spec) { s.Env = []string{"A=b\x00c"} }, "environment entry 0"},
 		"env not UTF-8":           {func(s *Spec) { s.Env = []string{"A=\xff"} }, "environment entry 0"},
+		"no workdir":              {func(s *Spec) { s.Workdir = "" }, "no working directory"},
 		"relative workdir":        {func(s *Spec) { s.Workdir = "workspace" }, "the working directory"},
 		"workdir with a NUL":      {func(s *Spec) { s.Workdir = "/a\x00b" }, "the working directory"},
 		"host name too long":      {func(s *Spec) { s.Hostname = strings.Repeat("h", MaxHostnameBytes+1) }, "the host name"},
@@ -387,9 +389,59 @@ func TestFromPolicy(t *testing.T) {
 	// What FromPolicy returns is the policy's part of a Spec, and is well
 	// formed once the engine has added its own.
 	full := validSpec(t)
-	full.Limits, full.Storage, full.Network, full.SyscallProfile = got.Limits, got.Storage, got.Network, got.SyscallProfile
+	full.Limits, full.Storage, full.Network, full.SyscallProfile, full.Workdir = got.Limits, got.Storage, got.Network, got.SyscallProfile, got.Workdir
 	if err := full.Validate(); err != nil {
 		t.Errorf("the Spec built from a policy: %v", err)
+	}
+
+	// A policy that sets no working directory decides none, and the Spec is
+	// not one a backend takes until the engine has decided it: a session
+	// with a project must not run its commands in "/" because a field was
+	// copied through empty.
+	if open.Workdir != "" {
+		t.Errorf("a policy without a working directory gives %q", open.Workdir)
+	}
+	full.Workdir = open.Workdir
+	if err := full.Validate(); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "no working directory") {
+		t.Errorf("a Spec whose working directory nobody decided: Validate = %v", err)
+	}
+	full.Workdir = DefaultWorkdir(true, "/srv/app")
+	if err := full.Validate(); err != nil || full.Workdir != "/workspace" {
+		t.Errorf("with the default of a session that has a project: %q, %v", full.Workdir, err)
+	}
+}
+
+// TestDefaultWorkdir is the rule for a policy that names no working
+// directory, stated once: the project, else what the image names, else the
+// root.
+func TestDefaultWorkdir(t *testing.T) {
+	for _, tc := range []struct {
+		project   bool
+		fromImage string
+		want      string
+	}{
+		{true, "", "/workspace"},
+		{true, "/srv/app", "/workspace"},
+		{false, "/srv/app", "/srv/app"},
+		{false, "/", "/"},
+		{false, "", "/"},
+		// What an image says is somebody else's text.
+		{false, "srv/app", "/"},
+		{false, "/srv\x00/app", "/"},
+		{false, "/srv/\xff", "/"},
+	} {
+		got := DefaultWorkdir(tc.project, tc.fromImage)
+		if got != tc.want {
+			t.Errorf("DefaultWorkdir(%v, %q) = %q, want %q", tc.project, tc.fromImage, got, tc.want)
+		}
+		s := validSpec(t)
+		s.Workdir = got
+		if err := s.Validate(); err != nil {
+			t.Errorf("DefaultWorkdir(%v, %q) = %q, which a Spec refuses: %v", tc.project, tc.fromImage, got, err)
+		}
+	}
+	if WorkspaceDir != "/workspace" {
+		t.Errorf("the project is at %q inside a sandbox", WorkspaceDir)
 	}
 }
 
