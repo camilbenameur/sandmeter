@@ -100,5 +100,12 @@ jq -rn \
           ($groups | map(select(.pending | not) | select(.ok != .total) | .group + " (\(.ok) of \(.total))") | or_none),
           ($groups | map(select(.pending) | .group) | or_none)
         ]
-      | "| " + (map(cell) | join(" | ")) + " |")
+      | "| " + (map(cell) | join(" | ")) + " |"),
+    # A runner whose jobs all stopped before they recorded the machine has
+    # no row. Say so, rather than let the page look complete.
+    (($jobs | map(.runner) | unique) - ($records | map(.runner) | unique)
+      | if length == 0 then empty
+        else "", "No host record came from \(join(", ")): the jobs there stopped before they recorded the machine, so",
+             "this page says nothing about it."
+        end)
 '
