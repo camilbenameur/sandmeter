@@ -1,9 +1,16 @@
-// Package cgroup manages cgroup v2 groups for sandboxed commands.
+package cgroup
+
+// This file is the first interface of the package: one Group per command,
+// created by New under a parent prepared by EnsureParent. It serves the
+// backends that run the product today, and it stays as it was written until
+// the engine has moved to the session groups of this package (Parent,
+// Session, Leaf). It is then deleted, with its tests in legacy_test.go and
+// legacy_integration_test.go. Nothing else in the package uses anything
+// defined here, and new code does not either.
 //
 // One Group holds one sandbox. Limits are written when the group is created,
 // the command is started inside it with clone3(CLONE_INTO_CGROUP) so it never
 // runs outside the limits, and Kill/Remove tear it down without races.
-package cgroup
 
 import (
 	"context"
