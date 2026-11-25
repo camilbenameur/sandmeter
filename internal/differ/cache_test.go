@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -67,13 +68,33 @@ func TestHashCacheKeyNamesEveryFieldThatCanChange(t *testing.T) {
 }
 
 func TestHashCacheIsBounded(t *testing.T) {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+
 	c := NewHashCache(nil)
 	began := time.Unix(1000, 0)
 	for i := range MaxCacheKeys + 1000 {
-		c.store(cacheKey{ino: uint64(i)}, cached{}, began)
+		// Every file with the most attribute names a key may carry, and no
+		// two alike, so that nothing is shared.
+		names := fmt.Sprintf("user.%0*d\x00", maxCachedAttrs-6, i)
+		c.store(cacheKey{ino: uint64(i)}, cached{attrs: names}, began)
 		if n := c.Len(); n > MaxCacheKeys {
 			t.Fatalf("after %d files the cache holds %d keys, over its bound of %d", i+1, n, MaxCacheKeys)
 		}
+	}
+
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	held := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	t.Logf("a full cache of %d files holds %.1f MiB", c.Len(), float64(held)/(1<<20))
+	if held > 64<<20 {
+		t.Errorf("a full cache holds %d bytes, over 64 MiB", held)
+	}
+	// One byte more of names and a file is not remembered at all.
+	c.store(cacheKey{dev: 1}, cached{attrs: strings.Repeat("n", maxCachedAttrs+1)}, began)
+	if _, ok := c.lookup(cacheKey{dev: 1}); ok {
+		t.Errorf("a file with %d bytes of attribute names was remembered", maxCachedAttrs+1)
 	}
 	// The key stored last is always there: room is made before it goes in.
 	if _, ok := c.lookup(cacheKey{ino: MaxCacheKeys + 999}); !ok {

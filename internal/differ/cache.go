@@ -8,8 +8,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// MaxCacheKeys is the largest number of files a HashCache remembers: about
-// 40 MiB of memory at most.
+// MaxCacheKeys is the largest number of files a HashCache remembers. Full of
+// files that each carry as many attribute names as a key may hold, it takes
+// about 42 MiB of memory; a test holds it under 64 MiB.
 const MaxCacheKeys = 200_000
 
 // maxCachedAttrs bounds what one remembered file costs besides its hash:
