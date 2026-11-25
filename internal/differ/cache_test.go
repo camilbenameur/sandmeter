@@ -2,8 +2,13 @@ package differ
 
 import (
 	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestHashCacheKeepsOnlySettledFiles(t *testing.T) {
@@ -88,4 +93,159 @@ func TestNilHashCacheRemembersNothing(t *testing.T) {
 		t.Error("a nil cache has a length")
 	}
 	c.Reset()
+}
+
+// later returns a clock that reads the given time after the moment it is
+// made: far enough for every file of a test to have settled.
+func later(d time.Duration) func() time.Time {
+	t := time.Now().Add(d)
+	return func() time.Time { return t }
+}
+
+func encode(t *testing.T, res Result) string {
+	t.Helper()
+	b, err := json.Marshal(res.Diff)
+	check(t, err)
+	return string(b)
+}
+
+// TestSecondWalkHashesNothing: a command that changed nothing must not pay
+// for hashing the whole layer again, and must get the same diff.
+func TestSecondWalkHashesNothing(t *testing.T) {
+	upper := t.TempDir()
+	const files = 30
+	for i := range files {
+		mkfile(t, upper, fmt.Sprintf("dir%d/file%02d", i%3, i), fmt.Sprintf("content %d", i))
+	}
+	in := Input{Upper: upper, Cache: NewHashCache(later(time.Hour))}
+
+	first := walk(t, in, DefaultBudget())
+	if s := first.Stats; s.FilesHashed != files || s.CacheHits != 0 {
+		t.Fatalf("first walk: %+v, want %d files hashed", s, files)
+	}
+	if n := in.Cache.Len(); n != files {
+		t.Fatalf("the cache holds %d files after the first walk, want %d", n, files)
+	}
+	second := walk(t, in, DefaultBudget())
+	if s := second.Stats; s.FilesHashed != 0 || s.BytesHashed != 0 || s.CacheHits != files {
+		t.Errorf("second walk: %+v, want nothing read and %d hashes from the cache", s, files)
+	}
+	if encode(t, first) != encode(t, second) {
+		t.Error("the second walk returned another diff than the first")
+	}
+	// And the same as a walk that has no cache at all.
+	if plain := walk(t, Input{Upper: upper}, DefaultBudget()); encode(t, plain) != encode(t, second) {
+		t.Error("a walk with a cache and one without return different diffs")
+	}
+
+	in.Cache.Reset()
+	if s := walk(t, in, DefaultBudget()).Stats; s.FilesHashed != files {
+		t.Errorf("after Reset: %+v, want %d files hashed again", s, files)
+	}
+}
+
+// TestChangedFileWithRestoredTimesIsHashedAgain: a program in the sandbox
+// can rewrite a file with content of the same length and put the
+// modification time back. It cannot put the change time back, and that is
+// what keeps the old hash from being served.
+func TestChangedFileWithRestoredTimesIsHashedAgain(t *testing.T) {
+	upper := t.TempDir()
+	path := mkfile(t, upper, "file", "one")
+	mkfile(t, upper, "other", "same")
+	in := Input{Upper: upper, Cache: NewHashCache(later(time.Hour))}
+
+	var before unix.Stat_t
+	check(t, unix.Stat(path, &before))
+	if got := byPathV2(walk(t, in, DefaultBudget()))["file"].SHA256; got != sum("one") {
+		t.Fatalf("first hash = %s", got)
+	}
+
+	// Rewrite in place, same length, and restore both times, until the
+	// kernel's clock has moved on from the tick the file was created in.
+	var after unix.Stat_t
+	for range 200 {
+		f, err := os.OpenFile(path, os.O_WRONLY, 0)
+		check(t, err)
+		_, err = f.WriteString("two")
+		check(t, err)
+		check(t, f.Close())
+		check(t, unix.UtimesNanoAt(unix.AT_FDCWD, path, []unix.Timespec{before.Atim, before.Mtim}, 0))
+		check(t, unix.Stat(path, &after))
+		if after.Ctim != before.Ctim {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if after.Ino != before.Ino || after.Size != before.Size || after.Mtim != before.Mtim {
+		t.Fatalf("the test did not restore the file: inode %d/%d, size %d/%d, mtime %v/%v", before.Ino, after.Ino, before.Size, after.Size, before.Mtim, after.Mtim)
+	}
+	if after.Ctim == before.Ctim {
+		t.Fatal("the change time did not move in a second of rewriting: the kernel's clock is stuck")
+	}
+
+	res := walk(t, in, DefaultBudget())
+	if got := byPathV2(res)["file"].SHA256; got != sum("two") {
+		t.Errorf("hash after the rewrite = %s, want that of the new content %s", got, sum("two"))
+	}
+	if s := res.Stats; s.FilesHashed != 1 || s.CacheHits != 1 {
+		t.Errorf("stats %+v, want the rewritten file hashed and the other from the cache", s)
+	}
+}
+
+// TestRecentlyChangedFileIsNotCached holds the two-second rule to the
+// clock: a hash is kept only for a file that had been still for two seconds
+// when its hashing began.
+func TestRecentlyChangedFileIsNotCached(t *testing.T) {
+	upper := t.TempDir()
+	path := mkfile(t, upper, "file", "content")
+	var st unix.Stat_t
+	check(t, unix.Stat(path, &st))
+	changed := time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec))
+
+	for _, tc := range []struct {
+		after  time.Duration
+		cached bool
+	}{
+		{0, false},
+		{time.Second, false},
+		{2*time.Second - time.Nanosecond, false},
+		{2 * time.Second, true},
+		{time.Minute, true},
+		{-time.Minute, false},
+	} {
+		now := changed.Add(tc.after)
+		in := Input{Upper: upper, Cache: NewHashCache(func() time.Time { return now })}
+		walk(t, in, DefaultBudget())
+		second := walk(t, in, DefaultBudget())
+		if got := second.Stats.CacheHits == 1; got != tc.cached {
+			t.Errorf("hashed %v after its last change: served from the cache on the next walk = %v, want %v (%+v)", tc.after, got, tc.cached, second.Stats)
+		}
+		if got := byPathV2(second)["file"].SHA256; got != sum("content") {
+			t.Errorf("hashed %v after its last change: hash %s", tc.after, got)
+		}
+	}
+}
+
+// TestCacheDoesNotChangeWhatABudgetCuts: a hash from the cache is charged
+// to the walk's budget like one that was computed. Otherwise the files that
+// carry a hash would depend on what earlier walks happened to cache, and an
+// entry would change from one record to the next with no command touching
+// its file.
+func TestCacheDoesNotChangeWhatABudgetCuts(t *testing.T) {
+	upper := layer(t, nil, "f a=12345678", "f b=12345678", "f c=1234")
+	b := DefaultBudget()
+	b.HashBytes = 12
+	in := Input{Upper: upper, Cache: NewHashCache(later(time.Hour))}
+
+	first := walk(t, in, b)
+	want := map[string]string{"a": "add file", "b": "add file hash_budget", "c": "add file"}
+	sameLabels(t, labels(first), want)
+	second := walk(t, in, b)
+	sameLabels(t, labels(second), want)
+	if encode(t, first) != encode(t, second) {
+		t.Error("the second walk returned another diff than the first")
+	}
+	if s := second.Stats; s.CacheHits != 2 || s.FilesHashed != 0 {
+		t.Errorf("second walk: %+v, want the two hashed files from the cache", s)
+	}
 }
