@@ -83,10 +83,11 @@ func nest(t *testing.T, root, name string, depth int) {
 	})
 }
 
-// TestNestedDirectories is the tree that cost the first walker 22 seconds
-// and gigabytes: a thousand directories with names of 250 bytes, one inside
-// the other, which a sandbox builds in a moment and a few megabytes. The
-// walk must cost a bounded amount whatever the budget that stops it.
+// TestNestedDirectories walks a thousand directories with names of 250
+// bytes, one inside the other, which a sandbox builds in a moment and a few
+// megabytes. DiffUpper, given the same tree on the development host, took
+// 24 seconds and allocated 1.7 GiB. The walk must cost a bounded amount
+// whatever the budget that stops it.
 func TestNestedDirectories(t *testing.T) {
 	upper := t.TempDir()
 	name := strings.Repeat("d", 250)
