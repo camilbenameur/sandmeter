@@ -679,23 +679,3 @@ func TestDefaultAndBuiltinCeilingAreWrittenOut(t *testing.T) {
 		t.Errorf("the built-in ceiling %+v is not the default limits %+v", c.Limits, d.Limits)
 	}
 }
-
-// TestUnbuiltFunctionsFailClosed goes away, function by function, as they are
-// written. Until then none of them may accept a policy.
-func TestUnbuiltFunctionsFailClosed(t *testing.T) {
-	if _, err := Parse([]byte("version = 2\n")); err == nil {
-		t.Error("Parse accepted a file")
-	}
-	if _, err := Load("/nonexistent"); err == nil {
-		t.Error("Load accepted a path")
-	}
-	if vs := Within(Default(), BuiltinCeiling()); vs.Err() == nil {
-		t.Error("Within accepted a policy")
-	}
-	if n, unapplied, vs := Resolve(Default(), BuiltinCeiling(), Capabilities{}); vs.Err() == nil || unapplied != nil || !reflect.DeepEqual(n, Normal{}) {
-		t.Errorf("Resolve accepted a policy: %+v, %v, %v", n, unapplied, vs)
-	}
-	if _, err := BuiltinCeiling().Hash(); err == nil {
-		t.Error("Ceiling.Hash returned a hash")
-	}
-}

@@ -1,20 +1,5 @@
 package policy
 
-import "errors"
-
-// ErrNotBuilt is returned by the functions of this file that are declared but
-// not written yet. Each of them fails closed: a policy that goes through one
-// is refused, never accepted. Nothing that runs a command calls them today.
-// The variable goes away with the last of them.
-var ErrNotBuilt = errors.New("policy: not built in this version")
-
-// notBuilt is what a function that returns Violations answers until it is
-// written: one violation, so that a caller who only looks at the length of
-// the list refuses the policy.
-func notBuilt() Violations {
-	return Violations{{Key: "policy", Reason: ErrNotBuilt.Error()}}
-}
-
 // KeyBackend is the key of a violation that is not about a key of the policy
 // file but about the backend chosen to run it: the backend cannot run on this
 // host at all (see Resolve).
@@ -79,18 +64,27 @@ func BuiltinCeiling() Ceiling {
 // version it does not know are errors. Keys the file leaves out stay zero in
 // the result: Parse resolves nothing.
 //
-// Not built yet: it returns ErrNotBuilt.
+// Parse also refuses a file for any value that is malformed on its own
+// account, whatever the ceiling and the host: everything Within reports for
+// a policy under a ceiling that grants everything. A file is at most
+// MaxFileBytes long. Every fault of the file is reported, not the first: the
+// error is a Violations, except when the text is not TOML at all.
+//
+// Two forms of a value are read more widely than the fields of Policy
+// suggest. A size (limits.memory, limits.disk) may be written as a whole
+// number of bytes, which is kept as its decimal text. And an empty string
+// is refused for every key but process.workdir: in a Policy an empty string
+// is a key that was left out, and what a file wrote is never taken for
+// that.
 func Parse(data []byte) (Policy, error) {
-	return Policy{}, ErrNotBuilt
+	return parse(data)
 }
 
 // Load reads the file at path and parses it with Parse. The path is one the
 // calling process chose for itself: the root side receives policy text, never
 // a path.
-//
-// Not built yet: it returns ErrNotBuilt.
 func Load(path string) (Policy, error) {
-	return Policy{}, ErrNotBuilt
+	return load(path)
 }
 
 // Within reports every key of p that asks for more than c grants, and every
@@ -111,9 +105,28 @@ func Load(path string) (Policy, error) {
 // A key that p leaves out is never a violation here: it takes the built-in
 // default, lowered to the ceiling, in Resolve.
 //
-// Not built yet: it refuses every policy.
+// The ranges of the limits are the constants MaxCPUCores, MinMemory,
+// MaxMemory, MaxPIDs, MaxWall, MinDisk and MaxDisk. What is compared, key by
+// key:
+//
+//   - a limit is at most the ceiling's, and "unlimited" needs "unlimited";
+//   - storage.upper = "tmpfs" needs the ceiling's;
+//   - network.mode = "proxy" needs the ceiling's. Under a ceiling without
+//     network that is the one violation of the network part: the entries of
+//     the allow list are not listed one by one;
+//   - filesystem.read_only_root = false needs the ceiling's;
+//   - syscalls.profile is at most as weak as the ceiling's, in the order
+//     "default", "compat", "off";
+//   - every name of process.env_pass is in the ceiling's list.
+//
+// process.env, process.workdir and workspace.exclude are checked for their
+// form and are not bounded by a ceiling.
+//
+// A ceiling that fails Ceiling.Check grants nothing: every policy is
+// refused under it, with the faults of the ceiling among the violations.
 func Within(p Policy, c Ceiling) Violations {
-	return notBuilt()
+	_, _, vs, _ := within(p, c)
+	return vs
 }
 
 // Resolve resolves p under the ceiling c, for the backend that caps
@@ -175,18 +188,24 @@ func Within(p Policy, c Ceiling) Violations {
 //     same order;
 //   - a limit that is not nil is at least 1.
 //
-// Not built yet: it refuses every policy.
+// When the Violations are not empty the Normal is the zero Normal and the
+// Unapplied list is nil.
 func Resolve(p Policy, c Ceiling, caps Capabilities) (Normal, []Unapplied, Violations) {
-	return Normal{}, nil, notBuilt()
+	return resolve(p, c, caps)
 }
 
 // Hash returns the hash of the ceiling that a receipt records: the lower-case
 // hexadecimal SHA-256 of the canonical encoding of c with every field
 // resolved (built-in values filled in, sizes in bytes, durations in
 // nanoseconds, destinations sorted), so that two operator files that grant
-// the same things have the same hash.
+// the same things have the same hash. The bytes are those of Canonical.
 //
-// Not built yet: it returns ErrNotBuilt.
+// A ceiling that fails Check has no hash: the error is the list of its
+// violations.
 func (c Ceiling) Hash() (string, error) {
-	return "", ErrNotBuilt
+	b, err := c.Canonical()
+	if err != nil {
+		return "", err
+	}
+	return HashBytes(b), nil
 }
