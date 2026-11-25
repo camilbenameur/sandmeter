@@ -42,7 +42,7 @@ func Markdown(verdicts []Verdict) string {
 				b.WriteString(" - |")
 				continue
 			}
-			text := v.Outcome
+			text := string(v.Outcome)
 			if v.Reason != "" {
 				text += ": " + v.Reason
 			}
@@ -60,7 +60,7 @@ func Markdown(verdicts []Verdict) string {
 				continue
 			}
 			total++
-			if v.Outcome == "blocked" {
+			if v.Outcome == OutcomeBlocked {
 				blocked++
 			}
 		}

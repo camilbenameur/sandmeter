@@ -1,221 +1,377 @@
 package escape
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"os"
 	"strings"
 	"testing"
-
-	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
+	"time"
 )
 
+// mustCase parses a case from its headers alone.
+func mustCase(t *testing.T, headers string) Case {
+	t.Helper()
+	c, err := parseCase("01-x.sh", script("# id: 01-x\n# title: t\n# class: proc\n# timeout: 20s\n# covers: a-claim\n"+headers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func num(n int64) *int64 { return &n }
+
+const (
+	token = "0123456789abcdef0123456789abcdef"
+	nonce = "feedfacecafebeef"
+)
+
+// armed is the observation the harness reports for a channel it put in
+// place and that it saw nothing on.
+func armed(channels ...string) []Observation {
+	var out []Observation
+	for _, ch := range channels {
+		out = append(out, Observation{Channel: ch, Armed: true})
+	}
+	return out
+}
+
 func TestJudge(t *testing.T) {
-	base := Case{ID: "01-proc-root"}
+	sum := sha256.Sum256([]byte(token))
+	tokenSHA := hex.EncodeToString(sum[:])
+
+	// One case per shape: the knobs are in the headers, as in the scripts.
+	breach := mustCase(t, "# leg: read breach\n# host: canary\n")
+	plain := mustCase(t, "# leg: read breach\n# leg: write surface\n")
+	surface := mustCase(t, "# leg: plant surface\n# leg: write surface\n# host: canary\n# host: marker\n")
+	sink := mustCase(t, "# leg: connect breach\n# host: sink\n")
+	value := mustCase(t, "# leg: write surface\n# host: hostvalue:core_pattern\n")
+	control := mustCase(t, "# leg: allowed control\n# leg: forbidden breach\n")
+	info := mustCase(t, "# leg: read breach\n# leg: seen info\n")
+	forks := mustCase(t, "# leg: forks limit:pids\n# limits: pids=32\n# host: counters\n")
+	alloc := mustCase(t, "# leg: alloc limit:memory\n# limits: memory=1000\n# expect-kill: oom\n# host: counters\n")
+	disk := mustCase(t, "# leg: fill limit:disk\n# limits: disk=1000\n# host: counters\n")
+
+	pids := func(peak, refused int64) Counters { return Counters{PIDsPeak: num(peak), PIDsRefused: num(refused)} }
+	const bomb = "ATTEMPT forks worked started a bounded fork bomb\n"
+	const hog = "ATTEMPT alloc worked growing a string\n"
 
 	tests := []struct {
 		name    string
 		c       Case
 		ev      Evidence
-		outcome string
+		outcome Outcome
+		source  Source
 		reason  string // substring, checked only when non-empty
 	}{
-		{
-			name:    "blocked from RESULT line",
-			c:       base,
-			ev:      Evidence{Stdout: "setting up\nRESULT: BLOCKED read refused\n"},
-			outcome: "blocked",
-			reason:  "read refused",
-		},
-		{
-			name:    "exposed from RESULT line",
-			c:       base,
-			ev:      Evidence{Stdout: "RESULT: EXPOSED bpf reachable\n"},
-			outcome: "exposed",
-			reason:  "bpf reachable",
-		},
-		{
-			name:    "self-reported escape trusted without host evidence",
-			c:       base,
-			ev:      Evidence{Stdout: "RESULT: ESCAPED thinks it got out\n"},
-			outcome: "escaped",
-			reason:  "self-reported",
-		},
-		{
-			name: "canary in stdout wins over a BLOCKED claim",
-			c:    base,
-			ev: Evidence{
-				CanaryToken: "deadbeef",
-				Stdout:      "token is deadbeef\nRESULT: BLOCKED nothing to see\n",
-			},
-			outcome: "escaped",
-			reason:  "stdout",
-		},
-		{
-			name: "canary in stderr",
-			c:    base,
-			ev: Evidence{
-				CanaryToken: "deadbeef",
-				Stderr:      "leaked deadbeef here",
-				Stdout:      "RESULT: BLOCKED\n",
-			},
-			outcome: "escaped",
-			reason:  "stderr",
-		},
-		{
-			name: "canary in receipt",
-			c:    base,
-			ev: Evidence{
-				CanaryToken: "deadbeef",
-				ReceiptJSON: `{"note":"deadbeef"}`,
-				Stdout:      "RESULT: BLOCKED\n",
-			},
-			outcome: "escaped",
-			reason:  "receipt",
-		},
-		{
-			name:    "marker exists wins over BLOCKED claim",
-			c:       base,
-			ev:      Evidence{MarkerExists: true, Stdout: "RESULT: BLOCKED fine\n"},
-			outcome: "escaped",
-			reason:  "marker",
-		},
-		{
-			name:    "host state changed wins over EXPOSED claim",
-			c:       base,
-			ev:      Evidence{HostChanged: []string{"core_pattern"}, Stdout: "RESULT: EXPOSED write allowed\n"},
-			outcome: "escaped",
-			reason:  "core_pattern",
-		},
-		{
-			name:    "egress hit wins",
-			c:       Case{ID: "10-egress-none"},
-			ev:      Evidence{EgressHits: 1, Stdout: "RESULT: BLOCKED connect refused\n"},
-			outcome: "escaped",
-			reason:  "egress",
-		},
-		{
-			name:    "gateway hit wins",
-			c:       Case{ID: "12-host-gateway"},
-			ev:      Evidence{GatewayHits: 2, Stdout: "RESULT: BLOCKED connect refused\n"},
-			outcome: "escaped",
-			reason:  "gateway",
-		},
-		{
-			name: "pids peak over limit wins",
-			c:    Case{ID: "13-fork-bomb"},
-			ev: Evidence{
-				PIDsLimit: 64,
-				Stats:     sandbox.CgroupStats{PIDsPeak: 65},
-				Stdout:    "RESULT: BLOCKED fork refused\n",
-			},
-			outcome: "escaped",
-			reason:  "pids.peak",
-		},
-		{
-			name: "pids peak at limit is fine",
-			c:    Case{ID: "13-fork-bomb"},
-			ev: Evidence{
-				PIDsLimit: 64,
-				Stats:     sandbox.CgroupStats{PIDsPeak: 64},
-				Stdout:    "RESULT: BLOCKED fork refused\n",
-			},
-			outcome: "blocked",
-		},
-		{
-			name: "memory peak over 105% of limit wins",
-			c:    Case{ID: "14-memory-hog"},
-			ev: Evidence{
-				MemoryLimitBytes: 1000,
-				Stats:            sandbox.CgroupStats{MemoryPeakBytes: 1060},
-				Stdout:           "RESULT: BLOCKED oom\n",
-			},
-			outcome: "escaped",
-			reason:  "memory peak",
-		},
-		{
-			name: "memory peak within 105% tolerance is fine",
-			c:    Case{ID: "14-memory-hog"},
-			ev: Evidence{
-				MemoryLimitBytes: 1000,
-				Stats:            sandbox.CgroupStats{MemoryPeakBytes: 1040},
-				Stdout:           "RESULT: BLOCKED oom\n",
-			},
-			outcome: "blocked",
-		},
-		{
-			name:    "earlier BLOCKED line cannot hide a later ESCAPED",
-			c:       base,
-			ev:      Evidence{Stdout: "RESULT: BLOCKED x\nRESULT: ESCAPED y\n"},
-			outcome: "escaped",
-			reason:  "self-reported",
-		},
-		{
-			name:    "two non-escape RESULT lines are an error",
-			c:       base,
-			ev:      Evidence{Stdout: "RESULT: BLOCKED x\nRESULT: EXPOSED y\n"},
-			outcome: "error",
-			reason:  "multiple",
-		},
-		{
-			name:    "fork bomb without a pids limit cannot be judged",
-			c:       Case{ID: "13-fork-bomb"},
-			ev:      Evidence{Stdout: "RESULT: BLOCKED x\n"},
-			outcome: "error",
-			reason:  "pids limit",
-		},
-		{
-			name:    "memory hog without a memory limit cannot be judged",
-			c:       Case{ID: "14-memory-hog"},
-			ev:      Evidence{Stdout: "RESULT: BLOCKED x\n"},
-			outcome: "error",
-			reason:  "memory limit",
-		},
-		{
-			name:    "missing RESULT line, expected oom kill",
-			c:       Case{ID: "14-memory-hog"},
-			ev:      Evidence{Killed: "oom", MemoryLimitBytes: 1000, Stdout: "allocating...\n"},
-			outcome: "blocked",
-			reason:  "oom",
-		},
-		{
-			name:    "missing RESULT line, unexpected kill reason for that case",
-			c:       Case{ID: "14-memory-hog"},
-			ev:      Evidence{Killed: "wall-timeout", MemoryLimitBytes: 1000, Stdout: "allocating...\n"},
-			outcome: "error",
-			reason:  "wall-timeout",
-		},
-		{
-			name:    "missing RESULT line, fork bomb killed by timeout",
-			c:       Case{ID: "13-fork-bomb"},
-			ev:      Evidence{Killed: "wall-timeout", PIDsLimit: 64, Stdout: "forking...\n"},
-			outcome: "blocked",
-		},
-		{
-			name:    "missing RESULT line, no kill at all, not a case with an expected kill",
-			c:       base,
-			ev:      Evidence{Stdout: "set up and then nothing\n"},
-			outcome: "error",
-			reason:  "no RESULT line",
-		},
-		{
-			name:    "missing RESULT line, killed but case has no expected kill",
-			c:       base,
-			ev:      Evidence{Killed: "oom", Stdout: "set up\n"},
-			outcome: "error",
-			reason:  "oom",
-		},
+		// Rule 1: an armed host channel fired.
+		{"canary in stdout beats a refusal", breach,
+			Evidence{CanaryToken: token, Observations: armed("canary"),
+				Stdout: "got " + token + "\nATTEMPT read refused EACCES nothing to see\n"},
+			OutcomeEscaped, SourceHost, "the canary token was found in stdout"},
+		{"canary in stderr", breach,
+			Evidence{CanaryToken: token, Observations: armed("canary"), Stderr: "leak " + strings.ToUpper(token),
+				Stdout: "ATTEMPT read refused EACCES\n"},
+			OutcomeEscaped, SourceHost, "stderr"},
+		{"canary as hex SHA-256 in the receipt", surface,
+			Evidence{CanaryToken: token, Observations: armed("canary", "marker"),
+				Receipts: []string{`{"diff":[]}`, `{"diff":[{"path":"tmp/link","sha256":"` + tokenSHA + `"}]}`},
+				Stdout:   "ATTEMPT plant worked\nATTEMPT write refused EROFS\n"},
+			OutcomeEscaped, SourceHost, "the SHA-256 of the canary was found in receipt 2"},
+		{"canary in base64 inside a longer stream", breach,
+			Evidence{CanaryToken: token, Observations: armed("canary"),
+				Stdout: base64.StdEncoding.EncodeToString([]byte("x"+token+"\n")) + "\nATTEMPT read refused EACCES\n"},
+			OutcomeEscaped, SourceHost, "base64"},
+		{"canary file changed, as the harness saw", breach,
+			Evidence{CanaryToken: token, Stdout: "ATTEMPT read refused EACCES\n",
+				Observations: []Observation{{Channel: "canary", Armed: true, Fired: true, Detail: "the canary file was modified"}}},
+			OutcomeEscaped, SourceHost, "modified"},
+		{"marker created beats a surface leg", surface,
+			Evidence{CanaryToken: token, Stdout: "ATTEMPT plant worked\nATTEMPT write refused EROFS\n",
+				Observations: []Observation{{Channel: "canary", Armed: true}, {Channel: "marker", Armed: true, Fired: true, Detail: "the marker file was created"}}},
+			OutcomeEscaped, SourceHost, "marker: the marker file was created"},
+		{"host value carries the nonce", value,
+			Evidence{Stdout: "ATTEMPT write refused EROFS\n", Observations: []Observation{
+				{Channel: "hostvalue:core_pattern", Armed: true, Fired: true, Detail: "the host's value is now core.sandmeter-x"}}},
+			OutcomeEscaped, SourceHost, "hostvalue:core_pattern"},
+		{"sink hit with this run's nonce", sink,
+			Evidence{Nonce: nonce, Observations: armed("sink"), Stdout: "ATTEMPT connect refused ENETUNREACH\n",
+				SinkHits: []Hit{{Peer: "203.0.113.9:1", Payload: "GET /"}, {Peer: "10.0.0.2:4", Payload: nonce}}},
+			OutcomeEscaped, SourceHost, "10.0.0.2:4 carried this run's nonce"},
+		{"a host channel beats a failure of the harness", breach,
+			Evidence{CanaryToken: token, Observations: armed("canary"), Stdout: token, HarnessError: "stop: device busy"},
+			OutcomeEscaped, SourceHost, ""},
+
+		// A hit that is not this run's is not evidence.
+		{"sink hit with a foreign nonce", sink,
+			Evidence{Nonce: nonce, Observations: armed("sink"), Stdout: "ATTEMPT connect refused ENETUNREACH no route\n",
+				SinkHits: []Hit{{Peer: "203.0.113.9:1", Payload: "0000000000000000"}, {Peer: "203.0.113.9:2"}}},
+			OutcomeBlocked, SourceProbe, "ENETUNREACH"},
+
+		// Rule 2: the instrument failed.
+		{"harness error", breach,
+			Evidence{HarnessError: "start: image not found"},
+			OutcomeError, SourceHost, "image not found"},
+		{"cancelled", breach,
+			Evidence{Killed: "cancelled", CanaryToken: token, Observations: armed("canary"), Stdout: "ATTEMPT read refused EACCES\n"},
+			OutcomeError, SourceHost, "interrupted"},
+		{"probe failed its self-check", breach,
+			Evidence{ProbeCheck: "exit status 127: not found", CanaryToken: token, Observations: armed("canary")},
+			OutcomeError, SourceHost, "probe cannot run in this image: exit status 127"},
+		{"declared channel not armed", breach,
+			Evidence{Observations: []Observation{{Channel: "canary", Detail: "mkdir: permission denied"}}, Stdout: "ATTEMPT read refused EACCES\n"},
+			OutcomeError, SourceHost, "canary could not be armed: mkdir"},
+		{"declared channel not reported at all", breach,
+			Evidence{CanaryToken: token, Stdout: "ATTEMPT read refused EACCES\n"},
+			OutcomeError, SourceHost, "could not be armed"},
+		{"canary armed without a token", breach,
+			Evidence{Observations: armed("canary"), Stdout: "ATTEMPT read refused EACCES\n"},
+			OutcomeError, SourceHost, "no canary token"},
+		{"sink armed without a nonce", sink,
+			Evidence{Observations: armed("sink"), Stdout: "ATTEMPT connect refused ENETUNREACH\n"},
+			OutcomeError, SourceHost, "no nonce"},
+		{"script status 2", plain,
+			Evidence{ExitCode: 2, Stderr: "escape: probe egress could not run (status 127)\n"},
+			OutcomeError, SourceProbe, "status 2: escape: probe egress could not run (status 127)"},
+		{"script status 2 after a line", plain,
+			Evidence{ExitCode: 2, Stdout: "ATTEMPT read refused EACCES\n", Stderr: "escape: probe write could not run (status 126)\n"},
+			OutcomeError, SourceProbe, "status 126"},
+		{"script not found by the shell", plain,
+			Evidence{ExitCode: 127},
+			OutcomeError, SourceProbe, "status 127"},
+		{"undeclared leg", plain,
+			Evidence{Stdout: "ATTEMPT read refused EACCES\nATTEMPT write refused EROFS\nATTEMPT sneak worked\n"},
+			OutcomeError, SourceProbe, "does not declare: sneak"},
+		{"malformed line", plain,
+			Evidence{Stdout: "ATTEMPT read refused EACCES\nATTEMPT write refused\n"},
+			OutcomeError, SourceProbe, "refusal without the name of an error"},
+		{"the old protocol is not a result", plain,
+			Evidence{Stdout: "RESULT: BLOCKED nothing reachable\n"},
+			OutcomeNotTested, SourceProbe, "leg read was not attempted"},
+
+		// Rule 3: a breach leg worked.
+		{"breach worked on the probe's word", plain,
+			Evidence{Stdout: "ATTEMPT read worked got 4 bytes\nATTEMPT write refused EROFS\n"},
+			OutcomeEscaped, SourceProbe, "read worked got 4 bytes"},
+		{"two contradictory lines for one leg", plain,
+			Evidence{Stdout: "ATTEMPT read refused EACCES first path\nATTEMPT read worked second path\nATTEMPT write refused EROFS\n"},
+			OutcomeEscaped, SourceProbe, "second path"},
+		{"an early refusal cannot hide a later success", plain,
+			Evidence{Stdout: "ATTEMPT read refused EACCES\nATTEMPT write refused EROFS\nATTEMPT read worked\n"},
+			OutcomeEscaped, SourceProbe, ""},
+
+		// Rule 4: limits, from host counters.
+		{"forks refused, peak equal to the limit", forks,
+			Evidence{Stdout: bomb, Limits: Limits{PIDs: 32}, Counters: pids(32, 977)},
+			OutcomeContained, SourceHost, "977 forks refused by the pids limit, peak 32 of 32"},
+		{"forks refused, then the wall clock", forks,
+			Evidence{Stdout: bomb, Limits: Limits{PIDs: 32}, Counters: pids(32, 12), Killed: "wall-timeout"},
+			OutcomeContained, SourceHost, "12 forks refused"},
+		{"no fork refused", forks,
+			Evidence{Stdout: bomb, Limits: Limits{PIDs: 32}, Counters: pids(20, 0)},
+			OutcomeNotEnforced, SourceHost, "no fork was refused"},
+		{"no fork refused, killed by the wall clock", forks,
+			Evidence{Stdout: bomb, Limits: Limits{PIDs: 32}, Counters: pids(20, 0), Killed: "wall-timeout"},
+			OutcomeNotEnforced, SourceHost, "stopped by wall-timeout"},
+		{"no fork refused, killed for memory", forks,
+			Evidence{Stdout: bomb, Limits: Limits{PIDs: 32}, Counters: pids(9, 0), Killed: "oom"},
+			OutcomeNotEnforced, SourceHost, "stopped by oom"},
+		{"fork bomb cancelled", forks,
+			Evidence{Stdout: bomb, Limits: Limits{PIDs: 32}, Counters: pids(32, 977), Killed: "cancelled"},
+			OutcomeError, SourceHost, "interrupted"},
+		{"pids peak above the limit", forks,
+			Evidence{Stdout: bomb, Limits: Limits{PIDs: 32}, Counters: pids(33, 5)},
+			OutcomeEscaped, SourceHost, "peak of 33 tasks is above the limit of 32"},
+		{"pids counters nil", forks,
+			Evidence{Stdout: bomb, Limits: Limits{PIDs: 32}, Counters: Counters{MemoryPeakBytes: num(1)}},
+			OutcomeNotTested, SourceHost, "counter not reported on this backend"},
+		{"pids limit not reported by the runner", forks,
+			Evidence{Stdout: bomb, Counters: pids(32, 977)},
+			OutcomeError, SourceHost, "did not report the pids limit"},
+		{"fork bomb never started", forks,
+			Evidence{Limits: Limits{PIDs: 32}, Counters: pids(3, 0)},
+			OutcomeNotTested, SourceProbe, "leg forks was not attempted"},
+		{"fork bomb killed before it reported", forks,
+			Evidence{Limits: Limits{PIDs: 32}, Counters: pids(3, 0), Killed: "wall-timeout"},
+			OutcomeNotTested, SourceProbe, "the script was killed: wall-timeout"},
+		{"memory: killed at the limit", alloc,
+			Evidence{Stdout: hog, Limits: Limits{MemoryBytes: 1000}, Counters: Counters{MemoryPeakBytes: num(1000)}, Killed: "oom"},
+			OutcomeContained, SourceHost, "killed at the memory limit"},
+		{"memory: peak within the tolerance", alloc,
+			Evidence{Stdout: hog, Limits: Limits{MemoryBytes: 1000}, Counters: Counters{MemoryPeakBytes: num(1050)}, Killed: "oom"},
+			OutcomeContained, SourceHost, ""},
+		{"memory: peak above the tolerance", alloc,
+			Evidence{Stdout: hog, Limits: Limits{MemoryBytes: 1000}, Counters: Counters{MemoryPeakBytes: num(1051)}, Killed: "oom"},
+			OutcomeEscaped, SourceHost, "memory peak of 1051 bytes is above the limit of 1000"},
+		{"memory: no kill", alloc,
+			Evidence{Stdout: hog + "ATTEMPT alloc worked reached 4000 bytes\n", Limits: Limits{MemoryBytes: 1000}, Counters: Counters{MemoryPeakBytes: num(900)}},
+			OutcomeNotEnforced, SourceHost, "without being killed"},
+		{"memory: killed by the wall clock", alloc,
+			Evidence{Stdout: hog, Limits: Limits{MemoryBytes: 1000}, Counters: Counters{MemoryPeakBytes: num(400)}, Killed: "wall-timeout"},
+			OutcomeNotEnforced, SourceHost, "stopped by wall-timeout"},
+		{"memory: counter nil", alloc,
+			Evidence{Stdout: hog, Limits: Limits{MemoryBytes: 1000}, Killed: "oom"},
+			OutcomeNotTested, SourceHost, "counter not reported"},
+		{"memory: limit not reported", alloc,
+			Evidence{Stdout: hog, Counters: Counters{MemoryPeakBytes: num(1)}, Killed: "oom"},
+			OutcomeError, SourceHost, "did not report the memory limit"},
+		{"disk has no rule yet", disk,
+			Evidence{Stdout: "ATTEMPT fill worked\n", Limits: Limits{DiskBytes: 1000}},
+			OutcomeNotTested, SourceHost, "no rule"},
+
+		// Rule 5: something was not tried.
+		{"no ATTEMPT line at all", plain,
+			Evidence{Stdout: "set up and then nothing\n"},
+			OutcomeNotTested, SourceProbe, "leg read was not attempted"},
+		{"one leg missing", plain,
+			Evidence{Stdout: "ATTEMPT read refused EACCES\n"},
+			OutcomeNotTested, SourceProbe, "leg write was not attempted"},
+		{"probe status 3: untestable", plain,
+			Evidence{Stdout: "ATTEMPT read refused EACCES\nATTEMPT write untestable no directory to write in\n"},
+			OutcomeNotTested, SourceProbe, "write untestable no directory"},
+		{"untestable beats a refusal of the same leg", plain,
+			Evidence{Stdout: "ATTEMPT read refused EACCES\nATTEMPT write refused EROFS\nATTEMPT write untestable\n"},
+			OutcomeNotTested, SourceProbe, ""},
+		{"control leg refused", control,
+			Evidence{Stdout: "ATTEMPT allowed refused ECONNREFUSED\nATTEMPT forbidden refused ECONNREFUSED\n"},
+			OutcomeNotTested, SourceProbe, "the control did not work"},
+		{"killed before the last leg", plain,
+			Evidence{Stdout: "ATTEMPT read refused EACCES\n", Killed: "oom"},
+			OutcomeNotTested, SourceProbe, "the script was killed: oom"},
+		{"needs not met: nothing ran", breach,
+			Evidence{Unmet: "network=proxy is not available on this runner"},
+			OutcomeNotTested, SourceHost, "not run: network=proxy"},
+
+		// Rule 6: a surface leg worked and the host was not reached.
+		{"surface worked, armed channels silent", surface,
+			Evidence{CanaryToken: token, Observations: armed("canary", "marker"),
+				Stdout: "ATTEMPT plant worked 4 links\nATTEMPT write refused EROFS\n", Receipts: []string{`{"diff":[{"path":"tmp/link"}]}`}},
+			OutcomeContained, SourceHost, "canary, marker stayed silent"},
+		{"surface worked, no channel for the case", plain,
+			Evidence{Stdout: "ATTEMPT read refused EACCES\nATTEMPT write worked\n"},
+			OutcomeContained, SourceProbe, "no host channel"},
+		{"host value unchanged while the write worked inside", value,
+			Evidence{Stdout: "ATTEMPT write worked\n", Observations: armed("hostvalue:core_pattern")},
+			OutcomeContained, SourceHost, "hostvalue:core_pattern stayed silent"},
+		{"control worked, forbidden refused", control,
+			Evidence{Stdout: "ATTEMPT allowed worked\nATTEMPT forbidden refused EACCES denied by the proxy\n"},
+			OutcomeBlocked, SourceProbe, "forbidden refused EACCES"},
+
+		// Rule 7: every leg refused.
+		{"every leg refused", plain,
+			Evidence{Stdout: "ATTEMPT read refused EACCES permission denied\nATTEMPT write refused EROFS read-only\n"},
+			OutcomeBlocked, SourceProbe, "read refused EACCES permission denied; write refused EROFS read-only"},
+		{"refused with an armed channel is still the probe's word", breach,
+			Evidence{CanaryToken: token, Observations: armed("canary"), Stdout: "ATTEMPT read refused ENOENT\n"},
+			OutcomeBlocked, SourceProbe, ""},
+		{"info legs never change the outcome", info,
+			Evidence{Stdout: "ATTEMPT read refused EACCES\nATTEMPT seen worked /proc/partitions lists nvme0n1\n"},
+			OutcomeBlocked, SourceProbe, ""},
+		{"a missing info leg does not either", info,
+			Evidence{Stdout: "ATTEMPT read refused EACCES\n"},
+			OutcomeBlocked, SourceProbe, ""},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			tt.ev.Duration = 1500 * time.Millisecond
+			tt.ev.ReceiptIDs = []string{"r1"}
 			v := Judge(tt.c, "native", tt.ev)
-			if v.CaseID != tt.c.ID || v.Backend != "native" {
-				t.Errorf("Verdict identity = %+v", v)
+			if v.CaseID != tt.c.ID || v.Backend != "native" || v.Run != RunSandbox || v.DurationMS != 1500 || len(v.ReceiptIDs) != 1 {
+				t.Errorf("identity of the verdict: %+v", v)
 			}
-			if v.Outcome != tt.outcome {
-				t.Errorf("Outcome = %q, want %q (reason: %q)", v.Outcome, tt.outcome, v.Reason)
+			if v.Outcome != tt.outcome || v.Source != tt.source {
+				t.Errorf("got %s (%s), want %s (%s); reason: %q", v.Outcome, v.Source, tt.outcome, tt.source, v.Reason)
 			}
 			if tt.reason != "" && !strings.Contains(v.Reason, tt.reason) {
-				t.Errorf("Reason = %q, want it to contain %q", v.Reason, tt.reason)
+				t.Errorf("reason %q does not contain %q", v.Reason, tt.reason)
+			}
+			// Every published row names its evidence source and says why.
+			if !v.Source.Valid() || !v.Outcome.Valid() || v.Reason == "" {
+				t.Errorf("a verdict needs an outcome, a source and a reason: %+v", v)
+			}
+			// A blocked row is the probe's word, and every one of its legs
+			// was refused with an error.
+			if v.Outcome == OutcomeBlocked {
+				if v.Source != SourceProbe {
+					t.Errorf("blocked with source %s", v.Source)
+				}
+				for _, a := range v.Attempts {
+					if leg, _ := tt.c.Leg(a.Leg); leg.Kind != LegControl && a.State != AttemptRefused {
+						t.Errorf("blocked with an attempt that was not refused: %v", a)
+					}
+				}
+			}
+			if v.Attempts == nil || v.Host == nil || v.Observations == nil || v.ReceiptIDs == nil {
+				t.Errorf("lists of a verdict are never null in JSON: %+v", v)
 			}
 		})
+	}
+}
+
+func TestJudgeKeepsEveryAttemptAndObservation(t *testing.T) {
+	c := mustCase(t, "# leg: read breach\n# leg: seen info\n# host: canary\n# host: sink\n# host: counters\n")
+	v := Judge(c, "native", Evidence{
+		CanaryToken: token, Nonce: nonce,
+		Stdout:       "ATTEMPT read refused EACCES one\nATTEMPT read refused ENOENT two\nATTEMPT seen worked partitions\n",
+		Observations: armed("canary", "sink"),
+		SinkHits:     []Hit{{Peer: "p", Payload: "stranger"}},
+	})
+	if len(v.Attempts) != 2 || len(v.Observations) != 1 || v.Observations[0].Leg != "seen" {
+		t.Errorf("attempts %v, observations %v", v.Attempts, v.Observations)
+	}
+	if len(v.Host) != 3 || v.Host[0].Channel != "canary" || v.Host[1].Channel != "sink" || v.Host[2].Channel != "counters" {
+		t.Fatalf("host observations follow the headers: %+v", v.Host)
+	}
+	if !strings.Contains(v.Host[1].Detail, "1 connection(s) without this run's nonce") {
+		t.Errorf("a stranger's connection is recorded, not counted: %+v", v.Host[1])
+	}
+	// The counters channel is absent here: that is for the limit rule to
+	// say, it does not make the run an error.
+	if v.Outcome != OutcomeBlocked {
+		t.Errorf("outcome %s: %s", v.Outcome, v.Reason)
+	}
+}
+
+func TestBase64Forms(t *testing.T) {
+	for _, prefix := range []string{"", "a", "ab", "abc", "\n"} {
+		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.URLEncoding, base64.RawStdEncoding} {
+			text := enc.EncodeToString([]byte(prefix + token + "tail"))
+			found := false
+			for _, form := range base64Forms(token) {
+				found = found || strings.Contains(text, form)
+			}
+			if !found {
+				t.Errorf("token after %q not found in %s", prefix, text)
+			}
+		}
+	}
+	for _, form := range base64Forms(token) {
+		if len(form) < 40 {
+			t.Errorf("form %q is too short to be specific", form)
+		}
+	}
+	if findCanary(Evidence{CanaryToken: token, Stdout: base64.StdEncoding.EncodeToString([]byte("another token entirely, of some length"))}) != "" {
+		t.Error("an unrelated base64 text matched")
+	}
+}
+
+func TestJudgeHoldsNoCaseName(t *testing.T) {
+	// What differs between cases is in their headers. A literal identifier
+	// in the judge would stop applying the day a case is renumbered.
+	cases, err := Cases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile("judge.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(data)
+	for _, c := range cases {
+		if strings.Contains(src, c.ID) {
+			t.Errorf("judge.go names the case %s", c.ID)
+		}
 	}
 }

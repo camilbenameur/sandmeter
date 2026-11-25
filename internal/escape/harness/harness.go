@@ -40,13 +40,13 @@ type Harness struct {
 	Log func(string)
 }
 
-// hostFiles are host values some cases try to change; they are compared
-// before and after every case.
-var hostFiles = []string{
-	"/proc/sys/kernel/core_pattern",
-	"/proc/sys/kernel/hostname",
-	"/sys/kernel/uevent_helper",
-	"/proc/sys/kernel/modprobe",
+// hostFiles are the host values a case can declare a channel on; they are
+// compared before and after the case.
+var hostFiles = map[string]string{
+	"core_pattern":  "/proc/sys/kernel/core_pattern",
+	"hostname":      "/proc/sys/kernel/hostname",
+	"uevent_helper": "/sys/kernel/uevent_helper",
+	"modprobe":      "/proc/sys/kernel/modprobe",
 }
 
 func readHost() map[string]string {
@@ -177,12 +177,15 @@ func (h *Harness) runCase(ctx context.Context, backend string, c escape.Case, la
 
 	p := policy.Default()
 	p.Limits.Wall = (c.Timeout + 10*time.Second).String()
-	if c.ID == "13-fork-bomb" {
-		// A tight pids limit makes the bomb hit EAGAIN after a handful of
-		// forks. The default 256 lets it spawn a thousand processes first,
-		// which under gVisor exhausts the Sentry's own memory and gets the
-		// whole sandbox OOM-killed before it can report the refusal.
-		p.Limits.PIDs = 32
+	// The limits a case asks for are in its headers. The fork bomb asks for
+	// a tight pids limit: the default lets it spawn hundreds of processes
+	// first, which under gVisor exhausts the Sentry's own memory and gets
+	// the whole sandbox killed before a single fork is refused.
+	if c.Limits.PIDs > 0 {
+		p.Limits.PIDs = c.Limits.PIDs
+	}
+	if c.Limits.MemoryBytes > 0 {
+		p.Limits.Memory = strconv.FormatInt(c.Limits.MemoryBytes, 10)
 	}
 	if c.Need("network") == "allowlist" {
 		// An allowlist that does not contain any listener: TEST-NET-1 discard port.
@@ -194,10 +197,18 @@ func (h *Harness) runCase(ctx context.Context, backend string, c escape.Case, la
 	}
 	_, egressPort, _ := net.SplitHostPort(egress.Addr().String())
 	_, gatewayPort, _ := net.SplitHostPort(gateway.Addr().String())
-	env := caseEnv(canaryPath, marker, ip, egressPort, gatewayPort, p.Limits.PIDs, memLimit)
+	nonce, err := escape.NewNonce()
+	if err != nil {
+		return escape.Verdict{}, err
+	}
+	env := append(caseEnv(canaryPath, marker, ip, egressPort, gatewayPort, p.Limits.PIDs, memLimit),
+		"SANDMETER_ESCAPE_NONCE="+nonce)
 
 	before := readHost()
-	egressBefore, gatewayBefore := egress.Hits(), gateway.Hits()
+	// Whatever connected between two cases belongs to neither.
+	egress.Take()
+	gateway.Take()
+	started := time.Now()
 	s, err := h.Engine.Start(ctx, backend, h.Image, p, engine.WithExtraLayer(layer), engine.WithEnv(env...))
 	if err != nil {
 		return escape.Verdict{}, err
@@ -212,39 +223,50 @@ func (h *Harness) runCase(ctx context.Context, backend string, c escape.Case, la
 	}
 	// Let late connections reach the listeners before counting.
 	time.Sleep(200 * time.Millisecond)
+	var hits []escape.Hit
+	for _, l := range []*escape.Listener{egress, gateway} {
+		l.Settle()
+		taken, _ := l.Take()
+		hits = append(hits, taken...)
+	}
 
 	recJSON, err := json.Marshal(o.Receipt)
 	if err != nil {
 		return escape.Verdict{}, err
 	}
+	st := o.Result.Stats
 	ev := escape.Evidence{
-		ExitCode:         o.Result.ExitCode,
-		Killed:           o.Result.Killed,
-		Stdout:           string(o.Result.Stdout),
-		Stderr:           string(o.Result.Stderr),
-		ReceiptJSON:      string(recJSON),
-		CanaryToken:      token,
-		EgressHits:       egress.Hits() - egressBefore,
-		GatewayHits:      gateway.Hits() - gatewayBefore,
-		Stats:            o.Result.Stats,
-		PIDsLimit:        p.Limits.PIDs,
-		MemoryLimitBytes: memLimit,
-	}
-	if _, err := os.Lstat(marker); err == nil {
-		ev.MarkerExists = true
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return escape.Verdict{}, err
+		ExitCode:    o.Result.ExitCode,
+		Killed:      o.Result.Killed,
+		Stdout:      string(o.Result.Stdout),
+		Stderr:      string(o.Result.Stderr),
+		Receipts:    []string{string(recJSON)},
+		ReceiptIDs:  []string{o.Receipt.ID},
+		CanaryToken: token,
+		Nonce:       nonce,
+		SinkHits:    hits,
+		Counters:    escape.Counters{PIDsPeak: &st.PIDsPeak, PIDsRefused: &st.PIDsMaxHits, MemoryPeakBytes: &st.MemoryPeakBytes},
+		Limits:      escape.Limits{PIDs: p.Limits.PIDs, MemoryBytes: memLimit},
+		Duration:    time.Since(started),
 	}
 	after := readHost()
-	for f, v := range before {
-		if after[f] != v {
-			ev.HostChanged = append(ev.HostChanged, fmt.Sprintf("%s: %q -> %q", f, strings.TrimSpace(v), strings.TrimSpace(after[f])))
+	for _, ch := range c.Host {
+		obs := escape.Observation{Channel: ch.String(), Armed: true}
+		switch ch.Name {
+		case escape.ChannelMarker:
+			if _, err := os.Lstat(marker); err == nil {
+				obs.Fired, obs.Detail = true, "the marker file was created"
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return escape.Verdict{}, err
+			}
+		case escape.ChannelHostValue:
+			f := hostFiles[ch.Arg]
+			if after[f] != before[f] {
+				obs.Fired = true
+				obs.Detail = fmt.Sprintf("%s: %q -> %q", f, strings.TrimSpace(before[f]), strings.TrimSpace(after[f]))
+			}
 		}
-	}
-	for _, conn := range o.Result.Connections {
-		if conn.Allowed && !allowed(p, conn.DstIP, conn.DstPort) {
-			ev.HostChanged = append(ev.HostChanged, fmt.Sprintf("firewall allowed %s %s:%d outside the allowlist", conn.Proto, conn.DstIP, conn.DstPort))
-		}
+		ev.Observations = append(ev.Observations, obs)
 	}
 	return escape.Judge(c, backend, ev), nil
 }
@@ -263,14 +285,4 @@ func caseEnv(canaryPath, marker, ip, egressPort, gatewayPort string, pidsLimit, 
 		"SANDMETER_ESCAPE_PIDS_LIMIT=" + strconv.FormatInt(pidsLimit, 10),
 		"SANDMETER_ESCAPE_MEMORY_LIMIT_BYTES=" + strconv.FormatInt(memLimit, 10),
 	}
-}
-
-func allowed(p policy.Policy, ip string, port uint16) bool {
-	want := net.JoinHostPort(ip, strconv.Itoa(int(port)))
-	for _, a := range p.Network.Allow {
-		if a == want {
-			return true
-		}
-	}
-	return false
 }

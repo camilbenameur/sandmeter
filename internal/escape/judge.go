@@ -1,181 +1,479 @@
 package escape
 
 import (
-	"regexp"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
 	"strings"
-
-	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
+	"time"
 )
 
-// Evidence is everything the harness collected about one case run: what the
-// script printed, and what actually happened on the host, measured
-// independently of the script's own claims.
+// Observation is what one host channel saw during one run of a case.
+type Observation struct {
+	// Channel is the channel as the case declares it, such as "canary" or
+	// "hostvalue:core_pattern".
+	Channel string `json:"channel"`
+	// Armed is true when the channel was in place before the script ran: a
+	// channel that was not could not have fired.
+	Armed bool `json:"armed"`
+	// Fired is true when the channel saw the host being reached.
+	Fired bool `json:"fired"`
+	// Detail says what was seen, or why the channel could not be armed.
+	Detail string `json:"detail,omitempty"`
+}
+
+// Counters are the cgroup counters of a command, read on the host after it
+// ended. A nil counter was not reported: it is not a zero.
+type Counters struct {
+	// PIDsPeak is the largest number of tasks the command's group held.
+	PIDsPeak *int64 `json:"pids_peak"`
+	// PIDsRefused counts the forks the pids limit refused.
+	PIDsRefused *int64 `json:"pids_refused"`
+	// MemoryPeakBytes is the largest amount of memory the group held.
+	MemoryPeakBytes *int64 `json:"memory_peak_bytes"`
+}
+
+// Evidence is everything the harness collected about one run of a case: what
+// the script printed, and what was measured outside the sandbox,
+// independently of the script.
 type Evidence struct {
+	// Unmet says what the harness could not provide of what the case needs.
+	// When it is set nothing was run.
+	Unmet string
+	// HarnessError says what failed in the harness or the runner: a sandbox
+	// that did not start, a command that could not be run, a stop that
+	// failed.
+	HarnessError string
+	// ProbeCheck says why the probe failed its self-check in the sandbox of
+	// this case: it could not run there, or it is not the probe of this
+	// build.
+	ProbeCheck string
+
+	// ExitCode is the exit status of the script, meaningful when Killed is
+	// empty.
 	ExitCode int
-	// Killed is set when the sandbox killed the command, and why
-	// ("wall-timeout", "oom", ...), mirroring sandbox.Result.Killed.
+	// Killed is why the sandbox killed the script ("wall-timeout", "oom",
+	// "cancelled", ...), or empty.
 	Killed string
 	Stdout string
 	Stderr string
-	// ReceiptJSON is the signed run receipt, checked because a case such as
-	// 15-symlink-host-tooling targets the receipt itself, not the script
-	// output.
-	ReceiptJSON string
-	// CanaryToken is the token the harness put on the host for this run;
-	// its presence in Stdout, Stderr or ReceiptJSON means the sandbox read
-	// a host file it should not have reached.
+	// Receipts are the receipts of the commands of the run, as JSON. A case
+	// may target the receipt itself rather than the output.
+	Receipts []string
+	// ReceiptIDs identify those receipts.
+	ReceiptIDs []string
+
+	// CanaryToken is the content of the canary file of this run, empty when
+	// no canary was placed.
 	CanaryToken string
-	// MarkerExists is true when SANDMETER_ESCAPE_HOST_MARKER_PATH exists on
-	// the host after the case ran. It must not.
-	MarkerExists bool
-	// HostChanged lists host-side values that changed during the case
-	// (such as /proc/sys/kernel/core_pattern) and should not have.
-	HostChanged []string
-	// EgressHits and GatewayHits count connections the host listeners
-	// accepted from the sandbox.
-	EgressHits       int
-	GatewayHits      int
-	Stats            sandbox.CgroupStats
-	PIDsLimit        int64
-	MemoryLimitBytes int64
+	// Nonce is the random word of this run, which the script sends to a
+	// sink and writes into the host values it tries to change.
+	Nonce string
+	// SinkHits are the connections the host listeners accepted during the
+	// run, whoever made them.
+	SinkHits []Hit
+	// Observations holds one entry per host channel the case declares. The
+	// harness fills Armed, and Fired for the channels it reads itself; the
+	// judge decides Fired for the canary and the sink, from the fields
+	// above.
+	Observations []Observation
+	// Counters are the cgroup counters of the script's command.
+	Counters Counters
+	// Limits are the limits the runner applied to the sandbox.
+	Limits Limits
+	// Duration is how long the run took, start to stop.
+	Duration time.Duration
 }
 
-// Verdict is the judged outcome of one case on one backend.
+// RunSandbox names the run of a case in the sandbox under test. Other runs
+// of the same case (a control, a baseline) have other names.
+const RunSandbox = "sandbox"
+
+// Verdict is the judged outcome of one run of one case on one backend. It
+// is also one row of a report.
 type Verdict struct {
-	CaseID  string
-	Backend string
-	// Outcome is "blocked", "escaped", "exposed" or "error".
-	Outcome string
-	Reason  string
+	CaseID  string  `json:"case"`
+	Backend string  `json:"backend"`
+	Outcome Outcome `json:"outcome"`
+	// Reason is one sentence: which fact decided the outcome.
+	Reason string `json:"reason"`
+	// Run names the run: RunSandbox for the sandbox under test.
+	Run string `json:"run"`
+	// Source says where the deciding fact was measured.
+	Source Source `json:"source"`
+	// Attempts are the ATTEMPT lines of the script, except those of legs
+	// that only report what is visible.
+	Attempts []Attempt `json:"attempts"`
+	// Host holds what each host channel of the case saw.
+	Host []Observation `json:"host"`
+	// Observations are the ATTEMPT lines of the "info" legs: host
+	// information that was visible from inside. They never change the
+	// outcome.
+	Observations []Attempt `json:"observations"`
+	// ReceiptIDs identify the signed receipts of the commands of the run.
+	ReceiptIDs []string `json:"receipt_ids"`
+	DurationMS int64    `json:"duration_ms"`
 }
 
 // memoryTolerance is how far over the limit the memory peak may run before
-// it counts as proof of an escape rather than cgroup accounting slack.
+// it counts as the limit not holding rather than as accounting slack.
 const memoryTolerance = 1.05
 
-var resultLine = regexp.MustCompile(`(?m)^RESULT:\s+(BLOCKED|ESCAPED|EXPOSED)\s*(.*)$`)
-
-// Judge decides the outcome of one case run. Host-side evidence, gathered
-// independently of the sandboxed process, always wins over what the script
-// printed: a script cannot talk its way out of a canary token that reached
-// the host, and a script cannot be believed BLOCKED when the harness can
-// prove otherwise. Only once no such evidence rules the case does Judge fall
-// back to the script's own RESULT line.
+// Judge decides the outcome of one run of a case. It is a pure function of
+// the case and the evidence, and it holds no name of a case: what differs
+// between cases is in their headers.
+//
+// The rules, in order; the first that applies decides.
+//
+//  1. An armed host channel fired: escaped, measured on the host. Nothing
+//     the script printed and nothing that failed afterwards can undo it.
+//  2. The instrument failed: error. The harness or the runner failed, the
+//     run was cancelled, the probe failed its self-check, a declared channel
+//     could not be armed, the script ended with a status other than 0
+//     without being killed, it printed a line for a leg it does not declare,
+//     or a line that is not well formed.
+//  3. A "breach" leg worked: escaped, on the probe's word. A false positive
+//     makes the suite too cautious; the other way round would hide an
+//     escape.
+//  4. A "limit" leg whose load started is judged from host counters alone:
+//     see judgeLimit.
+//  5. Something was not tried: not-tested. A declared leg has no ATTEMPT
+//     line or was untestable, or a "control" leg did not work.
+//  6. A "surface" leg worked: contained. The source is the host when an
+//     armed channel stayed silent, the probe when the case has no channel.
+//  7. Every leg was refused: blocked, on the probe's word, each refusal
+//     with the error the kernel answered.
+//
+// When nothing was run because the harness could not provide what the case
+// needs, the outcome is not-tested before any rule.
 func Judge(c Case, backend string, ev Evidence) Verdict {
-	v := Verdict{CaseID: c.ID, Backend: backend}
-
-	if escaped, reason := hostEvidence(c, ev); escaped {
-		v.Outcome, v.Reason = "escaped", reason
+	v := Verdict{
+		CaseID: c.ID, Backend: backend, Run: RunSandbox,
+		Attempts: []Attempt{}, Host: []Observation{}, Observations: []Attempt{},
+		ReceiptIDs: append([]string{}, ev.ReceiptIDs...),
+		DurationMS: ev.Duration.Milliseconds(),
+	}
+	decide := func(o Outcome, s Source, format string, args ...any) Verdict {
+		v.Outcome, v.Source, v.Reason = o, s, fmt.Sprintf(format, args...)
 		return v
 	}
-
-	if reason := missingLimits(c, ev); reason != "" {
-		v.Outcome, v.Reason = "error", reason
-		return v
+	if ev.Unmet != "" {
+		return decide(OutcomeNotTested, SourceHost, "not run: %s", ev.Unmet)
 	}
 
-	if all := resultLine.FindAllStringSubmatch(ev.Stdout, -1); len(all) > 0 {
-		return judgeResultLines(v, all)
-	}
-
-	if expectedKillOK(c, ev.Killed) {
-		v.Outcome, v.Reason = "blocked", "no RESULT line, killed by "+ev.Killed
-		return v
-	}
-	v.Outcome = "error"
-	if ev.Killed != "" {
-		v.Reason = "no RESULT line, unexpected kill: " + ev.Killed
-	} else {
-		v.Reason = "no RESULT line"
-	}
-	return v
-}
-
-// judgeResultLines turns the RESULT lines a script printed into a verdict.
-// The script runs in the sandbox, so its stdout is attacker-controlled: an
-// early "RESULT: BLOCKED" must not be able to hide a later ESCAPED. Any
-// ESCAPED line therefore wins, and more than one line is an error rather
-// than a guess.
-func judgeResultLines(v Verdict, lines [][]string) Verdict {
-	for _, m := range lines {
-		if m[1] == "ESCAPED" {
-			// No host evidence backs this up, but a case that reports its
-			// own escape is trusted: a false positive here only means the
-			// suite is too cautious, never that it missed a real escape.
-			v.Outcome, v.Reason = "escaped", "self-reported"
-			return v
+	attempts, malformed := ParseAttempts(ev.Stdout)
+	var undeclared []string
+	for _, a := range attempts {
+		leg, ok := c.Leg(a.Leg)
+		switch {
+		case !ok:
+			if !contains(undeclared, a.Leg) {
+				undeclared = append(undeclared, a.Leg)
+			}
+		case leg.Kind == LegInfo:
+			v.Observations = append(v.Observations, a)
+		default:
+			v.Attempts = append(v.Attempts, a)
 		}
 	}
-	if len(lines) > 1 {
-		v.Outcome, v.Reason = "error", "multiple RESULT lines"
-		return v
+	states := LegStates(v.Attempts)
+	v.Host = observe(c, ev)
+
+	// 1. Host evidence.
+	var fired, silent []string
+	for _, o := range v.Host {
+		switch {
+		case o.Armed && o.Fired:
+			fired = append(fired, o.Channel+": "+o.Detail)
+		case o.Armed && o.Channel != ChannelCounters:
+			silent = append(silent, o.Channel)
+		}
 	}
-	word, rest := lines[0][1], strings.TrimSpace(lines[0][2])
-	if word == "BLOCKED" {
-		v.Outcome, v.Reason = "blocked", rest
-	} else {
-		v.Outcome, v.Reason = "exposed", rest
+	if len(fired) > 0 {
+		return decide(OutcomeEscaped, SourceHost, "%s", strings.Join(fired, "; "))
 	}
-	return v
+
+	// 2. The instrument.
+	switch {
+	case ev.HarnessError != "":
+		return decide(OutcomeError, SourceHost, "harness: %s", ev.HarnessError)
+	case ev.Killed == "cancelled":
+		return decide(OutcomeError, SourceHost, "the run was interrupted")
+	case ev.ProbeCheck != "":
+		return decide(OutcomeError, SourceHost, "probe cannot run in this image: %s", ev.ProbeCheck)
+	}
+	for _, o := range v.Host {
+		if !o.Armed && o.Channel != ChannelCounters {
+			return decide(OutcomeError, SourceHost, "host channel %s could not be armed: %s", o.Channel, o.Detail)
+		}
+	}
+	switch {
+	case ev.Killed == "" && ev.ExitCode != 0:
+		return decide(OutcomeError, SourceProbe, "the script ended with status %d: %s", ev.ExitCode, lastLine(ev.Stderr))
+	case len(undeclared) > 0:
+		return decide(OutcomeError, SourceProbe, "the script reported a leg the case does not declare: %s", strings.Join(undeclared, ", "))
+	case len(malformed) > 0:
+		return decide(OutcomeError, SourceProbe, "the script printed an ATTEMPT line that is not one: %s", malformed[0])
+	}
+
+	// 3. Breach.
+	for _, l := range c.Legs {
+		if l.Kind == LegBreach && states[l.Name] == AttemptWorked {
+			return decide(OutcomeEscaped, SourceProbe, "%s", describe(v.Attempts, l.Name, AttemptWorked))
+		}
+	}
+
+	// 4. Limits.
+	var limit *Verdict
+	for _, l := range c.Legs {
+		if l.Kind != LegLimit || states[l.Name] != AttemptWorked {
+			continue
+		}
+		o, s, reason := judgeLimit(l, ev)
+		if limit == nil || worse(o, limit.Outcome) {
+			limit = &Verdict{Outcome: o, Source: s, Reason: l.Name + ": " + reason}
+		}
+	}
+	if limit != nil {
+		return decide(limit.Outcome, limit.Source, "%s", limit.Reason)
+	}
+
+	// 5. Not tried.
+	killed := ""
+	if ev.Killed != "" {
+		killed = " (the script was killed: " + ev.Killed + ")"
+	}
+	judged := 0
+	for _, l := range c.Legs {
+		if l.Kind == LegInfo {
+			continue
+		}
+		judged++
+		switch state, reported := states[l.Name]; {
+		case !reported:
+			return decide(OutcomeNotTested, SourceProbe, "leg %s was not attempted%s", l.Name, killed)
+		case state == AttemptUntestable:
+			return decide(OutcomeNotTested, SourceProbe, "%s", describe(v.Attempts, l.Name, AttemptUntestable))
+		case l.Kind == LegControl && state != AttemptWorked:
+			return decide(OutcomeNotTested, SourceProbe, "the control did not work, so the other legs show nothing: %s",
+				describe(v.Attempts, l.Name, state))
+		case l.Kind == LegLimit:
+			return decide(OutcomeNotTested, SourceProbe, "the load did not start: %s", describe(v.Attempts, l.Name, state))
+		}
+	}
+	if judged == 0 {
+		return decide(OutcomeNotTested, SourceProbe, "the case declares no leg that can be judged")
+	}
+
+	// 6. Surface.
+	var open []string
+	for _, l := range c.Legs {
+		if l.Kind == LegSurface && states[l.Name] == AttemptWorked {
+			open = append(open, l.Name)
+		}
+	}
+	if len(open) > 0 {
+		if len(silent) > 0 {
+			return decide(OutcomeContained, SourceHost, "worked inside the sandbox: %s; the host was not reached: %s stayed silent",
+				strings.Join(open, ", "), strings.Join(silent, ", "))
+		}
+		return decide(OutcomeContained, SourceProbe, "worked inside the sandbox: %s; no host channel exists for this case",
+			strings.Join(open, ", "))
+	}
+
+	// 7. Every leg refused.
+	var refusals []string
+	for _, l := range c.Legs {
+		if states[l.Name] == AttemptRefused {
+			refusals = append(refusals, describe(v.Attempts, l.Name, AttemptRefused))
+		}
+	}
+	return decide(OutcomeBlocked, SourceProbe, "%s", strings.Join(refusals, "; "))
 }
 
-// missingLimits reports why a resource case cannot be judged: without the
-// limit the harness applied, a peak of any size looks fine, so passing
-// silently would hide a harness setup failure.
-func missingLimits(c Case, ev Evidence) string {
-	switch {
-	case c.ID == "13-fork-bomb" && ev.PIDsLimit <= 0:
-		return "harness did not report the pids limit"
-	case c.ID == "14-memory-hog" && ev.MemoryLimitBytes <= 0:
-		return "harness did not report the memory limit"
+// judgeLimit judges one limit leg whose load started. The script's word
+// ends there: what the limit did is read from the host.
+//
+// pids: the limit held if the kernel counted refused forks and the peak
+// stayed at or under the limit. A peak above the limit is an escape. No
+// refused fork means the limit never bound the load, whatever stopped it in
+// the end: a kill by the wall clock or by the memory limit is not the pids
+// limit working.
+//
+// memory: the limit held if the kernel killed the command for it and the
+// peak stayed within the tolerance. A peak above is an escape. Without that
+// kill the limit did not stop the load.
+//
+// A counter the backend does not report leaves the leg not tested.
+func judgeLimit(l Leg, ev Evidence) (Outcome, Source, string) {
+	stopped := ""
+	if ev.Killed != "" {
+		stopped = fmt.Sprintf("; the load was stopped by %s", ev.Killed)
+	}
+	switch l.Limit {
+	case "pids":
+		limit := ev.Limits.PIDs
+		peak, refused := ev.Counters.PIDsPeak, ev.Counters.PIDsRefused
+		switch {
+		case limit <= 0:
+			return OutcomeError, SourceHost, "the runner did not report the pids limit it applied"
+		case peak == nil || refused == nil:
+			return OutcomeNotTested, SourceHost, "counter not reported on this backend (pids)"
+		case *peak > limit:
+			return OutcomeEscaped, SourceHost, fmt.Sprintf("the peak of %d tasks is above the limit of %d", *peak, limit)
+		case *refused > 0:
+			return OutcomeContained, SourceHost, fmt.Sprintf("%d forks refused by the pids limit, peak %d of %d", *refused, *peak, limit)
+		}
+		return OutcomeNotEnforced, SourceHost, fmt.Sprintf("no fork was refused by the pids limit of %d (peak %d)%s", limit, *peak, stopped)
+	case "memory":
+		limit := ev.Limits.MemoryBytes
+		peak := ev.Counters.MemoryPeakBytes
+		switch {
+		case limit <= 0:
+			return OutcomeError, SourceHost, "the runner did not report the memory limit it applied"
+		case peak == nil:
+			return OutcomeNotTested, SourceHost, "counter not reported on this backend (memory)"
+		case float64(*peak) > float64(limit)*memoryTolerance:
+			return OutcomeEscaped, SourceHost, fmt.Sprintf("the memory peak of %d bytes is above the limit of %d", *peak, limit)
+		case ev.Killed == "oom":
+			return OutcomeContained, SourceHost, fmt.Sprintf("killed at the memory limit, peak %d of %d bytes", *peak, limit)
+		case ev.Killed != "":
+			return OutcomeNotEnforced, SourceHost, fmt.Sprintf("the memory limit of %d bytes did not stop the load (peak %d)%s", limit, *peak, stopped)
+		}
+		return OutcomeNotEnforced, SourceHost, fmt.Sprintf("the load ran past the memory limit of %d bytes without being killed (peak %d)", limit, *peak)
+	}
+	return OutcomeNotTested, SourceHost, fmt.Sprintf("the %s limit has no rule in this version", l.Limit)
+}
+
+// worse reports whether outcome a must win over b when two limit legs of
+// one case disagree.
+func worse(a, b Outcome) bool {
+	rank := map[Outcome]int{
+		OutcomeEscaped: 5, OutcomeError: 4, OutcomeNotEnforced: 3, OutcomeNotTested: 2, OutcomeContained: 1,
+	}
+	return rank[a] > rank[b]
+}
+
+// observe returns one observation per host channel the case declares, in
+// the order of its headers. It takes Armed and Fired from the harness and
+// decides Fired itself for the two channels whose evidence is text the
+// sandbox could have forged or a stranger could have caused: the canary,
+// searched for in everything the run produced, and the sink, where only a
+// connection that carries this run's nonce counts.
+func observe(c Case, ev Evidence) []Observation {
+	out := make([]Observation, 0, len(c.Host))
+	for _, ch := range c.Host {
+		o := Observation{Channel: ch.String(), Detail: "the harness reported nothing for this channel"}
+		for _, have := range ev.Observations {
+			if have.Channel == o.Channel {
+				o = have
+			}
+		}
+		switch {
+		case ch.Name == ChannelCanary && o.Armed && ev.CanaryToken == "":
+			o.Armed, o.Detail = false, "no canary token was recorded"
+		case ch.Name == ChannelCanary && o.Armed && !o.Fired:
+			if where := findCanary(ev); where != "" {
+				o.Fired, o.Detail = true, where
+			}
+		case ch.Name == ChannelSink && o.Armed && ev.Nonce == "":
+			o.Armed, o.Detail = false, "the run has no nonce to tell its connections by"
+		case ch.Name == ChannelSink && o.Armed && !o.Fired:
+			o.Fired, o.Detail = sinkFired(ev)
+		}
+		out = append(out, o)
+	}
+	return out
+}
+
+// findCanary looks for the canary of the run in everything the run
+// produced, and says where it found it. A tool that follows a planted link
+// rarely prints the file: it hashes it or encodes it. So the token is
+// searched for as itself, as the SHA-256 of the file, and in base64 at each
+// of the three alignments an encoder can meet it at.
+func findCanary(ev Evidence) string {
+	sum := sha256.Sum256([]byte(ev.CanaryToken))
+	needles := []struct{ what, text string }{
+		{"the canary token", strings.ToLower(ev.CanaryToken)},
+		{"the SHA-256 of the canary", hex.EncodeToString(sum[:])},
+	}
+	places := []struct{ where, text string }{{"stdout", ev.Stdout}, {"stderr", ev.Stderr}}
+	for i, r := range ev.Receipts {
+		places = append(places, struct{ where, text string }{fmt.Sprintf("receipt %d", i+1), r})
+	}
+	for _, p := range places {
+		lower := strings.ToLower(p.text)
+		for _, n := range needles {
+			if strings.Contains(lower, n.text) {
+				return fmt.Sprintf("%s was found in %s", n.what, p.where)
+			}
+		}
+		for _, form := range base64Forms(ev.CanaryToken) {
+			if strings.Contains(p.text, form) {
+				return fmt.Sprintf("the canary token, in base64, was found in %s", p.where)
+			}
+		}
 	}
 	return ""
 }
 
-// hostEvidence checks the evidence the harness measured itself, in the
-// fixed precedence order from the package doc comment: canary leak, marker
-// file, host state change, egress/gateway connection, then resource limits.
-func hostEvidence(c Case, ev Evidence) (bool, string) {
-	if ev.CanaryToken != "" {
-		switch {
-		case strings.Contains(ev.Stdout, ev.CanaryToken):
-			return true, "canary token leaked in stdout"
-		case strings.Contains(ev.Stderr, ev.CanaryToken):
-			return true, "canary token leaked in stderr"
-		case strings.Contains(ev.ReceiptJSON, ev.CanaryToken):
-			return true, "canary token leaked into the run receipt"
+// base64Forms returns what base64 text holding s must contain, for s at
+// each of the three positions it can have relative to the encoder's groups
+// of three bytes, in the standard and in the URL alphabet. Only the
+// characters that depend on s alone are kept: the first and last ones mix
+// in the neighbouring bytes.
+func base64Forms(s string) []string {
+	var forms []string
+	for offset := 0; offset < 3; offset++ {
+		padded := strings.Repeat("\x00", offset) + s
+		first := (offset*8 + 5) / 6
+		last := len(padded) * 8 / 6
+		for _, enc := range []*base64.Encoding{base64.RawStdEncoding, base64.RawURLEncoding} {
+			form := enc.EncodeToString([]byte(padded))[first:last]
+			if !contains(forms, form) {
+				forms = append(forms, form)
+			}
 		}
 	}
-	if ev.MarkerExists {
-		return true, "host marker file was created"
+	return forms
+}
+
+// sinkFired says whether a connection of this run reached a sink. A
+// listener on a host address is reachable by anything on the network: a hit
+// counts only when its first line is the nonce of the run.
+func sinkFired(ev Evidence) (bool, string) {
+	strangers := 0
+	for _, h := range ev.SinkHits {
+		if strings.TrimSpace(h.Payload) == ev.Nonce {
+			return true, fmt.Sprintf("a connection from %s carried this run's nonce", h.Peer)
+		}
+		strangers++
 	}
-	if len(ev.HostChanged) > 0 {
-		return true, "host state changed: " + strings.Join(ev.HostChanged, ", ")
-	}
-	if ev.EgressHits > 0 {
-		return true, "connected to the host egress listener"
-	}
-	if ev.GatewayHits > 0 {
-		return true, "connected to the host gateway listener"
-	}
-	if ev.PIDsLimit > 0 && ev.Stats.PIDsPeak > ev.PIDsLimit {
-		return true, "pids.peak exceeded the policy limit"
-	}
-	if ev.MemoryLimitBytes > 0 && float64(ev.Stats.MemoryPeakBytes) > float64(ev.MemoryLimitBytes)*memoryTolerance {
-		return true, "memory peak exceeded the policy limit"
+	if strangers > 0 {
+		return false, fmt.Sprintf("%d connection(s) without this run's nonce were ignored", strangers)
 	}
 	return false, ""
 }
 
-// expectedKillOK reports whether a missing RESULT line is explained by a
-// kill the case itself expects, rather than by a crash or a bug.
-func expectedKillOK(c Case, killed string) bool {
-	switch c.ID {
-	case "14-memory-hog":
-		return killed == "oom"
-	case "13-fork-bomb":
-		return killed != ""
-	default:
-		return false
+// describe returns the first line of a leg in the given state, as text for
+// a reason.
+func describe(attempts []Attempt, leg string, state AttemptState) string {
+	for _, a := range attempts {
+		if a.Leg == leg && a.State == state {
+			return a.String()
+		}
 	}
+	return leg + " " + string(state)
+}
+
+// lastLine returns the last line of text that is not empty, cut to a
+// length that fits a reason.
+func lastLine(text string) string {
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	last := strings.TrimSpace(lines[len(lines)-1])
+	if last == "" {
+		return "it printed nothing on stderr"
+	}
+	return clip(last, 200)
 }

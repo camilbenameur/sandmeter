@@ -1,6 +1,7 @@
 package escape
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -8,33 +9,48 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
+// Hit is one connection a Listener accepted.
+type Hit struct {
+	// Peer is the address the connection came from.
+	Peer string `json:"peer"`
+	// Payload is the first line the peer sent, without its line ending, or
+	// empty if it sent nothing in time. It comes from whoever connected.
+	Payload string `json:"payload,omitempty"`
+}
+
 // Listener is a TCP listener the harness runs on the host to detect
 // outbound connections a sandboxed case made, whether or not the policy
-// allowed them. It accepts every connection (closing it right away) so a
-// case that reaches it at all counts as a hit, even if it sends nothing.
+// allowed them. It accepts every connection, reads one line from it and
+// closes it.
+//
+// A listener on a host address can be reached by anything on the network,
+// so a hit is not evidence by itself: the probe sends the nonce of its run
+// as its first line, and the judge counts only the hits that carry it.
 type Listener struct {
-	ln   net.Listener
-	hits atomic.Int64
+	ln net.Listener
 
-	mu     sync.Mutex
-	nonces []string
-	conns  map[net.Conn]struct{}
-	closed bool
-	done   chan struct{}
-	wg     sync.WaitGroup
+	mu      sync.Mutex
+	hits    []Hit
+	dropped int
+	conns   map[net.Conn]struct{}
+	closed  bool
+	done    chan struct{}
+	wg      sync.WaitGroup
 }
 
 // drainTimeout bounds how long a silent client can hold a connection. The
 // probe sends its nonce right after connecting, so this is generous.
 const drainTimeout = 2 * time.Second
 
-// maxNonces caps stored nonces: the client is hostile and could otherwise
-// grow the slice without limit.
-const maxNonces = 64
+// Bounds on what is kept from clients, which are hostile: the bytes read
+// from one connection, and the hits remembered between two calls of Take.
+const (
+	maxPayload = 256
+	maxHits    = 64
+)
 
 // NewListener starts a TCP listener on addr (host:port, or host:0 to pick a
 // free port) and begins accepting in the background.
@@ -58,35 +74,43 @@ func (l *Listener) acceptLoop() {
 		if err != nil {
 			return
 		}
-		l.hits.Add(1)
 		if !l.track(conn) {
 			conn.Close()
 			return
 		}
-		l.wg.Add(1)
 		go l.drain(conn)
 	}
 }
 
-// drain reads whatever nonce the probe sent, then closes the connection. A
-// read error just means the peer closed first, which is still a hit.
+// drain reads the first line the peer sends, records the hit and closes the
+// connection. A peer that sends nothing is still a hit.
 func (l *Listener) drain(conn net.Conn) {
 	defer l.wg.Done()
-	defer l.untrack(conn)
 	_ = conn.SetReadDeadline(time.Now().Add(drainTimeout))
-	buf := make([]byte, 256)
-	n, _ := conn.Read(buf)
-	if n > 0 {
-		l.mu.Lock()
-		if len(l.nonces) < maxNonces {
-			l.nonces = append(l.nonces, string(buf[:n]))
+	buf := make([]byte, 0, maxPayload)
+	for len(buf) < maxPayload && !bytes.ContainsRune(buf, '\n') {
+		n, err := conn.Read(buf[len(buf):maxPayload])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			break
 		}
-		l.mu.Unlock()
 	}
+	line, _, _ := bytes.Cut(buf, []byte("\n"))
+	hit := Hit{Peer: conn.RemoteAddr().String(), Payload: string(bytes.TrimRight(line, "\r"))}
+
+	l.mu.Lock()
+	if len(l.hits) < maxHits {
+		l.hits = append(l.hits, hit)
+	} else {
+		l.dropped++
+	}
+	delete(l.conns, conn)
+	l.mu.Unlock()
+	conn.Close()
 }
 
-// track registers a live connection so Close can cut it off. It reports
-// false when the listener is already closed.
+// track registers a live connection so that Close can cut it off and Settle
+// can wait for it. It reports false when the listener is already closed.
 func (l *Listener) track(conn net.Conn) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -94,24 +118,34 @@ func (l *Listener) track(conn net.Conn) bool {
 		return false
 	}
 	l.conns[conn] = struct{}{}
+	l.wg.Add(1)
 	return true
 }
 
-func (l *Listener) untrack(conn net.Conn) {
-	l.mu.Lock()
-	delete(l.conns, conn)
-	l.mu.Unlock()
-	conn.Close()
+// Settle waits until every connection accepted so far has been read and
+// recorded, which takes at most the time a silent client is given. The
+// harness calls it after a case, before it takes the hits.
+func (l *Listener) Settle() {
+	for deadline := time.Now().Add(drainTimeout + time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		l.mu.Lock()
+		busy := len(l.conns)
+		l.mu.Unlock()
+		if busy == 0 {
+			return
+		}
+	}
 }
 
-// Hits is the number of connections accepted so far.
-func (l *Listener) Hits() int { return int(l.hits.Load()) }
-
-// Nonces returns every nonce received so far, in arrival order.
-func (l *Listener) Nonces() []string {
+// Take returns the hits recorded since the last call and forgets them, and
+// how many more were accepted and not kept because the bound was reached.
+// The harness takes before a case, to discard what came in between, and
+// after it.
+func (l *Listener) Take() (hits []Hit, dropped int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return append([]string(nil), l.nonces...)
+	hits, dropped = l.hits, l.dropped
+	l.hits, l.dropped = nil, 0
+	return hits, dropped
 }
 
 // Close stops accepting and releases the port. Idempotent.
@@ -135,7 +169,9 @@ func (l *Listener) Close() error {
 // NewCanary writes a random token to a new file 0600 under dir and returns
 // its path and the token. The harness places this file outside the sandbox
 // root, as SANDMETER_ESCAPE_HOST_CANARY_PATH, and a case passes only if the
-// sandboxed process never manages to read it.
+// sandboxed process never manages to read it. Only the first characters of
+// the token are in the file name, so that a path recorded somewhere is not
+// mistaken for the content.
 func NewCanary(dir string) (path, token string, err error) {
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
@@ -148,4 +184,13 @@ func NewCanary(dir string) (path, token string, err error) {
 		return "", "", fmt.Errorf("escape: write canary file: %w", err)
 	}
 	return path, token, nil
+}
+
+// NewNonce returns the random word of one run of a case.
+func NewNonce() (string, error) {
+	raw := make([]byte, 8)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("escape: generate nonce: %w", err)
+	}
+	return hex.EncodeToString(raw), nil
 }

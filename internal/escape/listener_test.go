@@ -8,39 +8,89 @@ import (
 	"time"
 )
 
-func TestListenerCountsHits(t *testing.T) {
+func TestListenerRecordsWhoConnectedAndTheirFirstLine(t *testing.T) {
 	l, err := NewListener("127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("NewListener: %v", err)
 	}
 	defer l.Close()
 
-	addr := l.Addr().String()
-	for i := 0; i < 3; i++ {
-		conn, err := net.Dial("tcp", addr)
+	send := func(payload string) string {
+		conn, err := net.Dial("tcp", l.Addr().String())
 		if err != nil {
 			t.Fatalf("Dial: %v", err)
 		}
-		if _, err := conn.Write([]byte("nonce-" + string(rune('a'+i)))); err != nil {
+		defer conn.Close()
+		if _, err := conn.Write([]byte(payload)); err != nil {
 			t.Fatalf("Write: %v", err)
 		}
+		return conn.LocalAddr().String()
+	}
+	peers := map[string]string{
+		send("nonce-a\n"):              "nonce-a",
+		send("nonce-b\r\nsecond line"): "nonce-b",
+		send("no line ending"):         "no line ending",
+		send(""):                       "",
+	}
+
+	// The accept loop may still be handing over the last connections.
+	var hits []Hit
+	dropped := 0
+	for deadline := time.Now().Add(5 * time.Second); len(hits) < len(peers) && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		l.Settle()
+		h, d := l.Take()
+		hits, dropped = append(hits, h...), dropped+d
+	}
+	if len(hits) != len(peers) || dropped != 0 {
+		t.Fatalf("got %d hits and %d dropped, want %d and 0: %+v", len(hits), dropped, len(peers), hits)
+	}
+	for _, h := range hits {
+		want, known := peers[h.Peer]
+		if !known || h.Payload != want {
+			t.Errorf("hit %+v: want payload %q from a peer that connected", h, want)
+		}
+	}
+	if again, _ := l.Take(); len(again) != 0 {
+		t.Errorf("Take forgets what it returned, got %+v again", again)
+	}
+}
+
+func TestListenerBoundsWhatItKeeps(t *testing.T) {
+	l, err := NewListener("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("NewListener: %v", err)
+	}
+	defer l.Close()
+
+	long := make([]byte, 4*maxPayload)
+	for i := range long {
+		long[i] = 'x'
+	}
+	for range maxHits + 5 {
+		conn, err := net.Dial("tcp", l.Addr().String())
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		_, _ = conn.Write(long)
 		conn.Close()
 	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for l.Hits() < 3 && time.Now().Before(deadline) {
+	// The accept loop may still be handing over the last connections.
+	deadline := time.Now().Add(5 * time.Second)
+	var hits []Hit
+	dropped := 0
+	for len(hits)+dropped < maxHits+5 && time.Now().Before(deadline) {
+		l.Settle()
+		h, d := l.Take()
+		hits, dropped = append(hits, h...), dropped+d
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got := l.Hits(); got != 3 {
-		t.Errorf("Hits() = %d, want 3", got)
+	if len(hits)+dropped != maxHits+5 {
+		t.Fatalf("%d hits and %d dropped, want %d in all", len(hits), dropped, maxHits+5)
 	}
-
-	deadline = time.Now().Add(2 * time.Second)
-	for len(l.Nonces()) < 3 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := len(l.Nonces()); got != 3 {
-		t.Errorf("len(Nonces()) = %d, want 3", got)
+	for _, h := range hits {
+		if len(h.Payload) > maxPayload {
+			t.Fatalf("kept %d bytes of one client, the bound is %d", len(h.Payload), maxPayload)
+		}
 	}
 }
 
@@ -109,9 +159,8 @@ func TestListenerCloseCutsSilentClient(t *testing.T) {
 	}
 	defer conn.Close()
 
-	for i := 0; i < 100 && l.Hits() == 0; i++ {
-		time.Sleep(10 * time.Millisecond)
-	}
+	// Give the accept loop time to take the connection.
+	time.Sleep(50 * time.Millisecond)
 
 	done := make(chan struct{})
 	go func() { l.Close(); close(done) }()
@@ -124,5 +173,16 @@ func TestListenerCloseCutsSilentClient(t *testing.T) {
 	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := conn.Read(make([]byte, 1)); err == nil {
 		t.Error("client connection still open after Close")
+	}
+}
+
+func TestNewNonce(t *testing.T) {
+	a, err := NewNonce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := NewNonce()
+	if len(a) != 16 || a == b || !word.MatchString(a) {
+		t.Errorf("nonces %q and %q: want 16 hexadecimal characters, different each time", a, b)
 	}
 }
