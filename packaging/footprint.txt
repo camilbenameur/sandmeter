@@ -1,0 +1,13 @@
+# What is left on a host after the package was installed the documented way
+# (packaging/ci/install.sh) and removed the documented way
+# (packaging/ci/uninstall.sh). packaging/ci/install-check.sh compares the
+# host before the installation with the host after the removal and fails
+# on any difference that is not listed here.
+#
+# One item per line: the item, "always" or "maybe", and the reason with the
+# command that removes it. An item is an absolute path, or "group:NAME".
+# "always" means the check also fails if the item is not left behind: this
+# file would then be telling an administrator something false.
+
+group:sandmeter  always  Created by systemd-sysusers at installation. The package has no maintainer script, so nothing deletes a group, and deleting one that files or members may still refer to is the administrator's decision. Remove it with: groupdel sandmeter
+/run/sandmeter   maybe   The directory systemd created for the socket, empty once the socket unit is stopped. It is on a temporary filesystem and is gone at the next boot. Remove it with: rmdir /run/sandmeter

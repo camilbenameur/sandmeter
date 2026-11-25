@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Removes the package from a CI runner the way the installation page tells
+# an administrator to: the four commands that start at the left margin
+# below, in this order.
+#
+#   packaging/ci/uninstall.sh
+#
+# The package has no maintainer script, so removing it stops nothing by
+# itself: the socket and the service are stopped first, by hand. What is
+# left on the host afterwards, and how to remove that too, is listed in
+# packaging/footprint.txt. The script changes the host: it refuses to run
+# unless CI=true.
+set -euo pipefail
+
+if [ "${CI:-}" != "true" ]; then
+  echo "uninstall: refusing to run outside CI: this removes a package and stops a service (set CI=true on a throwaway machine)" >&2
+  exit 1
+fi
+
+# 1. Stop listening, and do not listen again at the next boot.
+sudo systemctl disable --now sandmeter.socket
+
+# 2. Stop the service if a connection had started it. This ends every
+#    session: the unit kills its whole control group.
+sudo systemctl stop sandmeter.service
+
+# 3. The files, the operator file included.
+sudo dpkg --purge sandmeter
+
+# 4. Make systemd forget the units that are gone.
+sudo systemctl daemon-reload
+
+echo "uninstall: removed"
