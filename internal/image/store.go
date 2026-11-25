@@ -255,7 +255,7 @@ func (s *Store) ensureLayer(ctx context.Context, l v1.Layer) (string, error) {
 	}
 	defer os.RemoveAll(tmp)
 
-	stats, err := s.extract(l, tmp, diffID)
+	stats, err := s.extract(ctx, l, tmp, diffID)
 	if err != nil {
 		return "", err
 	}
@@ -266,14 +266,14 @@ func (s *Store) ensureLayer(ctx context.Context, l v1.Layer) (string, error) {
 // is keyed by DiffID, and the registry client only verifies the compressed
 // blob against the manifest, so a hostile registry could otherwise get
 // arbitrary content cached under a well-known DiffID.
-func (s *Store) extract(l v1.Layer, dst string, diffID v1.Hash) (untar.Stats, error) {
+func (s *Store) extract(ctx context.Context, l v1.Layer, dst string, diffID v1.Hash) (untar.Stats, error) {
 	rc, err := l.Uncompressed()
 	if err != nil {
 		return untar.Stats{}, fmt.Errorf("open layer: %w", err)
 	}
 	defer rc.Close()
 	h := sha256.New()
-	stats, err := untar.Extract(io.TeeReader(rc, h), dst, untar.Options{IDShift: s.IDShift, Whiteouts: whiteoutMode()})
+	stats, err := untar.Extract(ctx, io.TeeReader(rc, h), dst, untar.Options{IDShift: s.IDShift, Whiteouts: whiteoutMode()})
 	if err != nil {
 		return stats, fmt.Errorf("extract layer: %w", err)
 	}
