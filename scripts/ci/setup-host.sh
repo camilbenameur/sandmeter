@@ -1,33 +1,87 @@
 #!/usr/bin/env bash
-# Prepares a throwaway CI runner for root integration tests. It changes
-# host settings (IP forwarding, the iptables FORWARD policy) and installs
-# gVisor: never run it on a machine you care about.
+# Prepares a throwaway CI runner for the root tests: installs the pinned
+# gVisor release and, while the routed network mode exists, turns on what it
+# needs. It changes the host: never run it on a machine you care about.
 set -euo pipefail
 
 if [ "${CI:-}" != "true" ]; then
-  echo "refusing to run outside CI (set CI=true on a throwaway machine)" >&2
+  echo "setup-host.sh: refusing to run outside CI: it installs a runtime as root and changes host network settings (set CI=true on a throwaway machine)" >&2
   exit 1
 fi
 
-GVISOR_RELEASE=${GVISOR_RELEASE:-20261019.0}
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+
+# The release and its checksums change together: gvisor.sha512 holds one
+# line per architecture, named after the release, with the content of the
+# ".sha512" file the vendor publishes beside each archive, read once when the
+# release was chosen. The archive is checked against the committed line, not
+# against a checksum fetched with it: whoever can replace the archive in the
+# bucket can replace a checksum that lies beside it.
+GVISOR_RELEASE=20261019.0
 arch=$(uname -m)
+archive=gvisor-$GVISOR_RELEASE-$arch.tar.zstd
 
-# gVisor: runsc plus its helper binaries, checksum-verified.
-work=$(mktemp -d)
-base="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_RELEASE}/${arch}"
-curl -fsSL -o "$work/gvisor.tar.zstd" "$base/gvisor.tar.zstd"
-curl -fsSL -o "$work/gvisor.tar.zstd.sha512" "$base/gvisor.tar.zstd.sha512"
-(cd "$work" && sha512sum -c gvisor.tar.zstd.sha512)
-sudo mkdir -p /usr/local/lib/gvisor
-sudo tar --zstd -xf "$work/gvisor.tar.zstd" -C /usr/local/lib/gvisor
-sudo ln -sf /usr/local/lib/gvisor/runsc /usr/local/bin/runsc
-runsc --version
-
-# The allowlist network forwards packets from the veth to the uplink.
-sudo sysctl -q -w net.ipv4.ip_forward=1
-# Docker on the runner sets the iptables FORWARD policy to DROP, which would
-# drop forwarded packets our own nftables table accepts.
-if command -v iptables >/dev/null; then
-  sudo iptables -P FORWARD ACCEPT
+if ! grep -q "  $archive\$" "$here/gvisor.sha512"; then
+  echo "setup-host.sh: scripts/ci/gvisor.sha512 has no line for $archive: add the checksum of that release and architecture" >&2
+  exit 1
 fi
-nft --version || sudo apt-get install -y -qq nftables
+command -v zstd > /dev/null || sudo apt-get install -y -qq zstd
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+curl -fsSL --retry 3 -o "$work/$archive" \
+  "https://storage.googleapis.com/gvisor/releases/release/$GVISOR_RELEASE/$arch/gvisor.tar.zstd"
+(cd "$work" && grep "  $archive\$" "$here/gvisor.sha512" | sha512sum --check --strict -)
+
+# The product refuses a runsc that is a symbolic link or that somebody other
+# than root could replace. So runsc is installed as a regular file of root in
+# /usr/local/bin, with the helper programs of the release in gvisor-bin
+# beside it, as the archive lays them out. --no-same-owner: the files belong to
+# root whatever the archive says.
+bin=/usr/local/bin
+sudo rm -rf "$bin/runsc" "$bin/gvisor-bin"
+sudo tar --zstd --no-same-owner --no-same-permissions -xf "$work/$archive" -C "$bin" runsc gvisor-bin
+sudo chown -R 0:0 "$bin/runsc" "$bin/gvisor-bin"
+sudo chmod 0755 "$bin/runsc" "$bin/gvisor-bin"
+sudo chmod -R go-w "$bin/gvisor-bin"
+
+# Check what was promised above, on the file and on every directory that
+# leads to it.
+if [ -L "$bin/runsc" ] || [ ! -f "$bin/runsc" ]; then
+  echo "setup-host.sh: $bin/runsc is not a regular file" >&2
+  exit 1
+fi
+if [ "$(stat -c '%u:%g %a' "$bin/runsc")" != "0:0 755" ]; then
+  echo "setup-host.sh: $bin/runsc is $(stat -c '%U:%G mode %a' "$bin/runsc"), want root:root mode 755" >&2
+  exit 1
+fi
+for dir in / /usr /usr/local "$bin" "$bin/gvisor-bin"; do
+  owner=$(stat -c '%u' "$dir")
+  mode=$(stat -c '%a' "$dir")
+  # The last two digits of the mode are those of the group and of the others;
+  # 2, 3, 6 and 7 hold the write bit.
+  case "$owner $mode" in
+    "0 "*[2367]? | "0 "*[2367]) echo "setup-host.sh: $dir (mode $mode) can be written by its group or by everybody" >&2; exit 1 ;;
+    "0 "*) ;;
+    *) echo "setup-host.sh: $dir belongs to uid $owner, not to root" >&2; exit 1 ;;
+  esac
+done
+"$bin/runsc" --version
+
+# The tests ask for the overlay filesystem by reading the list of the
+# filesystems the kernel has loaded; on a runner where nothing mounted an
+# overlay yet, the module is not in it.
+sudo modprobe overlay
+
+# The routed network mode forwards packets from a veth pair to the uplink
+# and filters them with nftables. All of this goes away with the mode.
+if [ -d "$repo/internal/netpolicy" ]; then
+  sudo sysctl -q -w net.ipv4.ip_forward=1
+  # Docker on the runner sets the iptables FORWARD policy to DROP, which
+  # would drop forwarded packets that the mode's own nftables table accepts.
+  if command -v iptables > /dev/null; then
+    sudo iptables -P FORWARD ACCEPT
+  fi
+  nft --version || sudo apt-get install -y -qq nftables
+fi
