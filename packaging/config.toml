@@ -129,6 +129,27 @@ mode = "none"
 # Destinations a policy may list: "pypi.org", "files.pythonhosted.org:443",
 # "*.example.org:443". A registry that accepts uploads is a way out for
 # whatever a sandbox can read.
+#
+# Ceilings for three package registries, to copy with mode = "proxy". Read
+# the sentence under each before you do.
+#
+#   npm:
+#     allow = ["registry.npmjs.org:443"]
+#   This registry accepts uploads on the same name ("npm publish"). A
+#   registry that accepts uploads is a way out: anything a sandbox can read
+#   can be published from it by whoever holds, or plants, a token there.
+#
+#   PyPI:
+#     allow = ["pypi.org:443", "files.pythonhosted.org:443"]
+#   A registry that accepts uploads is a way out. PyPI takes them on
+#   another name, upload.pypi.org: leave that name out.
+#
+#   Go module proxy:
+#     allow = ["proxy.golang.org:443", "sum.golang.org:443"]
+#   The proxy accepts no upload, but a registry that accepts uploads is not
+#   the only way out: asked for a module it does not know, the proxy goes
+#   to that module's own server, so the path of a request reaches a server
+#   the sandbox chose.
 allow = []
 
 [ceiling.filesystem]

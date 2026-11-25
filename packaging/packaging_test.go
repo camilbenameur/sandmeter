@@ -207,6 +207,43 @@ func TestExamplesInCommentsAreValid(t *testing.T) {
 			t.Errorf("config.toml no longer shows the example %s that this test checks", example)
 		}
 	}
+	// The ceilings suggested for package registries: commented lines that
+	// become a list of destinations once the comment mark is removed.
+	var ceilings int
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "#"))
+		if !strings.HasPrefix(line, "allow = [") {
+			continue
+		}
+		var example struct {
+			Allow []string `toml:"allow"`
+		}
+		if _, err := toml.Decode(line, &example); err != nil {
+			t.Errorf("the commented example %q is not TOML: %v", line, err)
+			continue
+		}
+		if len(example.Allow) == 0 {
+			continue // the key itself, written out with its built-in value
+		}
+		ceilings++
+		for _, dest := range example.Allow {
+			if _, err := policy.ParseDest(dest); err != nil {
+				t.Errorf("the example destination %q: %v", dest, err)
+			}
+			// The name PyPI takes uploads on must never be suggested.
+			if strings.HasPrefix(dest, "upload.") {
+				t.Errorf("the example %q suggests a name that accepts uploads", dest)
+			}
+		}
+	}
+	if ceilings != 3 {
+		t.Errorf("config.toml shows %d example ceilings, want one each for npm, PyPI and the Go module proxy", ceilings)
+	}
+	// Every suggestion comes with the warning that makes it a decision.
+	flat := strings.Join(strings.Fields(strings.ReplaceAll(string(b), "#", " ")), " ")
+	if got := strings.Count(flat, "registry that accepts uploads is"); got < 4 {
+		t.Errorf("the sentence about registries that accept uploads appears %d times, want it at the key and under each of the three examples", got)
+	}
 }
 
 // unit reads a unit file into "Section.Key" -> values, ignoring comments.
