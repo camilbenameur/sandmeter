@@ -68,7 +68,7 @@ func readCPU(n Number) (amount, string) {
 	if err != nil || millis < 1 {
 		// Invariant: a limit that was written never rounds to zero, which
 		// the kernel interface would read as no limit at all.
-		return a, a.text + " is under 0.001, one thousandth of a core, the smallest value accepted"
+		return a, a.text + " is under 0.001, one thousandth of a core, the smallest value accepted (write \"unlimited\" for no limit, or leave the key out)"
 	}
 	a.n, a.valid = millis, true
 	return a, ""
