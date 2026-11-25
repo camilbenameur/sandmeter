@@ -47,6 +47,9 @@ func TestMain(m *testing.M) {
 	// host's for minutes nor make one wait.
 	private := filepath.Join(os.TempDir(), "sandmeter-testhost-selftest-"+strconv.Itoa(os.Getpid())+".lock")
 	lockPath = func() string { return private }
+	// A fixture changes only when a test changes it: nothing settles there,
+	// so the tests do not wait for it (TestADifferenceMaySettle does).
+	patience = 0
 	code := m.Run()
 	os.Remove(private)
 	os.Exit(code)
@@ -370,8 +373,38 @@ func fixture(t *testing.T) Scope {
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return Scope{Proc: proc, Sys: sys, NetnsDir: filepath.Join(root, "netns"), StateRoots: []string{state}, Self: 100}
+	return Scope{
+		Proc: proc, Sys: sys, Run: filepath.Join(root, "run"), NetnsDir: filepath.Join(root, "netns"),
+		StateRoots: []string{state},
+		// No runtime, unless a test installs one there.
+		Runsc: filepath.Join(root, "bin", "runsc"),
+		Self:  100,
+	}
 }
+
+// fakeRunsc installs, at the place the scope looks for the runtime, a
+// program that answers "list" with the lines of a file: runsc.ids beside it
+// for the default directory, <root>/ids for another.
+func fakeRunsc(t *testing.T, scope Scope) {
+	t.Helper()
+	script := `#!/bin/sh
+if [ "$1" = "--root" ]; then
+	[ "$3 $4" = "list -quiet" ] && exec cat "$2/ids"
+else
+	[ "$1 $2" = "list -quiet" ] && exec cat "$0.ids"
+fi
+exit 64
+`
+	if err := os.MkdirAll(filepath.Dir(scope.Runsc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(scope.Runsc, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// unixHeader is the first line of /proc/net/unix.
+const unixHeader = "Num       RefCount Protocol Flags    Type St Inode Path\n"
 
 func TestTakeReadsTheHost(t *testing.T) {
 	scope := fixture(t)
@@ -383,6 +416,9 @@ func TestTakeReadsTheHost(t *testing.T) {
 		t.Errorf("HostMounts = %q", s.HostMounts)
 	}
 	if len(s.Cgroups) != 0 || strings.Join(s.Links, "|") != "lo" || len(s.Netns) != 0 || len(s.State) != 0 {
+		t.Errorf("snapshot of a quiet host: %+v", s)
+	}
+	if len(s.Runtime) != 0 || len(s.Sockets) != 0 || len(s.Sandboxes) != 0 {
 		t.Errorf("snapshot of a quiet host: %+v", s)
 	}
 	// Only attached loop devices are listed.
@@ -420,6 +456,26 @@ func TestDiffNamesEveryLeftover(t *testing.T) {
 	write(t, scope.Proc, "203/stat", "203 (sandmeterd) S 1 203 203 0 -1")
 	write(t, scope.Proc, "204/stat", "204 (bash) S 1 204 204 0 -1")
 	write(t, state, "s1/owner", "")
+	// The socket directory with its socket, a second entry of sandmeter's
+	// under the runtime directory and one that is not.
+	write(t, scope.Run, "sandmeter/sandmeter.sock", "")
+	write(t, scope.Run, "sandmeter-egress.pid", "")
+	write(t, scope.Run, "docker.pid", "")
+	// A listening socket there, one whose file is gone, a connected one, a
+	// listening one elsewhere and an unbound one.
+	write(t, scope.Proc, "net/unix", unixHeader+
+		"0000000000000000: 00000002 00000000 00010000 0001 01 4242 "+scope.Run+"/sandmeter/sandmeter.sock\n"+
+		"0000000000000000: 00000002 00000000 00010000 0001 01 4243 "+scope.Run+"/sandmeter/old name.sock\n"+
+		"0000000000000000: 00000003 00000000 00000000 0001 03 4244 "+scope.Run+"/sandmeter/sandmeter.sock\n"+
+		"0000000000000000: 00000002 00000000 00010000 0001 01 4245 "+scope.Run+"/docker.sock\n"+
+		"0000000000000000: 00000003 00000000 00000000 0001 03 4246\n")
+	// A runtime that still knows two sandboxes, one of them in a directory
+	// of its own.
+	fakeRunsc(t, scope)
+	write(t, filepath.Dir(scope.Runsc), "runsc.ids", "0123abcd\n")
+	runscRoot := filepath.Join(state, "runsc")
+	write(t, runscRoot, "ids", "4567ef01\n")
+	scope.RunscRoots = []string{runscRoot, filepath.Join(state, "never-created")}
 
 	diff := before.Diff(Take(scope))
 	want := []string{
@@ -435,10 +491,18 @@ func TestDiffNamesEveryLeftover(t *testing.T) {
 		"+ process: runsc-sandbox (pid 201, named sandmeter* or runsc*)",
 		"+ process: sandmeterd (pid 203, named sandmeter* or runsc*)",
 		"+ state entry: " + state + "/s1",
+		"+ state entry: " + state + "/runsc",
+		"+ runtime entry: " + scope.Run + "/sandmeter",
+		"+ runtime entry: " + scope.Run + "/sandmeter/sandmeter.sock",
+		"+ runtime entry: " + scope.Run + "/sandmeter-egress.pid",
+		"+ listening socket: " + scope.Run + "/sandmeter/sandmeter.sock",
+		"+ listening socket: " + scope.Run + "/sandmeter/old name.sock",
+		"+ runsc sandbox: 0123abcd (default directory)",
+		"+ runsc sandbox: 4567ef01 (" + runscRoot + ")",
 	}
 	// Kinds come in a fixed order, mounts first; within a kind the lines are
 	// sorted, and where the temporary directory sorts depends on the machine.
-	if len(diff) == 0 || !strings.HasPrefix(diff[0], "+ mount: ") || !strings.HasPrefix(diff[len(diff)-1], "+ state entry: ") {
+	if len(diff) == 0 || !strings.HasPrefix(diff[0], "+ mount: ") || !strings.HasPrefix(diff[len(diff)-1], "+ runsc sandbox: ") {
 		t.Errorf("the kinds are out of order: %v", diff)
 	}
 	sort.Strings(diff)
@@ -512,6 +576,195 @@ func TestAssertClean(t *testing.T) {
 	}
 }
 
+// TestARuntimeThatCannotAnswer: a runtime that fails to list is recorded,
+// as an error that is no difference while it stays the same and is one when
+// it appears.
+func TestARuntimeThatCannotAnswer(t *testing.T) {
+	scope := fixture(t)
+	before := Take(scope)
+	fakeRunsc(t, scope) // and no file of ids: the listing fails
+	after := Take(scope)
+	if len(after.Sandboxes) != 1 || !strings.HasPrefix(after.Sandboxes[0], "! runsc list (default directory): ") {
+		t.Fatalf("Sandboxes = %q", after.Sandboxes)
+	}
+	if diff := strings.Join(before.Diff(after), "\n"); !strings.Contains(diff, "+ runsc sandbox: ! runsc list") {
+		t.Errorf("Diff = %s", diff)
+	}
+	if diff := after.Diff(Take(scope)); len(diff) != 0 {
+		t.Errorf("a constant error is reported as a change: %v", diff)
+	}
+}
+
+// leftovers are the kinds of things a root test can leave on a host, each
+// with what creates it in a fixture and how the comparison names it.
+var leftovers = []struct {
+	name  string
+	leave func(t *testing.T, scope Scope)
+	want  string
+}{
+	{"a mount line", func(t *testing.T, scope Scope) {
+		write(t, scope.Proc, "self/mountinfo", mountinfo+"90 28 0:60 / /var/lib/sandmeter/state/s1/root rw - overlay overlay rw\n")
+	}, "+ mount: /var/lib/sandmeter/state/s1/root overlay overlay"},
+	{"a cgroup child", func(t *testing.T, scope Scope) {
+		write(t, scope.Sys, "fs/cgroup/sandmeter/s1/cgroup.procs", "")
+	}, "+ cgroup: sandmeter/s1"},
+	{"a cgroup under the unit of the service", func(t *testing.T, scope Scope) {
+		write(t, scope.Sys, "fs/cgroup/sandmeter.slice/sandmeter.service/s1/cgroup.procs", "")
+	}, "+ cgroup: sandmeter.slice/sandmeter.service/s1"},
+	{"a link", func(t *testing.T, scope Scope) {
+		write(t, scope.Sys, "class/net/veth-sm0/mtu", "1500")
+	}, "+ network link: veth-sm0"},
+	{"a state directory", func(t *testing.T, scope Scope) {
+		write(t, scope.StateRoots[0], "s1/owner", "")
+	}, "+ state entry: "},
+	{"a process", func(t *testing.T, scope Scope) {
+		write(t, scope.Proc, "777/stat", "777 (sandmeterd) S 1 777 777 0 -1")
+	}, "+ process: sandmeterd (pid 777, named sandmeter* or runsc*)"},
+	{"a socket directory", func(t *testing.T, scope Scope) {
+		write(t, scope.Run, "sandmeter/sandmeter.sock", "")
+	}, "+ runtime entry: "},
+}
+
+// TestMainFailsAPassingRunThatLeftSomething is the reason Main compares the
+// host: every test passed, and the run is still a failure.
+func TestMainFailsAPassingRunThatLeftSomething(t *testing.T) {
+	someTestRan := func() int64 { return 1 }
+	for _, tc := range leftovers {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := fixture(t)
+			var stderr strings.Builder
+			code := mainRun{
+				run:     func() int { tc.leave(t, scope); return 0 },
+				passed:  someTestRan,
+				compare: true,
+				scope:   scope,
+				stderr:  &stderr,
+			}.do()
+			if code == 0 {
+				t.Errorf("status 0 for a run that left %s", tc.name)
+			}
+			if out := stderr.String(); !strings.Contains(out, "did not leave the host as they found it") || !strings.Contains(out, tc.want) {
+				t.Errorf("stderr = %q, want it to name %q", out, tc.want)
+			}
+		})
+	}
+}
+
+func TestMainStatus(t *testing.T) {
+	leak := leftovers[0].leave
+	for _, tc := range []struct {
+		name    string
+		code    int
+		leaks   bool
+		compare bool
+		env     string
+		passed  int64
+		want    int
+		message string
+	}{
+		{name: "a clean passing run", compare: true, passed: 1, want: 0},
+		{name: "a clean failing run keeps its status", code: 2, compare: true, passed: 1, want: 2},
+		{name: "a leaking failing run keeps its status and says both", code: 2, leaks: true, compare: true, passed: 1, want: 2, message: "did not leave the host"},
+		{name: "a run that is not compared", leaks: true, passed: 1, want: 0},
+		{name: "nothing ran where something was required", compare: true, env: "root", want: 1, message: "nothing was verified"},
+		{name: "nothing ran and something was left", leaks: true, compare: true, env: "all", want: 1, message: "did not leave the host"},
+	} {
+		scope := fixture(t)
+		var stderr strings.Builder
+		got := mainRun{
+			run: func() int {
+				if tc.leaks {
+					leak(t, scope)
+				}
+				return tc.code
+			},
+			requireEnv: tc.env,
+			passed:     func() int64 { return tc.passed },
+			compare:    tc.compare,
+			scope:      scope,
+			stderr:     &stderr,
+		}.do()
+		if got != tc.want {
+			t.Errorf("%s: status %d, want %d", tc.name, got, tc.want)
+		}
+		if (tc.message == "") != (stderr.Len() == 0) || !strings.Contains(stderr.String(), tc.message) {
+			t.Errorf("%s: stderr %q, want %q", tc.name, stderr.String(), tc.message)
+		}
+	}
+}
+
+// TestMainHoldsTheHostForTheWholeRun: a root test binary keeps the lock
+// from before its first test to after the comparison, and its tests join
+// that hold instead of waiting for it.
+func TestMainHoldsTheHostForTheWholeRun(t *testing.T) {
+	scope := fixture(t)
+	taken := make(chan func(), 1)
+	code := mainRun{
+		run: func() int {
+			inner := &recorder{}
+			AssertClean(inner, scope)
+			inner.finish()
+			go func() {
+				// Another test binary: a lock of its own on the same file.
+				u, err := lockHost(lockPath())
+				if err != nil {
+					t.Error(err)
+				}
+				taken <- u
+			}()
+			select {
+			case <-taken:
+				t.Error("the host lock is free while the tests of a root binary run")
+			case <-time.After(100 * time.Millisecond):
+			}
+			return 0
+		},
+		passed:  func() int64 { return 1 },
+		compare: true,
+		scope:   scope,
+		stderr:  io.Discard,
+	}.do()
+	if code != 0 {
+		t.Errorf("status %d", code)
+	}
+	select {
+	case u := <-taken:
+		u()
+	case <-time.After(5 * time.Second):
+		t.Fatal("Main did not give the host lock back")
+	}
+}
+
+// TestADifferenceMaySettle: what the kernel is still tearing down when the
+// tests return is not a leak, and what stays is.
+func TestADifferenceMaySettle(t *testing.T) {
+	scope := fixture(t)
+	before := Take(scope)
+	write(t, scope.Sys, "fs/cgroup/sandmeter/dying/cgroup.procs", "")
+	write(t, scope.Sys, "fs/cgroup/sandmeter/staying/cgroup.procs", "")
+	if diff := before.settled(scope, 0); len(diff) != 2 {
+		t.Fatalf("without patience: %v", diff)
+	}
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		os.RemoveAll(filepath.Join(scope.Sys, "fs/cgroup/sandmeter/dying"))
+	}()
+	start := time.Now()
+	diff := before.settled(scope, time.Second)
+	if len(diff) != 1 || diff[0] != "+ cgroup: sandmeter/staying" {
+		t.Errorf("after the wait: %v", diff)
+	}
+	if time.Since(start) < time.Second {
+		t.Errorf("a difference that stays was reported after %v, before the time was up", time.Since(start))
+	}
+	// A host that is clean is not waited for.
+	os.RemoveAll(filepath.Join(scope.Sys, "fs/cgroup/sandmeter/staying"))
+	start = time.Now()
+	if diff := before.settled(scope, 5*time.Second); len(diff) != 0 || time.Since(start) > 2*time.Second {
+		t.Errorf("a clean host: %v after %v", diff, time.Since(start))
+	}
+}
+
 // TestTakeOnThisHost reads the real machine, which this package only ever
 // reads: two snapshots in a row agree on the kinds of state that nothing
 // changes during a unit test run.
@@ -527,6 +780,13 @@ func TestTakeOnThisHost(t *testing.T) {
 	}
 	if strings.Join(a.Mounts, "\n") != strings.Join(b.Mounts, "\n") || strings.Join(a.Links, "\n") != strings.Join(b.Links, "\n") {
 		t.Log("the mounts or links of this host changed between two snapshots")
+	}
+	// The table of Unix sockets of a real kernel is understood: the listing
+	// is not an error line.
+	for _, line := range a.Sockets {
+		if strings.HasPrefix(line, "! ") {
+			t.Errorf("the Unix sockets of this host were not read: %s", line)
+		}
 	}
 }
 

@@ -16,15 +16,21 @@
 // Did the test leave the host as it found it? A sandbox that leaks a mount,
 // a cgroup or a process passes every assertion about its own result.
 // AssertClean compares the host before and after a test: mounts, cgroups,
-// network links and namespaces, loop devices, processes and state
-// directories.
+// network links and namespaces, loop devices, processes, state directories,
+// what lies under /run, listening sockets and the sandboxes of the runtime.
+// Main does the same around a whole test binary that runs as root, and the
+// command in cmd/hoststate around the steps of a shell script: one
+// definition of "clean" for all three.
 //
 // The package reads the host and changes nothing on it, with one exception:
-// AssertClean keeps an empty lock file in the temporary directory, so that
-// two tests never compare the host at the same time.
+// a comparison keeps an empty lock file in the temporary directory, so that
+// two test binaries never compare the host at the same time. Where the
+// gVisor runtime is installed a snapshot runs "runsc list", which only
+// reads.
 package testhost
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -38,6 +44,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // EnvRequire names the environment variable that lists, separated by
@@ -251,12 +258,7 @@ func (h host) has(p string, required map[string]bool) (ok bool, why string) {
 		}
 		return false, "the kernel does not list the overlay filesystem"
 	case Runsc:
-		for _, path := range []string{"/usr/local/bin/runsc", "/usr/bin/runsc"} {
-			if h.exists(path) {
-				return true, ""
-			}
-		}
-		if _, err := h.lookPath("runsc"); err == nil {
+		if findRunsc(h) != "" {
 			return true, ""
 		}
 		return false, "runsc is not installed"
@@ -334,16 +336,73 @@ func (h host) has(p string, required map[string]bool) (ok bool, why string) {
 
 // Main is for TestMain: os.Exit(testhost.Main(m)) in place of
 // os.Exit(m.Run()). It runs the tests and returns their exit status, with
-// one addition: when SANDMETER_REQUIRE is set and no test got past Require,
-// the status is a failure. That is the case of a filter that matches
-// nothing and of a package whose every test skipped, on a runner that was
-// told what it must be able to run: a run that verified nothing is not a
-// success.
+// two additions.
+//
+// When SANDMETER_REQUIRE is set and no test got past Require, the status is
+// a failure. That is the case of a filter that matches nothing and of a
+// package whose every test skipped, on a runner that was told what it must
+// be able to run: a run that verified nothing is not a success.
+//
+// When the test process is root, the host is read before the first test and
+// compared after the last, as AssertClean does around one test, and a
+// difference is a failure even when every test passed. Root is the case in
+// which a test can leave a mount, a cgroup or a link behind; a run without
+// root is not compared, because the tests of other packages run beside it
+// and their processes would be taken for its leftovers. The scope is the
+// default one, extended by the scopes given. The binary holds the lock on
+// the host for the whole run, so root test binaries take turns.
 //
 // A TestMain that hands control to a hidden entry point does so before it
-// calls Main.
-func Main(m *testing.M) int {
-	return finish(m.Run(), os.Getenv(EnvRequire), passed.Load(), os.Stderr)
+// calls Main, and removes nothing of its own after Main returned: what it
+// would remove then was a difference.
+func Main(m *testing.M, more ...Scope) int {
+	return mainRun{
+		run:        m.Run,
+		requireEnv: os.Getenv(EnvRequire),
+		passed:     passed.Load,
+		compare:    os.Geteuid() == 0,
+		scope:      merge(more),
+		stderr:     os.Stderr,
+	}.do()
+}
+
+// mainRun is one call of Main, with everything it asks the machine. The
+// tests of this package replace it.
+type mainRun struct {
+	run        func() int
+	requireEnv string
+	passed     func() int64
+	// compare says whether the host is compared around the run.
+	compare bool
+	scope   Scope
+	stderr  io.Writer
+}
+
+func (r mainRun) do() int {
+	var before Snapshot
+	if r.compare {
+		unlock, err := holdHost()
+		if err != nil {
+			fmt.Fprintf(r.stderr, "testhost: the host cannot be compared alone: %v\n", err)
+			return 1
+		}
+		defer unlock()
+		before = Take(r.scope)
+	}
+	code := finish(r.run(), r.requireEnv, r.passed(), r.stderr)
+	if !r.compare {
+		return code
+	}
+	// The invariant of every root test run: the status is a success only if
+	// the host is as the run found it. It is enforced here, after the last
+	// test and its clean-ups, where no test can forget it.
+	if diff := before.settled(r.scope, patience); len(diff) > 0 {
+		fmt.Fprintf(r.stderr, "testhost: the tests did not leave the host as they found it:\n%s\n", strings.Join(diff, "\n"))
+		if code == 0 {
+			code = 1
+		}
+	}
+	return code
 }
 
 func finish(code int, requireEnv string, passed int64, stderr io.Writer) int {
@@ -365,23 +424,39 @@ func finish(code int, requireEnv string, passed int64, stderr io.Writer) int {
 // default; the tests of this package point the roots at fixtures.
 type Scope struct {
 	// Proc and Sys are the roots of procfs and sysfs: "/proc" and "/sys".
-	Proc, Sys string
+	Proc string `json:"proc"`
+	Sys  string `json:"sys"`
+	// Run is the runtime directory: "/run".
+	Run string `json:"run"`
 	// NetnsDir is where named network namespaces are bound: "/run/netns".
-	NetnsDir string
+	NetnsDir string `json:"netns_dir"`
 	// CgroupParents lists the cgroups, as paths below the cgroup root, whose
-	// descendants a snapshot lists. Default: "sandmeter".
-	CgroupParents []string
+	// descendants a snapshot lists. Default: "sandmeter", the parent the
+	// backends create, and "sandmeter.slice", where systemd puts the service.
+	CgroupParents []string `json:"cgroup_parents"`
 	// StateRoots lists directories whose entries a snapshot lists: the state
 	// directory a test gave to what it tests. No default.
-	StateRoots []string
+	StateRoots []string `json:"state_roots"`
 	// Binaries lists the paths of executables, besides the test's own, whose
 	// processes a snapshot lists: the sandmeterd a test installed and
 	// started, the runsc it was given. No default.
-	Binaries []string
+	Binaries []string `json:"binaries"`
+	// Runsc is the path of the gVisor runtime that is asked for its
+	// sandboxes. Default: where the prerequisite Runsc finds it. A path that
+	// does not exist asks nothing.
+	Runsc string `json:"runsc"`
+	// RunscRoots lists the directories, besides the runtime's default one,
+	// in which the runtime was told to keep its sandboxes (its --root
+	// option). No default.
+	RunscRoots []string `json:"runsc_roots"`
 	// Self is the pid of the process the snapshot is taken for; it and its
 	// ancestors are not listed among the processes. Default: this process.
-	Self int
+	Self int `json:"-"`
 }
+
+// defaultCgroupParents are the cgroups whose descendants every snapshot
+// lists.
+var defaultCgroupParents = []string{"sandmeter", "sandmeter.slice"}
 
 func (s Scope) withDefaults() Scope {
 	if s.Proc == "" {
@@ -390,16 +465,53 @@ func (s Scope) withDefaults() Scope {
 	if s.Sys == "" {
 		s.Sys = "/sys"
 	}
+	if s.Run == "" {
+		s.Run = "/run"
+	}
 	if s.NetnsDir == "" {
 		s.NetnsDir = "/run/netns"
 	}
 	if s.CgroupParents == nil {
-		s.CgroupParents = []string{"sandmeter"}
+		s.CgroupParents = append([]string(nil), defaultCgroupParents...)
+	}
+	if s.Runsc == "" {
+		s.Runsc = findRunsc(realHost)
 	}
 	if s.Self == 0 {
 		s.Self = os.Getpid()
 	}
 	return s
+}
+
+// merge returns the default scope extended by the scopes given: a root that
+// is set replaces the default, a list is appended to it.
+func merge(more []Scope) Scope {
+	scope := Scope{}.withDefaults()
+	for _, m := range more {
+		if m.Proc != "" {
+			scope.Proc = m.Proc
+		}
+		if m.Sys != "" {
+			scope.Sys = m.Sys
+		}
+		if m.Run != "" {
+			scope.Run = m.Run
+		}
+		if m.NetnsDir != "" {
+			scope.NetnsDir = m.NetnsDir
+		}
+		if m.Runsc != "" {
+			scope.Runsc = m.Runsc
+		}
+		if m.Self != 0 {
+			scope.Self = m.Self
+		}
+		scope.CgroupParents = append(scope.CgroupParents, m.CgroupParents...)
+		scope.StateRoots = append(scope.StateRoots, m.StateRoots...)
+		scope.Binaries = append(scope.Binaries, m.Binaries...)
+		scope.RunscRoots = append(scope.RunscRoots, m.RunscRoots...)
+	}
+	return scope
 }
 
 // Snapshot is the state of the host that a sandbox can leave something in.
@@ -411,14 +523,16 @@ type Snapshot struct {
 	// Mounts holds one line per mount of this process's mount namespace:
 	// mount point, filesystem type and source. HostMounts holds the same for
 	// the mount namespace of process 1.
-	Mounts, HostMounts []string
+	Mounts     []string `json:"mounts"`
+	HostMounts []string `json:"host_mounts"`
 	// Cgroups holds the descendants of the cgroup parents of the scope.
-	Cgroups []string
+	Cgroups []string `json:"cgroups"`
 	// Links holds the network interfaces of this process's network
 	// namespace, and Netns the named network namespaces.
-	Links, Netns []string
+	Links []string `json:"links"`
+	Netns []string `json:"netns"`
 	// Loops holds the loop devices that have a backing file, with it.
-	Loops []string
+	Loops []string `json:"loops"`
 	// Processes holds the processes, other than this one and its ancestors,
 	// that a test may have started and should have reaped. A process is
 	// listed when it executes the same file as this process, or one of the
@@ -432,9 +546,22 @@ type Snapshot struct {
 	// and the kernel names such a process "exe" whatever the binary is
 	// called: no rule on names can see it, and once its parent is gone no
 	// rule on parents can either.
-	Processes []string
+	Processes []string `json:"processes"`
 	// State holds the entries of the state roots of the scope.
-	State []string
+	State []string `json:"state"`
+	// Runtime holds the entries of the runtime directory whose name begins
+	// with "sandmeter", and what each of them holds: the socket directory
+	// is the only thing an installation keeps there.
+	Runtime []string `json:"runtime"`
+	// Sockets holds the Unix sockets that listen on a path under the
+	// "sandmeter" entries of the runtime directory. A socket whose file was
+	// unlinked while a process still listens on it shows here and not in
+	// Runtime.
+	Sockets []string `json:"sockets"`
+	// Sandboxes holds what "runsc list" prints, for the default directory of
+	// the runtime and for each of the scope's: the sandboxes gVisor still
+	// knows, running or not.
+	Sandboxes []string `json:"sandboxes"`
 }
 
 // Take reads the host. It never fails: what cannot be read is recorded in
@@ -450,6 +577,9 @@ func Take(scope Scope) Snapshot {
 		Loops:      loops(scope.Sys + "/block"),
 		Processes:  processes(scope),
 		State:      state(scope.StateRoots),
+		Runtime:    runtimeEntries(scope.Run),
+		Sockets:    sockets(scope),
+		Sandboxes:  sandboxes(scope),
 	}
 }
 
@@ -684,6 +814,140 @@ func state(roots []string) []string {
 	return out
 }
 
+// runtimeEntries lists the entries of the runtime directory that are
+// sandmeter's by their name, each with what it holds.
+func runtimeEntries(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return unreadable(dir, err)
+	}
+	var out []string
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), "sandmeter") {
+			continue
+		}
+		path := dir + "/" + e.Name()
+		out = append(out, path)
+		if !e.IsDir() {
+			continue
+		}
+		inside, err := os.ReadDir(path)
+		if err != nil {
+			out = append(out, "! "+path+": "+err.Error())
+			continue
+		}
+		for _, i := range inside {
+			out = append(out, path+"/"+i.Name())
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// acceptConn is the flag the kernel sets on a socket that listens
+// (__SO_ACCEPTCON), as /proc/net/unix prints it.
+const acceptConn = 0x10000
+
+// sockets lists the listening Unix sockets bound under the sandmeter
+// entries of the runtime directory.
+func sockets(scope Scope) []string {
+	b, err := os.ReadFile(scope.Proc + "/net/unix")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return unreadable("unix sockets", err)
+	}
+	prefixes := []string{scope.Run + "/sandmeter"}
+	if scope.Run == "/run" {
+		// The same directory under its older name.
+		prefixes = append(prefixes, "/var/run/sandmeter")
+	}
+	var out []string
+	for _, line := range strings.Split(string(b), "\n") {
+		// "Num RefCount Protocol Flags Type St Inode Path": a socket that is
+		// not bound has no path, and a path may hold spaces, so it is
+		// whatever follows the seventh field.
+		f := strings.Fields(line)
+		if len(f) < 8 {
+			continue
+		}
+		flags, err := strconv.ParseUint(f[3], 16, 32)
+		if err != nil || flags&acceptConn == 0 {
+			continue
+		}
+		rest := line
+		for _, field := range f[:7] {
+			rest = strings.TrimLeft(rest, " ")[len(field):]
+		}
+		path := strings.TrimPrefix(rest, " ")
+		for _, p := range prefixes {
+			if strings.HasPrefix(path, p) {
+				out = append(out, path)
+				break
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// findRunsc returns the path of the gVisor runtime, "" when it is not
+// installed.
+func findRunsc(h host) string {
+	for _, path := range []string{"/usr/local/bin/runsc", "/usr/bin/runsc"} {
+		if h.exists(path) {
+			return path
+		}
+	}
+	if path, err := h.lookPath("runsc"); err == nil {
+		return path
+	}
+	return ""
+}
+
+// runscListTimeout bounds one "runsc list": it reads a directory, so a
+// runtime that has not answered by then is recorded as unreadable.
+const runscListTimeout = 20 * time.Second
+
+// sandboxes asks the gVisor runtime, where there is one, for the sandboxes
+// it knows.
+func sandboxes(scope Scope) []string {
+	if scope.Runsc == "" {
+		return nil
+	}
+	if _, err := os.Stat(scope.Runsc); err != nil {
+		return nil
+	}
+	var out []string
+	for _, root := range append([]string{""}, scope.RunscRoots...) {
+		args, where := []string{"list", "-quiet"}, "default directory"
+		if root != "" {
+			if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+				continue // nothing is kept there
+			}
+			args, where = append([]string{"--root", root}, args...), root
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), runscListTimeout)
+		b, err := exec.CommandContext(ctx, scope.Runsc, args...).Output()
+		cancel()
+		if err != nil {
+			// Without root the runtime cannot read its directory: the same
+			// line before and after, so not a difference.
+			out = append(out, "! runsc list ("+where+"): "+err.Error())
+			continue
+		}
+		for _, id := range strings.Fields(string(b)) {
+			out = append(out, id+" ("+where+")")
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // Diff returns what differs between a snapshot taken before and one taken
 // after, one line per difference: "+ kind: line" for something that is
 // there now and was not, "- kind: line" for something that is gone. An
@@ -702,6 +966,9 @@ func (before Snapshot) Diff(after Snapshot) []string {
 		{"loop device", before.Loops, after.Loops},
 		{"process", before.Processes, after.Processes},
 		{"state entry", before.State, after.State},
+		{"runtime entry", before.Runtime, after.Runtime},
+		{"listening socket", before.Sockets, after.Sockets},
+		{"runsc sandbox", before.Sandboxes, after.Sandboxes},
 	} {
 		// The lists are compared as multisets: the same mount point can be
 		// mounted twice.
@@ -727,6 +994,26 @@ func (before Snapshot) Diff(after Snapshot) []string {
 		}
 	}
 	return out
+}
+
+// patience is how long a comparison waits for a difference to go away by
+// itself. The kernel finishes some of what a test ended after the test
+// returned: a killed process leaves the process table, an emptied cgroup is
+// removed, a lazy unmount completes. Something that is gone within this
+// time was a teardown still running; something that stays is a leak.
+var patience = 2 * time.Second
+
+// settled compares the host with the snapshot until they agree or the time
+// is up, and returns the last difference.
+func (before Snapshot) settled(scope Scope, wait time.Duration) []string {
+	deadline := time.Now().Add(wait)
+	for {
+		diff := before.Diff(Take(scope))
+		if len(diff) == 0 || !time.Now().Before(deadline) {
+			return diff
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // AssertClean takes a snapshot of the host now and another when the test
@@ -757,24 +1044,7 @@ func (before Snapshot) Diff(after Snapshot) []string {
 // and on a host that runs nothing else of sandmeter.
 func AssertClean(t TB, more ...Scope) {
 	t.Helper()
-	scope := Scope{}.withDefaults()
-	for _, m := range more {
-		if m.Proc != "" {
-			scope.Proc = m.Proc
-		}
-		if m.Sys != "" {
-			scope.Sys = m.Sys
-		}
-		if m.NetnsDir != "" {
-			scope.NetnsDir = m.NetnsDir
-		}
-		if m.Self != 0 {
-			scope.Self = m.Self
-		}
-		scope.CgroupParents = append(scope.CgroupParents, m.CgroupParents...)
-		scope.StateRoots = append(scope.StateRoots, m.StateRoots...)
-		scope.Binaries = append(scope.Binaries, m.Binaries...)
-	}
+	scope := merge(more)
 	unlock, err := holdHost()
 	if err != nil {
 		t.Fatalf("testhost: the host cannot be compared alone: %v", err)
@@ -785,7 +1055,7 @@ func AssertClean(t TB, more ...Scope) {
 	before := Take(scope)
 	t.Cleanup(func() {
 		t.Helper()
-		if diff := before.Diff(Take(scope)); len(diff) > 0 {
+		if diff := before.settled(scope, patience); len(diff) > 0 {
 			t.Errorf("the test did not leave the host as it found it:\n%s", strings.Join(diff, "\n"))
 		}
 	})
