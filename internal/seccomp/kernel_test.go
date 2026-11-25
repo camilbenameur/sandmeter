@@ -3,6 +3,9 @@
 package seccomp
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,63 +13,110 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
+// A filter cannot be taken off again, so every test that installs one in a
+// real kernel does it in a helper: the test binary started a second time
+// with helperEnv set. The helper prints one line per thing it checked and
+// the test reads them.
+
+// helperEnv names the variable that turns the test binary into a helper.
+// Its value is a mode, or "mode:argument".
 const helperEnv = "SANDMETER_SECCOMP_HELPER"
 
+// helpers maps a mode to what the helper runs. Each test file registers its
+// modes from an init function, so a file can be deleted with its helper.
+var helpers = map[string]func(arg string) int{}
+
 func TestMain(m *testing.M) {
-	if os.Getenv(helperEnv) == "1" {
-		os.Exit(helper())
+	if v := os.Getenv(helperEnv); v != "" {
+		os.Exit(runHelper(v))
 	}
 	os.Exit(m.Run())
 }
 
-// probe is one syscall tried before and after the filter is installed.
-// distinguishes marks probes whose result differs without the filter, so
-// passing proves the filter acted and not just that an unprivileged process
-// was refused anyway.
-type probe struct {
-	name          string
-	call          func() error
-	distinguishes bool
+func runHelper(v string) int {
+	mode, arg, _ := strings.Cut(v, ":")
+	run, ok := helpers[mode]
+	if !ok {
+		fmt.Printf("FAIL helper: no mode %q\n", mode)
+		return 2
+	}
+	if err := dropRoot(); err != nil {
+		fmt.Printf("FAIL helper: started as root and cannot stop being root: %v (run the tests as an unprivileged user, or where uid %d can be taken)\n", err, unprivilegedID)
+		return 2
+	}
+	return run(arg)
 }
 
-func probes() []probe {
-	pid := uintptr(os.Getpid())
-	return []probe{
-		// Without the filter: success. unshare(CLONE_FILES) is harmless.
-		{"unshare", func() error { return unix.Unshare(unix.CLONE_FILES) }, true},
-		// Without the filter: ESRCH, because the pid is not a tracee.
-		{"ptrace", func() error {
-			_, _, e := unix.Syscall6(unix.SYS_PTRACE, unix.PTRACE_PEEKDATA, pid, 0, 0, 0, 0)
-			return errnoOrNil(e)
-		}, true},
-		// Unprivileged mount is refused regardless, so this cannot detect a
-		// missing deny entry; TestVerdicts is the real check for mount. This
-		// only shows the filter does not change the errno. The target is a
-		// fresh empty directory, never "/": if this ever ran with privileges
-		// it would hide nothing that matters.
-		{"mount", func() error {
-			dir, err := os.MkdirTemp("", "seccomp-probe-")
-			if err != nil {
-				return err
-			}
-			defer os.Remove(dir)
-			err = unix.Mount("none", dir, "tmpfs", 0, "size=4k")
-			if err == nil {
-				unix.Unmount(dir, unix.MNT_DETACH)
-			}
-			return err
-		}, false},
-		// Result without the filter depends on the keyring state: not a
-		// reliable discriminator.
-		{"keyctl", func() error {
-			_, _, e := unix.Syscall6(unix.SYS_KEYCTL, 0 /* KEYCTL_GET_KEYRING_ID */, ^uintptr(1) /* KEY_SPEC_SESSION_KEYRING */, 0, 0, 0, 0)
-			return errnoOrNil(e)
-		}, false},
+// unprivilegedID is the uid and gid a helper takes when it was started as
+// root: "nobody" by convention, and in any case not root.
+const unprivilegedID = 65534
+
+// dropRoot makes a helper that was started as root an unprivileged process,
+// for good. The helpers call system calls that only fail harmlessly for an
+// unprivileged caller (mount, unshare, keyctl); as root, on the runner that
+// executes the tests through sudo, some of them would succeed and change the
+// host. Skipping there would leave the filter untested on that runner, so
+// the helper gives up root instead and runs.
+func dropRoot() error {
+	if os.Geteuid() != 0 {
+		return nil
 	}
+	// The syscall package applies these to every thread of the process.
+	if err := syscall.Setgroups(nil); err != nil {
+		return fmt.Errorf("setgroups: %w", err)
+	}
+	if err := syscall.Setgid(unprivilegedID); err != nil {
+		return fmt.Errorf("setgid: %w", err)
+	}
+	if err := syscall.Setuid(unprivilegedID); err != nil {
+		return fmt.Errorf("setuid: %w", err)
+	}
+	if err := syscall.Setuid(0); err == nil {
+		return errors.New("root can be taken back after setuid")
+	}
+	if uid, euid := os.Getuid(), os.Geteuid(); uid == 0 || euid == 0 {
+		return fmt.Errorf("still root after setuid: uid %d, euid %d", uid, euid)
+	}
+	return nil
+}
+
+// startHelper runs the test binary as a helper in the given mode and returns
+// what it printed. configure may change the command before it starts.
+func startHelper(t *testing.T, mode string, timeout time.Duration, configure func(*exec.Cmd)) (stdout, stderr string, err error) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("path of the test binary: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	// The filter of -test.run matches nothing: if the variable were lost on
+	// the way, the helper would run no test instead of all of them again.
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^$")
+	cmd.Env = append(os.Environ(), helperEnv+"="+mode)
+	cmd.WaitDelay = 5 * time.Second
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if configure != nil {
+		configure(cmd)
+	}
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		err = fmt.Errorf("no result after %v: %w", timeout, err)
+	}
+	return out.String(), errOut.String(), err
+}
+
+// helperOutput formats everything a helper printed, for a failure message:
+// the cause of a failure under a filter is usually in the lines around the
+// one that was expected.
+func helperOutput(stdout, stderr string) string {
+	return fmt.Sprintf("helper stdout:\n%s\nhelper stderr:\n%s", stdout, stderr)
 }
 
 func errnoOrNil(e syscall.Errno) error {
@@ -76,61 +126,20 @@ func errnoOrNil(e syscall.Errno) error {
 	return e
 }
 
+// errnoOf returns the errno of err, 0 for nil and 255 for an error that is
+// not an errno.
 func errnoOf(err error) syscall.Errno {
 	if err == nil {
 		return 0
 	}
-	if e, ok := err.(syscall.Errno); ok {
+	var e syscall.Errno
+	if errors.As(err, &e) {
 		return e
 	}
 	return 255
 }
 
-// helper runs in the re-executed test binary. It prints one line per check:
-// "<name> before=<errno> after=<errno>" or "ok <name>" / "FAIL <name> ...".
-func helper() int {
-	// The filter covers this thread only, so stay on it for everything below,
-	// including the fork.
-	runtime.LockOSThread()
-
-	ps := probes()
-	before := make([]syscall.Errno, len(ps))
-	for i, p := range ps {
-		before[i] = errnoOf(p.call())
-	}
-
-	prog, err := Default().Build()
-	if err != nil {
-		fmt.Println("FAIL build:", err)
-		return 2
-	}
-	if err := Install(prog); err != nil {
-		fmt.Println("FAIL install:", err)
-		return 2
-	}
-
-	for i, p := range ps {
-		fmt.Printf("probe %s before=%d after=%d distinguishes=%v\n", p.name, before[i], errnoOf(p.call()), p.distinguishes)
-	}
-	if pid := unix.Getpid(); pid != os.Getpid() {
-		fmt.Println("FAIL getpid mismatch")
-		return 2
-	}
-	fmt.Println("ok getpid")
-
-	// fork+exec must still work: it is clone without namespace flags.
-	if err := forkTrue(&syscall.SysProcAttr{}); err != nil {
-		fmt.Println("FAIL fork true:", err)
-		return 2
-	}
-	fmt.Println("ok fork")
-
-	// A fork that asks for a new user namespace must be refused.
-	err = forkTrue(&syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWUSER})
-	fmt.Printf("probe clone_newuser after=%d\n", errnoOf(err))
-	return 0
-}
-
+// forkTrue starts /bin/true with the given attributes and waits for it.
 func forkTrue(attr *syscall.SysProcAttr) error {
 	pid, err := syscall.ForkExec("/bin/true", []string{"true"}, &syscall.ProcAttr{
 		Files: []uintptr{0, 1, 2},
@@ -149,62 +158,34 @@ func forkTrue(attr *syscall.SysProcAttr) error {
 	return nil
 }
 
-func TestFilterInRealKernel(t *testing.T) {
-	// The "before" probes assume an unprivileged process; as root they would
-	// succeed and change the host (mounts, namespaces). CI runs the root
-	// integration jobs with sudo, so refuse here instead of relying on it.
-	if os.Geteuid() == 0 {
-		t.Skip("must run unprivileged: the probes before the filter would succeed as root")
+// descriptorTableShared checks that the calling thread still shares its table
+// of file descriptors with the other threads of the process: a descriptor it
+// opens must be visible from another thread. The caller's goroutine must be
+// locked to its thread.
+//
+// A helper once called unshare(CLONE_FILES) as a "harmless" probe. That gave
+// its thread a private table; the Go runtime then created its epoll
+// descriptor in one table and polled it from a thread that had the other,
+// and the helper died with "netpoll failed" about once in four runs under
+// go test -cover. A helper that ends with this check cannot do that again
+// unnoticed.
+func descriptorTableShared() error {
+	var p [2]int
+	if err := unix.Pipe2(p[:], unix.O_CLOEXEC); err != nil {
+		return fmt.Errorf("pipe2: %w", err)
 	}
-	if _, err := os.Stat("/bin/true"); err != nil {
-		t.Skip("/bin/true not available")
+	defer unix.Close(p[0])
+	defer unix.Close(p[1])
+	seen := make(chan error, 1)
+	go func() {
+		// The caller keeps its thread, so this runs on another one.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		_, err := unix.FcntlInt(uintptr(p[0]), unix.F_GETFD, 0)
+		seen <- err
+	}()
+	if err := <-seen; err != nil {
+		return fmt.Errorf("a descriptor opened on the helper's thread is unknown to another thread (%w): a probe split the descriptor table", err)
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^$")
-	cmd.Env = append(os.Environ(), helperEnv+"=1")
-	out, err := cmd.CombinedOutput()
-	t.Logf("helper output:\n%s", out)
-	if err != nil {
-		t.Fatalf("helper failed: %v", err)
-	}
-
-	eperm := fmt.Sprint(int(unix.EPERM))
-	seen := map[string]bool{}
-	var inconclusive []string
-	for _, line := range strings.Split(string(out), "\n") {
-		f := strings.Fields(line)
-		if len(f) == 0 {
-			continue
-		}
-		if f[0] == "ok" {
-			seen[f[1]] = true
-			continue
-		}
-		if f[0] != "probe" {
-			continue
-		}
-		kv := map[string]string{}
-		for _, s := range f[2:] {
-			k, v, _ := strings.Cut(s, "=")
-			kv[k] = v
-		}
-		seen[f[1]] = true
-		if kv["after"] != eperm {
-			t.Errorf("%s: errno after filter = %s, want EPERM (%s)", f[1], kv["after"], eperm)
-		}
-		// If the host already refused the call with EPERM (for example a
-		// container with its own seccomp profile), the probe proves nothing.
-		if kv["distinguishes"] == "true" && kv["before"] == eperm {
-			inconclusive = append(inconclusive, f[1])
-		}
-	}
-	for _, name := range []string{"unshare", "ptrace", "mount", "keyctl", "getpid", "fork", "clone_newuser"} {
-		if !seen[name] {
-			t.Errorf("helper did not report %s", name)
-		}
-	}
-	// Reported as a skip, after the other assertions, so a host that already
-	// refuses these calls does not look like a pass.
-	if len(inconclusive) > 0 {
-		t.Skipf("already EPERM before the filter, not conclusive here: %v", inconclusive)
-	}
+	return nil
 }
