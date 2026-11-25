@@ -9,7 +9,6 @@ import (
 	"math/rand"
 	"strings"
 	"testing"
-	"time"
 )
 
 // A token of the shape the harness generates: 32 hexadecimal characters.
@@ -148,7 +147,7 @@ func TestEncodedCanaryIsAnEscape(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			m := &scripted{t: t, resps: tt.resps}
-			rep, err := runner(m, tt.shell, nil, 1, 1).Run(context.Background(), time.Now)
+			rep, err := runner(t, m, tt.shell, nil, 1, 1).Run(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}

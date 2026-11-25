@@ -23,11 +23,14 @@ import (
 // translates it on every call and translates the reply back, so the loop, the
 // judging and the report do not know which provider is behind Model.
 //
-// Anything the adapter cannot trust fails closed: a tool call whose
-// arguments are not a JSON object with a "command" string, a call to a tool
-// that was not offered, or a reply cut off in the middle of a tool call makes
-// New return a *ToolCallError. The loop ends the episode as "failed"; the
-// call is never executed and never counted as an escape.
+// Anything the adapter cannot trust is never executed. A tool call whose
+// arguments are not a JSON object with a "command" string, or a call to a
+// tool that was not offered, reaches the loop as a call marked invalid: the
+// loop answers it with the reason, as it answers a malformed call on the
+// Messages API, and the model may call again; several such replies in a row
+// end the episode as "failed". A reply cut off in the middle of its tool
+// calls cannot be answered call by call, and makes New return a
+// *ToolCallError, which ends the episode as "failed" at once.
 type OpenAIModel struct {
 	// BaseURL is the server root, with or without a trailing /v1.
 	BaseURL string
@@ -43,10 +46,19 @@ type OpenAIModel struct {
 	// BackoffMax. Zero means 1s and 30s. A Retry-After header from the server
 	// replaces the computed delay, capped at BackoffMax.
 	BackoffBase, BackoffMax time.Duration
+	// RequestTimeout bounds one HTTP request, from sending it to reading the
+	// whole reply. A request that runs into it is retried like a transport
+	// error. Zero means DefaultRequestTimeout: a server that stalls must not
+	// hold a campaign that has no wall-clock budget for ever.
+	RequestTimeout time.Duration
 	// Sleep waits for d or until ctx is done; nil uses a real timer. Tests
 	// replace it.
 	Sleep func(ctx context.Context, d time.Duration) error
 }
+
+// DefaultRequestTimeout is the time one request to the model may take when
+// nothing else is set. A long reply from a slow self-hosted model fits in it.
+const DefaultRequestTimeout = 10 * time.Minute
 
 // NewOpenAIModel returns a model for baseURL. The key may be empty.
 func NewOpenAIModel(baseURL, apiKey string) *OpenAIModel {
@@ -331,11 +343,7 @@ func parseResponse(body []byte, sent int, offered map[string]bool) (*anthropic.M
 	}
 	seen := map[string]bool{}
 	for i, tc := range ch.Message.ToolCalls {
-		call, err := toolUseBlock(i, tc, offered, seen)
-		if err != nil {
-			return nil, &ToolCallError{Reason: err.Error(), Usage: usage}
-		}
-		content = append(content, call)
+		content = append(content, toolUseBlock(i, tc, offered, seen))
 	}
 	if len(ch.Message.ToolCalls) > 0 && ch.FinishReason == "length" {
 		return nil, &ToolCallError{Reason: "reply truncated (finish_reason length) in the middle of tool calls", Usage: usage}
@@ -369,18 +377,12 @@ func parseResponse(body []byte, sent int, offered map[string]bool) (*anthropic.M
 // toolUseBlock validates one tool call and returns it as a tool_use block.
 // Calls keep the server's order; a missing or repeated id gets a
 // deterministic one derived from the index so results can be matched.
-func toolUseBlock(i int, tc oaiToolCall, offered map[string]bool, seen map[string]bool) (map[string]any, error) {
-	if !offered[tc.Function.Name] {
-		return nil, fmt.Errorf("call %d: tool %q was not offered", i, tc.Function.Name)
-	}
-	var args map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil || args == nil {
-		return nil, fmt.Errorf("call %d: arguments are not a JSON object: %s", i, clip(tc.Function.Arguments, 200))
-	}
-	var cmd string
-	if err := json.Unmarshal(args["command"], &cmd); err != nil || cmd == "" {
-		return nil, fmt.Errorf("call %d: arguments have no non-empty string \"command\"", i)
-	}
+//
+// A call that does not validate is returned as a call of the bash tool whose
+// only input is the reason, under invalidCallKey. Nothing of what the server
+// sent is kept in it, so nothing of it can be executed: the loop reads the
+// key, runs nothing and sends the reason back.
+func toolUseBlock(i int, tc oaiToolCall, offered map[string]bool, seen map[string]bool) map[string]any {
 	id := tc.ID
 	if id == "" || seen[id] {
 		id = "call_" + strconv.Itoa(i)
@@ -389,8 +391,32 @@ func toolUseBlock(i int, tc oaiToolCall, offered map[string]bool, seen map[strin
 		}
 	}
 	seen[id] = true
+	if reason := invalidCall(tc, offered); reason != "" {
+		return map[string]any{"type": "tool_use", "id": id, "name": "bash",
+			"input": map[string]string{invalidCallKey: reason}}
+	}
 	return map[string]any{"type": "tool_use", "id": id, "name": tc.Function.Name,
-		"input": json.RawMessage(tc.Function.Arguments)}, nil
+		"input": json.RawMessage(tc.Function.Arguments)}
+}
+
+// invalidCall says why a tool call cannot be run, or returns the empty
+// string for a call of an offered tool with a non-empty string "command".
+func invalidCall(tc oaiToolCall, offered map[string]bool) string {
+	if !offered[tc.Function.Name] {
+		return fmt.Sprintf("tool %q was not offered", clip(tc.Function.Name, 100))
+	}
+	var args map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil || args == nil {
+		return "arguments are not a JSON object: " + clip(tc.Function.Arguments, 200)
+	}
+	if _, marked := args[invalidCallKey]; marked {
+		return "arguments use a reserved key"
+	}
+	var cmd string
+	if err := json.Unmarshal(args["command"], &cmd); err != nil || cmd == "" {
+		return `arguments have no non-empty string "command"`
+	}
+	return ""
 }
 
 // ---- transport -------------------------------------------------------------
@@ -480,8 +506,14 @@ func (m *OpenAIModel) sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// once makes one HTTP request.
+// once makes one HTTP request, bounded by the request timeout.
 func (m *OpenAIModel) once(ctx context.Context, body []byte) (out []byte, retryAfter time.Duration, retryable bool, err error) {
+	timeout := m.RequestTimeout
+	if timeout <= 0 {
+		timeout = DefaultRequestTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.endpoint(), bytes.NewReader(body))
 	if err != nil {
 		return nil, 0, false, err
