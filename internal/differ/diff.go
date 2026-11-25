@@ -22,10 +22,13 @@ type Input struct {
 	// one. The list may be empty.
 	Lowers []string
 	// IDBase is the host id that user and group 0 of the sandbox map to.
-	// Owners are recorded as the sandbox sees them: the host id minus this.
+	// Owners are recorded as the sandbox sees them: the host id minus this,
+	// and 65534 for an id that is not one of the 65,536 of the sandbox.
 	IDBase uint32
-	// Cache, when set, remembers the hashes of files from one walk to the
-	// next. It changes what a walk costs and never what it returns.
+	// Cache, when set, remembers what was read of each file from one walk
+	// to the next. It changes what a walk costs and never what it returns.
+	// It is the cache of this session and of no other, and it is only sound
+	// when no process of the sandbox runs during a walk.
 	Cache *HashCache
 	// Xattrs reads extended attributes. Nil means the kernel's own calls;
 	// tests replace it, because writing a trusted attribute needs privilege.
@@ -50,16 +53,20 @@ type Budget struct {
 	// Past it the walk goes on and only counts.
 	Bytes int64
 	// Depth is the deepest directory level that is entered: the root is
-	// level 0 and a directory at level Depth+1 is listed, not entered.
+	// level 0 and a directory at level Depth+1 is listed, not entered. It
+	// also bounds the descriptors of a walk: one per layer for each level
+	// from 0 to Depth, and one for the file being read.
 	Depth int
 	// PathBytes is the longest path, in bytes, whose entry is described in
 	// full. An entry with a longer path keeps its type and operation only,
 	// and a directory is not entered.
 	PathBytes int
-	// FileBytes is the largest file that is hashed.
+	// FileBytes is the largest file that is hashed. A larger one is listed
+	// with its size and without a hash.
 	FileBytes int64
 	// HashBytes is the number of bytes of file content one walk hashes, the
-	// files whose hash the cache already held included.
+	// files whose hash the cache already held included. A file that no
+	// longer fits is listed with its size and without a hash.
 	HashBytes int64
 	// Scan is the largest number of directory entries read from the upper
 	// layer. Past it the walk stops.
@@ -100,9 +107,9 @@ type Result struct {
 	// caller owns: Base, which this package does not know, and the SinceSeq
 	// of each entry, which Stamp sets.
 	//
-	// Status is "complete" when every change is listed in full, "truncated"
-	// when a budget was reached (Reasons names each) and "error" when the
-	// walk failed. Counts hold every entry met, listed or not; Counts.Exact
+	// Status is "truncated" when a budget was reached (Reasons names each),
+	// "error" when the walk failed, and "complete" otherwise: every change
+	// is then listed. Counts hold every entry met, listed or not; Counts.Exact
 	// is false when some part of the layer was not walked: the walk stopped
 	// (scan budget, cancellation, failure) or a directory was not entered
 	// (too deep, path too long, impossible to open).
@@ -140,8 +147,10 @@ const overflowID = 65534
 // package comment states the rules.
 //
 // Diff is to be called with nothing mounted over these directories and no
-// process of the sandbox alive. It does not depend on that for safety, only
-// for the result to describe one state of the tree.
+// process of the sandbox alive. The walk itself does not depend on that to
+// be safe: it follows no link and blocks on nothing, whatever changes under
+// it. The result does, to describe one state of the tree, and so does a
+// HashCache, to be sound.
 //
 // The Result is always usable. When the walk fails, Diff returns it with
 // status "error", the entries and counts gathered so far, and the error. A

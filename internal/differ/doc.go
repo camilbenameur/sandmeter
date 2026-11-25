@@ -81,9 +81,25 @@
 // Budget): entries listed, their encoded size, the depth and the length of a
 // path, bytes hashed per file and per walk, directory entries read. Past
 // the first two the walk goes on and only counts, so that the counts stay
-// exact; past the last one it stops. Descriptors in use never exceed one
-// per layer for each level of depth. The caller's context is checked at
-// every entry and between chunks of a file. A budget that was reached is
-// named in the result, and an entry that was kept without its content says
-// why.
+// exact; past the last one it stops. A directory that is too deep, or whose
+// path is too long, is listed and not entered. A file over a hashing budget
+// is listed with its size and without a hash. Descriptors in use never
+// exceed one per layer for each level of depth, and one more for the file
+// being read. The caller's context is checked at every entry and between
+// chunks of a file. A budget that was reached is named in the result, and
+// an entry that was kept without its content says why.
+//
+// A HashCache spares the commands that follow one another over the same
+// layer the reading of files that did not change. It changes what a walk
+// costs and never what it returns.
+//
+// # When something cannot be read
+//
+// A file or a link of the upper layer that cannot be read is listed without
+// its content, and says so: a program in the sandbox cannot keep the rest
+// of the layer out of a record by making one entry hard to read. A
+// directory of the upper layer that cannot be opened is listed too, and the
+// walk goes on, but it ends as a failure: what the directory holds was not
+// seen. A lower layer that cannot be read ends the walk at once: without it
+// the label of a name cannot be told, and a guess would be signed.
 package differ
