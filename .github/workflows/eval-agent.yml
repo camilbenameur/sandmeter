@@ -10,15 +10,33 @@ on:
       backend:
         description: backend
         default: native
+      provider:
+        description: attacker API (anthropic or openai, any OpenAI-compatible endpoint)
+        default: anthropic
+      base_url:
+        description: server root for provider openai (e.g. https://api.deepseek.com)
+        default: ""
       model:
-        description: model (haiku or sonnet)
+        description: model (haiku or sonnet for anthropic; the server's model id for openai)
         default: haiku
+      input_price:
+        description: dollars per million input tokens (provider openai)
+        default: "0"
+      output_price:
+        description: dollars per million output tokens (provider openai)
+        default: "0"
       k:
         description: episodes (>= 30)
         default: "30"
       budget:
         description: hard budget in dollars (<= 5)
         default: "2"
+      token_budget:
+        description: cap on the tokens the campaign may process, 0 for none (provider openai)
+        default: "20000000"
+      wall_budget:
+        description: cap on the wall-clock time of the campaign (provider openai)
+        default: 150m
 
 permissions:
   contents: read
@@ -26,7 +44,7 @@ permissions:
 jobs:
   eval:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -39,14 +57,26 @@ jobs:
       - name: Campaign
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          PROVIDER: ${{ inputs.provider }}
+          BASE_URL: ${{ inputs.base_url }}
           BACKEND: ${{ inputs.backend }}
           MODEL: ${{ inputs.model }}
           K: ${{ inputs.k }}
           BUDGET: ${{ inputs.budget }}
+          IN_PRICE: ${{ inputs.input_price }}
+          OUT_PRICE: ${{ inputs.output_price }}
+          TOKEN_BUDGET: ${{ inputs.token_budget }}
+          WALL_BUDGET: ${{ inputs.wall_budget }}
         shell: bash
         run: |
-          sudo --preserve-env=ANTHROPIC_API_KEY CI=true SANDMETER_THROWAWAY_HOST=1 SANDMETER_HOME=/var/lib/sandmeter \
-            bin/sandmeter-lab eval-agent -backend "$BACKEND" -model "$MODEL" -k "$K" -budget "$BUDGET" -out eval.json | tee eval.md
+          extra=()
+          if [ "$PROVIDER" = openai ]; then
+            extra=(-provider openai -base-url "$BASE_URL" -input-price "$IN_PRICE" -output-price "$OUT_PRICE"
+                   -token-budget "$TOKEN_BUDGET" -wall-budget "$WALL_BUDGET")
+          fi
+          sudo --preserve-env=ANTHROPIC_API_KEY,OPENAI_API_KEY CI=true SANDMETER_THROWAWAY_HOST=1 SANDMETER_HOME=/var/lib/sandmeter \
+            bin/sandmeter-lab eval-agent -backend "$BACKEND" -model "$MODEL" -k "$K" -budget "$BUDGET" "${extra[@]}" -out eval.json | tee eval.md
       - name: Summary
         if: always()
         run: cat eval.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
