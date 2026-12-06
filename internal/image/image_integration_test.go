@@ -228,7 +228,19 @@ func TestRootTheFetcherRunsUnderItsOwnId(t *testing.T) {
 	defer close(stall)
 	ref, stalled := serve(t, [][]byte{newLayer().add(tar.Header{Typeflag: tar.TypeReg, Name: "f", Mode: 0o644}, "x").bytes()}, stall)
 
-	s := &image.Store{Root: filepath.Join(t.TempDir(), "images"), IDShift: shift, Insecure: true}
+	// Every directory above the store can be entered by anybody, so that what
+	// keeps the fetcher's id out is the mode of the store and nothing above
+	// it. (t.TempDir makes directories that only root can enter, which would
+	// keep every id out whatever the store did.)
+	open, err := os.MkdirTemp("", "sandmeter-image-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(open) })
+	if err := os.Chmod(open, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := &image.Store{Root: filepath.Join(open, "images"), IDShift: shift, Insecure: true}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	errc := make(chan error, 1)
@@ -258,14 +270,37 @@ func TestRootTheFetcherRunsUnderItsOwnId(t *testing.T) {
 			t.Errorf("the fetcher has supplementary groups: %s", line)
 		}
 	}
-	// It cannot open the store: the same id runs a shell that tries.
-	cmd := exec.Command("/usr/bin/test", "-x", s.Root)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: shift + layout.FetchIDOffset, Gid: shift + layout.FetchIDOffset, Groups: []uint32{}}}
-	if err := cmd.Run(); err == nil {
-		t.Errorf("the id of the fetcher can enter %s", s.Root)
-	}
 	cancel()
 	<-errc
+
+	// It cannot open the store. The same id runs a program that tries, first
+	// on the store as it would be if it were open to everybody, to show that
+	// the way to it is clear and that the program tells the difference, then
+	// on the store as it is.
+	canEnter := func() bool {
+		cmd := exec.Command("/usr/bin/test", "-x", s.Root)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: shift + layout.FetchIDOffset, Gid: shift + layout.FetchIDOffset, Groups: []uint32{}}}
+		return cmd.Run() == nil
+	}
+	fi, err := os.Stat(s.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		t.Fatalf("the store is %v after a pull, want 0700", fi.Mode().Perm())
+	}
+	if err := os.Chmod(s.Root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !canEnter() {
+		t.Fatalf("the id of the fetcher cannot enter %s even with the store open to everybody: the check below would prove nothing", s.Root)
+	}
+	if err := os.Chmod(s.Root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if canEnter() {
+		t.Errorf("the id of the fetcher can enter %s", s.Root)
+	}
 
 	// With no id base there is no id to run it under, and root does not
 	// become the fallback.
