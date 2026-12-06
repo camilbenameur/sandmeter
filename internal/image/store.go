@@ -1,57 +1,189 @@
-// Package image pulls OCI/Docker images and unpacks their layers into
+// Package image pulls OCI and Docker images and unpacks their layers into
 // directories that can be used as overlayfs lower dirs.
 //
-// Layer tars are untrusted input: they are unpacked by package untar, which
-// never writes outside the directory it is given.
+// # Who touches what
+//
+// Pulling an image means talking to a registry and decompressing what it
+// answers: the bytes of a stranger. None of that happens in the process that
+// owns the store. Store.Pull starts the fetcher (FetchMain, in fetch.go,
+// the only file of the package that links the registry client) as a process
+// of its own, under an id that owns nothing, and reads what it says as
+// frames on a pipe. The fetcher decides nothing: the process that pulled
+// checks the manifest and the configuration against the digest it asked for,
+// checks every layer against the diff id the configuration lists, unpacks
+// each layer with package untar and installs it only when all of that
+// holds.
+//
+// Who may ask for which image is not decided here: Access holds the rules,
+// built from the operator file, and the callers consult it before they call
+// Pull or Load.
+//
+// # The store
+//
+// The store is one directory, closed to everybody but its owner:
+//
+//	format                              the format file of package layout
+//	refs.json                           canonical reference -> manifest digest
+//	refs.lock, store.lock               locks of the file above and of the sweep
+//	images/<manifest digest>.json       what an image is: digests, platform, configuration
+//	layers/<id base>/sha256/<diff id>   one extracted layer, an overlayfs lower dir
+//	layers/<id base>/sha256/<diff id>.complete   its marker, written last
+//	layers/<id base>/sha256/<diff id>.lock       held while the layer is extracted
+//	layers/<id base>/.tmp-*             a layer being extracted
+//
+// A layer is keyed by the id base it was extracted with, because that is
+// what its files are owned by: a layer cannot be told from the same layer
+// under another base without reading every inode, and one that a running
+// sandbox has mounted must never change under it. A store used with a new
+// base simply pulls once more.
 package image
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
-	"github.com/google/go-containerregistry/pkg/authn"
-	"github.com/google/go-containerregistry/pkg/name"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"golang.org/x/sys/unix"
 
+	"github.com/camilbenameur/sandmeter/internal/layout"
 	"github.com/camilbenameur/sandmeter/internal/untar"
 )
 
 // Store keeps pulled images on disk.
 //
-//	Root/layers/sha256/<diffid>/        one extracted layer, an overlayfs lower dir
-//	Root/layers/sha256/<diffid>.complete  marker written after the layer is in place
-//	Root/images/<manifest digest>.json  image metadata
-//	Root/refs.json                      ref -> manifest digest
+// Every field but Root and IDShift is optional: its zero value is the
+// documented default.
 type Store struct {
-	// Root is the store directory, such as /var/lib/sandmeter.
+	// Root is the store directory, such as /var/lib/sandmeter/images. A
+	// relative path is made absolute when the store is first used.
 	Root string
-	// IDShift is the host uid/gid that container uid/gid 0 maps to. Files in
-	// layers are owned by uid+IDShift and gid+IDShift. Zero means no shift.
-	// A layer cached under one shift is not reused under another.
+	// IDShift is the host id that sandbox id 0 maps to, the id base. Files in
+	// layers are owned by id+IDShift and the fetcher runs as
+	// IDShift+layout.FetchIDOffset. Zero means no shift, which is for a
+	// process that is not root: a root process with no id base does not pull.
 	IDShift uint32
+
+	// Limits bound what one pull may cost. Zero fields take the defaults.
+	Limits Limits
+	// FetchFilter is the BPF program of the syscall filter the fetcher
+	// installs on itself, in the kernel's layout (the bytes of an array of
+	// struct sock_filter). The engine and the image command of the service
+	// set it to the program of the default profile. Empty, the fetcher
+	// runs unfiltered, and the Image that Pull returns says so.
+	FetchFilter []byte
+	// FetchCgroup is, when it is set, a descriptor of the cgroup directory
+	// the fetcher is started in, so that its memory and tasks are bounded.
+	FetchCgroup *os.File
+	// FetchUID and FetchGID are the ids the fetcher runs under when the
+	// process that pulls is root. Zero means IDShift plus
+	// layout.FetchIDOffset, for both.
+	FetchUID, FetchGID uint32
+	// Spawner starts the fetcher. Nil means ExecSpawner.
+	Spawner Spawner
+	// HeaderTimeout and IdleTimeout are the time a registry has to send the
+	// headers of a response and the time any body may stay silent. Zero
+	// means 30 and 60 seconds.
+	HeaderTimeout, IdleTimeout time.Duration
+	// TempMaxAge is the age at which a leftover temporary tree is swept.
+	// Zero means one hour.
+	TempMaxAge time.Duration
+	// Insecure lets a pull speak to a registry without TLS. It exists for
+	// tests against a registry on the loopback and is never set in a
+	// product build.
+	Insecure bool
+
+	mu   sync.Mutex
+	root string
+}
+
+// Limits bound what a pull may cost. The zero value of each field means its
+// default.
+type Limits struct {
+	// MaxLayers is the number of layers of an image: 127, the most that an
+	// overlay of the kernel is asked for.
+	MaxLayers int
+	// MaxLayerBytes is the file content of one layer: 8 GiB.
+	MaxLayerBytes int64
+	// MaxImageBytes is the file content that one pull writes: 16 GiB.
+	MaxImageBytes int64
+	// MaxEntries is the number of entries of one layer: 1,000,000.
+	MaxEntries int
+	// MaxDepth is the depth of a path in a layer: 256. It also bounds the
+	// descriptors that removing such a tree needs.
+	MaxDepth int
+	// MinFreeBytes and MinFreeInodes are what must remain free on the
+	// filesystem of the store after the layers to download are counted at
+	// the size their manifest gives: 1 GiB and 50,000 inodes.
+	MinFreeBytes  int64
+	MinFreeInodes int64
+}
+
+func (l Limits) withDefaults() Limits {
+	if l.MaxLayers <= 0 {
+		l.MaxLayers = 127
+	}
+	if l.MaxLayerBytes <= 0 {
+		l.MaxLayerBytes = 8 << 30
+	}
+	if l.MaxImageBytes <= 0 {
+		l.MaxImageBytes = 16 << 30
+	}
+	if l.MaxEntries <= 0 {
+		l.MaxEntries = untar.DefaultMaxEntries
+	}
+	if l.MaxDepth <= 0 {
+		l.MaxDepth = untar.DefaultMaxDepth
+	}
+	if l.MinFreeBytes <= 0 {
+		l.MinFreeBytes = 1 << 30
+	}
+	if l.MinFreeInodes <= 0 {
+		l.MinFreeInodes = 50_000
+	}
+	return l
 }
 
 // Image is a pulled image.
 type Image struct {
-	Ref      string `json:"ref"`
-	Digest   string `json:"digest"`
-	Platform string `json:"platform"`
-	// Layers are absolute directories, bottom layer first.
+	// Ref is the reference that was asked for, in its canonical form (see
+	// Reference.String). Two tags of one image are two Images with their
+	// own Ref and the same Digest.
+	Ref string `json:"ref"`
+	// Digest is the digest of the manifest of the image for this platform:
+	// the content that runs. When the reference named a multi-platform
+	// index, IndexDigest is the digest of the index.
+	Digest      string `json:"digest"`
+	IndexDigest string `json:"index_digest,omitempty"`
+	// DiffIDs are the diff ids of the layers, bottom first, as the
+	// configuration lists them: the digest of each uncompressed layer. A
+	// diff id that occurs twice is listed twice.
+	DiffIDs  []string `json:"diff_ids"`
+	Platform string   `json:"platform"`
+	// Layers are absolute directories, bottom layer first, each once: a
+	// layer that the image stacks twice appears where its topmost
+	// occurrence is.
 	Layers []string `json:"layers"`
 	Config Config   `json:"config"`
+	// IDBase is the id base the layers were extracted for.
+	IDBase uint32 `json:"id_base"`
+
+	// FetchUnfiltered is set by Pull when the fetcher ran without a syscall
+	// filter, which is the case when Store.FetchFilter is empty.
+	FetchUnfiltered bool `json:"fetch_unfiltered,omitempty"`
+	// Extracted describes the layers this Pull extracted: none for a layer
+	// the store already had, and none from Load.
+	Extracted []LayerStats `json:"extracted,omitempty"`
 }
 
 // Config is the part of the image config a sandbox needs to start a process.
@@ -63,127 +195,286 @@ type Config struct {
 	User       string   `json:"user,omitempty"`
 }
 
+// LayerStats says what the extraction of one layer did.
+type LayerStats struct {
+	// DiffID is the layer.
+	DiffID string `json:"diff_id"`
+	// Entries and Bytes are the entries and the file content written.
+	Entries int   `json:"entries"`
+	Bytes   int64 `json:"bytes"`
+	// Squashed counts the entries whose owner was outside the id range of
+	// the sandbox and became the nobody of the range.
+	Squashed int `json:"squashed,omitempty"`
+	// Sparse counts the entries stored as sparse files, extracted in full.
+	Sparse int `json:"sparse,omitempty"`
+	// Xattrs counts the extended attributes the layer carried, none of
+	// which is applied.
+	Xattrs int `json:"xattrs,omitempty"`
+	// Skipped counts the entries that were not extracted, by reason.
+	Skipped map[string]int `json:"skipped,omitempty"`
+}
+
+// ErrPullAgain is the error of Load for an image the store knows and cannot
+// use as it stands: a layer is missing, or was extracted for another id
+// base, or in another way. The image is not damaged for good: pulling it
+// again makes it usable.
+var ErrPullAgain = errors.New("the image has to be pulled again")
+
+// markerFormat is the version of the layer marker.
+const markerFormat = 1
+
 // layerMarker is the content of a ".complete" file. It records how the layer
 // was built so a later run can tell whether the cached copy is usable.
 type layerMarker struct {
-	IDShift       uint32   `json:"id_shift"`
-	Overlay       bool     `json:"overlay_whiteouts"`
-	WhiteoutPaths []string `json:"whiteouts,omitempty"`
-	OpaquePaths   []string `json:"opaques,omitempty"`
+	Format  int    `json:"format"`
+	IDBase  uint32 `json:"id_base"`
+	IDRange uint32 `json:"id_range"`
+	// Overlay is true for a layer with real overlayfs whiteouts, which only
+	// root can make; false for one that records them.
+	Overlay       bool           `json:"overlay_whiteouts"`
+	Entries       int            `json:"entries"`
+	Bytes         int64          `json:"bytes"`
+	Squashed      int            `json:"squashed,omitempty"`
+	Skipped       map[string]int `json:"skipped,omitempty"`
+	WhiteoutPaths []string       `json:"whiteouts,omitempty"`
+	OpaquePaths   []string       `json:"opaques,omitempty"`
 }
 
-// refsMu serializes refs.json updates inside one process. Across processes
-// the atomic rename keeps the file valid, but concurrent updates can lose one.
-var refsMu sync.Mutex
+// imageFile is what the store keeps of an image under its manifest digest.
+// It holds no reference, and no directory: those depend on who asked and on
+// the id base, and the same image is asked for under many.
+type imageFile struct {
+	Digest      string   `json:"digest"`
+	IndexDigest string   `json:"index_digest,omitempty"`
+	DiffIDs     []string `json:"diff_ids"`
+	Platform    string   `json:"platform"`
+	Config      Config   `json:"config"`
+}
 
-// Pull fetches ref for linux/<runtime.GOARCH> with anonymous auth and
-// extracts any layer that is not cached yet.
-func (s *Store) Pull(ctx context.Context, ref string) (Image, error) {
-	r, err := name.ParseReference(ref)
+// open makes the store ready and returns its absolute root. It runs at the
+// start of every operation and does its work once.
+//
+// Invariant: the root is a directory of the user the process runs as, that
+// nobody else can enter, and its format is the one this build reads. A path
+// that is not that is an error with its fix; a mode that is too wide is
+// narrowed (layout.Ensure).
+func (s *Store) open() (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.root != "" {
+		return s.root, nil
+	}
+	if s.Root == "" {
+		return "", errors.New("the image store has no directory: set Store.Root")
+	}
+	abs, err := filepath.Abs(s.Root)
 	if err != nil {
-		return Image{}, fmt.Errorf("parse reference %q: %w", ref, err)
+		return "", fmt.Errorf("make the store path absolute: %w", err)
 	}
-	plat := v1.Platform{OS: "linux", Architecture: runtime.GOARCH}
-	img, err := remote.Image(r,
-		remote.WithContext(ctx),
-		remote.WithAuth(authn.Anonymous),
-		remote.WithPlatform(plat),
-	)
-	if err != nil {
-		return Image{}, fmt.Errorf("fetch image %q: %w", ref, err)
-	}
-	digest, err := img.Digest()
-	if err != nil {
-		return Image{}, fmt.Errorf("image digest: %w", err)
-	}
-	cfg, err := img.ConfigFile()
-	if err != nil {
-		return Image{}, fmt.Errorf("image config: %w", err)
-	}
-	layers, err := img.Layers()
-	if err != nil {
-		return Image{}, fmt.Errorf("image layers: %w", err)
-	}
-
-	out := Image{
-		Ref:      ref,
-		Digest:   digest.String(),
-		Platform: "linux/" + runtime.GOARCH,
-		Config: Config{
-			Env:        cfg.Config.Env,
-			Entrypoint: cfg.Config.Entrypoint,
-			Cmd:        cfg.Config.Cmd,
-			WorkingDir: cfg.Config.WorkingDir,
-			User:       cfg.Config.User,
-		},
-	}
-	for i, l := range layers {
-		dir, err := s.ensureLayer(ctx, l)
-		if err != nil {
-			return Image{}, fmt.Errorf("layer %d: %w", i, err)
+	// Two processes that open a store that is still empty can meet in the
+	// writing of the format file: one removes the other's temporary file
+	// as a leftover. The one that loses sees "no such file", and by its
+	// second look the winner's format file is there.
+	for attempt := 1; ; attempt++ {
+		err := layout.Ensure(abs, layout.StoreImages, discardFirstRelease(abs))
+		if err == nil {
+			break
 		}
-		out.Layers = append(out.Layers, dir)
+		if attempt == 5 || !errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("image store: %w", err)
+		}
 	}
-	if err := s.save(out); err != nil {
-		return Image{}, err
+	for _, d := range []string{"images", "layers"} {
+		if err := mkdirPrivate(filepath.Join(abs, d)); err != nil {
+			return "", err
+		}
 	}
-	return out, nil
+	s.root = abs
+	return abs, nil
 }
 
-// Load returns a previously pulled image without touching the network. ref is
-// either a ref known to refs.json or a digest reference such as
-// "name@sha256:...".
+// discardFirstRelease is the store's answer to a directory the first
+// release wrote: its layers sit in a layout that does not say which id base
+// they belong to, so nothing in it can be trusted to be usable, and images
+// can be pulled again. It removes what that release wrote, and nothing else.
+func discardFirstRelease(root string) func(found int) error {
+	return func(found int) error {
+		slog.Warn("image store of an earlier layout discarded; images will be pulled again",
+			"dir", root, "format", found)
+		for _, name := range []string{"refs.json", "images", "layers", "refs.json.lock"} {
+			if err := removeTree(filepath.Join(root, name)); err != nil {
+				return fmt.Errorf("discard %s of the earlier layout: %w", name, err)
+			}
+		}
+		return nil
+	}
+}
+
+// mkdirPrivate creates dir with mode 0700, whatever the umask, if it is not
+// there, and returns an error if it is there and is not a directory.
+func mkdirPrivate(dir string) error {
+	err := os.Mkdir(dir, 0o700)
+	switch {
+	case err == nil:
+		// The umask only ever removes bits; this puts back what it took.
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return fmt.Errorf("set the mode of %s: %w", dir, err)
+		}
+	case errors.Is(err, fs.ErrExist):
+		fi, serr := os.Lstat(dir)
+		if serr != nil || !fi.IsDir() {
+			return fmt.Errorf("%s is not a directory; remove it, or give sandmeter another store", dir)
+		}
+	default:
+		return fmt.Errorf("create %s: %w", dir, err)
+	}
+	return nil
+}
+
+// baseDir is the directory of the layers of one id base.
+func (s *Store) baseDir(root string) string {
+	return filepath.Join(root, "layers", strconv.FormatUint(uint64(s.IDShift), 10))
+}
+
+// layerDir is where the layer with the diff id hex is, for this id base.
+func (s *Store) layerDir(root, hex string) string {
+	return filepath.Join(s.baseDir(root), "sha256", hex)
+}
+
+// Load returns a previously pulled image without touching the network. ref
+// is a reference the store was asked to pull, or a digest reference such as
+// "name@sha256:..." that names a manifest the store holds.
+//
+// An image that is known and cannot be used as it stands (a layer is gone,
+// or was extracted for another id base) is ErrPullAgain. One the store does
+// not know is fs.ErrNotExist.
 func (s *Store) Load(ref string) (Image, error) {
-	hex, err := s.digestFor(ref)
+	r, err := ParseReference(ref)
 	if err != nil {
 		return Image{}, err
 	}
-	data, err := os.ReadFile(filepath.Join(s.Root, "images", hex+".json"))
+	root, err := s.open()
 	if err != nil {
-		return Image{}, fmt.Errorf("read image metadata for %q: %w", ref, err)
+		return Image{}, err
 	}
-	var img Image
-	if err := json.Unmarshal(data, &img); err != nil {
-		return Image{}, fmt.Errorf("decode image metadata for %q: %w", ref, err)
+	refs, err := s.readRefs(context.Background(), root)
+	if err != nil {
+		return Image{}, err
 	}
-	for _, dir := range img.Layers {
-		if !s.layerReady(dir) {
-			return Image{}, fmt.Errorf("layer %s of %q is missing or incomplete; pull the image again", dir, ref)
+	digest, ok := refs[r.Key()]
+	if !ok {
+		if r.Digest == "" {
+			return Image{}, fmt.Errorf("image %s is not in the store: %w", r, fs.ErrNotExist)
+		}
+		digest = r.Digest
+	}
+	hex, err := digestHex(digest)
+	if err != nil {
+		return Image{}, fmt.Errorf("the store holds a bad digest for %s: %w", r, err)
+	}
+	f, err := s.readImageFile(root, hex)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return Image{}, fmt.Errorf("image %s is not in the store: %w", r, fs.ErrNotExist)
+		}
+		return Image{}, fmt.Errorf("read the image %s: %w", r, err)
+	}
+	img := Image{
+		Ref:         r.String(),
+		Digest:      f.Digest,
+		IndexDigest: f.IndexDigest,
+		DiffIDs:     f.DiffIDs,
+		Platform:    f.Platform,
+		Config:      f.Config,
+		IDBase:      s.IDShift,
+	}
+	dirs, err := s.layerDirs(root, f.DiffIDs)
+	if err != nil {
+		return Image{}, err
+	}
+	for i, dir := range dirs {
+		if !s.reusable(dir) {
+			return Image{}, s.pullAgain(root, r, f.DiffIDs[i])
 		}
 	}
+	img.Layers = topmost(dirs)
 	return img, nil
 }
 
-func (s *Store) digestFor(ref string) (string, error) {
-	// refs.json goes first: a digest ref that names a multi-platform index
-	// maps to the digest of the platform manifest that was actually pulled.
-	refs, err := s.readRefs()
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return "", err
-	}
-	if d, ok := refs[ref]; ok {
-		return validHex(strings.TrimPrefix(d, "sha256:"))
-	}
-	if i := strings.LastIndex(ref, "@sha256:"); i >= 0 {
-		return validHex(ref[i+len("@sha256:"):])
-	}
-	return "", fmt.Errorf("image %q is not in the store: %w", ref, fs.ErrNotExist)
-}
-
-// validHex guards the file names built from digests.
-func validHex(h string) (string, error) {
-	if len(h) != 64 {
-		return "", fmt.Errorf("bad sha256 digest %q", h)
-	}
-	for _, c := range h {
-		if !strings.ContainsRune("0123456789abcdef", c) {
-			return "", fmt.Errorf("bad sha256 digest %q", h)
+// pullAgain explains why an image of the store needs to be pulled again.
+func (s *Store) pullAgain(root string, r Reference, diff string) error {
+	hex := strings.TrimPrefix(diff, "sha256:")
+	var other []string
+	if bases, err := os.ReadDir(filepath.Join(root, "layers")); err == nil {
+		for _, b := range bases {
+			if b.Name() == strconv.FormatUint(uint64(s.IDShift), 10) {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(root, "layers", b.Name(), "sha256", hex+".complete")); err == nil {
+				other = append(other, b.Name())
+			}
 		}
 	}
-	return h, nil
+	if len(other) > 0 {
+		sort.Strings(other)
+		return fmt.Errorf("%w: image %s was extracted for the id base %s and this store is used with %d; pull it again to extract it for that base",
+			ErrPullAgain, r, strings.Join(other, ", "), s.IDShift)
+	}
+	return fmt.Errorf("%w: layer %s of image %s is missing or incomplete; pull it again", ErrPullAgain, diff, r)
 }
 
-func (s *Store) layersDir() string { return filepath.Join(s.Root, "layers", "sha256") }
+// layerDirs maps diff ids to the directories of their layers, checking
+// every one of them for the form of a digest first.
+func (s *Store) layerDirs(root string, diffs []string) ([]string, error) {
+	dirs := make([]string, len(diffs))
+	for i, d := range diffs {
+		hex, err := digestHex(d)
+		if err != nil {
+			return nil, fmt.Errorf("layer %d: %w", i, err)
+		}
+		dirs[i] = s.layerDir(root, hex)
+	}
+	return dirs, nil
+}
+
+// topmost removes the repeated directories of a stack, keeping the
+// occurrence nearest the top: an overlay with a lower directory listed
+// twice does not mount, and what the lower occurrence shows is shown by the
+// upper one in any case.
+func topmost(dirs []string) []string {
+	seen := make(map[string]bool, len(dirs))
+	out := make([]string, 0, len(dirs))
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if !seen[dirs[i]] {
+			seen[dirs[i]] = true
+			out = append(out, dirs[i])
+		}
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
+func (s *Store) readImageFile(root, hex string) (imageFile, error) {
+	var f imageFile
+	data, err := os.ReadFile(filepath.Join(root, "images", hex+".json"))
+	if err != nil {
+		return f, err
+	}
+	if err := json.Unmarshal(data, &f); err != nil {
+		return f, fmt.Errorf("decode: %w", err)
+	}
+	if f.Digest != "sha256:"+hex {
+		return f, fmt.Errorf("the file holds the digest %q", f.Digest)
+	}
+	for _, d := range f.DiffIDs {
+		if _, err := digestHex(d); err != nil {
+			return f, err
+		}
+	}
+	return f, nil
+}
 
 func (s *Store) readMarker(dir string) (layerMarker, error) {
 	var m layerMarker
@@ -192,14 +483,6 @@ func (s *Store) readMarker(dir string) (layerMarker, error) {
 		return m, err
 	}
 	return m, json.Unmarshal(data, &m)
-}
-
-func (s *Store) layerReady(dir string) bool {
-	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
-		return false
-	}
-	_, err := s.readMarker(dir)
-	return err == nil
 }
 
 // whiteoutMode picks the mode for new extractions: real whiteouts when
@@ -211,179 +494,185 @@ func whiteoutMode() untar.WhiteoutMode {
 	return untar.WhiteoutRecord
 }
 
-// reusable reports whether a cached layer matches what this process would
-// build. A layer extracted with recorded whiteouts is not a valid overlay
-// lower dir, so root does not reuse it.
+// reusable reports whether the layer in dir is complete and is what this
+// process would extract: the same id base and range, and whiteouts that
+// serve the process (a layer with recorded whiteouts is no overlay lower dir,
+// so root does not use one).
+//
+// Pull and Load apply this one test.
 func (s *Store) reusable(dir string) bool {
-	if !s.layerReady(dir) {
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
 		return false
 	}
 	m, err := s.readMarker(dir)
 	if err != nil {
 		return false
 	}
-	if m.IDShift != s.IDShift {
+	if m.Format != markerFormat || m.IDBase != s.IDShift || m.IDRange != layout.IDCount {
 		return false
 	}
 	return m.Overlay || whiteoutMode() == untar.WhiteoutRecord
 }
 
-func (s *Store) ensureLayer(ctx context.Context, l v1.Layer) (string, error) {
-	diffID, err := l.DiffID()
-	if err != nil {
-		return "", fmt.Errorf("diff id: %w", err)
-	}
-	hex, err := validHex(diffID.Hex)
-	if err != nil {
-		return "", err
-	}
-	final := filepath.Join(s.layersDir(), hex)
-	if s.reusable(final) {
-		return final, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-
-	if err := os.MkdirAll(s.layersDir(), 0o755); err != nil {
-		return "", fmt.Errorf("create layer store: %w", err)
-	}
-	// Same parent as the final dir so the rename cannot cross filesystems.
-	tmp, err := os.MkdirTemp(s.layersDir(), hex+".tmp-")
-	if err != nil {
-		return "", fmt.Errorf("create temp layer dir: %w", err)
-	}
-	defer os.RemoveAll(tmp)
-
-	stats, err := s.extract(ctx, l, tmp, diffID)
-	if err != nil {
-		return "", err
-	}
-	return final, s.install(tmp, final, stats)
+// Listed is one image of the store, as List describes it.
+type Listed struct {
+	// Refs are the references that name the image, sorted.
+	Refs []string
+	// Digest is the digest of the manifest.
+	Digest   string
+	Platform string
+	// Layers is the number of layers, repeated ones counted.
+	Layers int
+	// Bytes is the file content of the layers extracted for the id base of
+	// the store; zero when the image has to be pulled again for it.
+	Bytes int64
+	// IDBase is the id base of the store.
+	IDBase uint32
+	// Usable says that Load would return the image.
+	Usable bool
 }
 
-// extract unpacks l into dst and checks the result against diffID. The cache
-// is keyed by DiffID, and the registry client only verifies the compressed
-// blob against the manifest, so a hostile registry could otherwise get
-// arbitrary content cached under a well-known DiffID.
-func (s *Store) extract(ctx context.Context, l v1.Layer, dst string, diffID v1.Hash) (untar.Stats, error) {
-	rc, err := l.Uncompressed()
+// List describes the images of the store, ordered by their first reference.
+func (s *Store) List() ([]Listed, error) {
+	root, err := s.open()
 	if err != nil {
-		return untar.Stats{}, fmt.Errorf("open layer: %w", err)
+		return nil, err
 	}
-	defer rc.Close()
-	h := sha256.New()
-	stats, err := untar.Extract(ctx, io.TeeReader(rc, h), dst, untar.Options{IDShift: s.IDShift, Whiteouts: whiteoutMode()})
+	refs, err := s.readRefs(context.Background(), root)
 	if err != nil {
-		return stats, fmt.Errorf("extract layer: %w", err)
+		return nil, err
 	}
-	// The tar reader stops at the end-of-archive blocks; drain the padding
-	// so the hash covers the whole stream and the compressed digest check runs.
-	if _, err := io.Copy(h, rc); err != nil {
-		return stats, fmt.Errorf("verify layer: %w", err)
+	byDigest := map[string][]string{}
+	for ref, d := range refs {
+		byDigest[d] = append(byDigest[d], ref)
 	}
-	if got := hex.EncodeToString(h.Sum(nil)); got != diffID.Hex {
-		return stats, fmt.Errorf("layer content hash sha256:%s does not match its diff id %s", got, diffID)
+	var out []Listed
+	for d, names := range byDigest {
+		hex, err := digestHex(d)
+		if err != nil {
+			continue
+		}
+		f, err := s.readImageFile(root, hex)
+		if err != nil {
+			continue
+		}
+		sort.Strings(names)
+		l := Listed{Refs: names, Digest: f.Digest, Platform: f.Platform, Layers: len(f.DiffIDs), IDBase: s.IDShift, Usable: true}
+		dirs, err := s.layerDirs(root, f.DiffIDs)
+		if err != nil {
+			continue
+		}
+		seen := map[string]bool{}
+		for _, dir := range dirs {
+			if !s.reusable(dir) {
+				l.Usable = false
+				continue
+			}
+			if m, err := s.readMarker(dir); err == nil && !seen[dir] {
+				l.Bytes += m.Bytes
+			}
+			seen[dir] = true
+		}
+		out = append(out, l)
 	}
-	return stats, nil
+	sort.Slice(out, func(i, j int) bool { return out[i].Refs[0] < out[j].Refs[0] })
+	return out, nil
 }
 
-// lockLayer takes an exclusive flock on a per-layer file, so two pulls of the
-// same layer cannot remove each other's finished tree. The returned function
-// releases it.
-func (s *Store) lockLayer(final string) (func(), error) {
-	f, err := os.OpenFile(final+".lock", os.O_RDWR|os.O_CREATE, 0o644)
-	if err != nil {
-		return nil, fmt.Errorf("open layer lock: %w", err)
+// readRefs returns the references of the store. A refs file that does not
+// decode is moved aside, with a warning, and the store goes on with an empty
+// one: what it named can be pulled again.
+func (s *Store) readRefs(ctx context.Context, root string) (map[string]string, error) {
+	refs, err := decodeRefs(filepath.Join(root, "refs.json"))
+	if err == nil {
+		return refs, nil
 	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("lock layer: %w", err)
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[string]string{}, nil
 	}
-	return func() { f.Close() }, nil
-}
-
-// install moves tmp to final, then writes the marker. The rename is atomic;
-// the marker tells readers the move finished and how the layer was built.
-// The marker lives next to the layer, not inside it, because the layer dir is
-// an overlay lower dir and must hold only image content.
-func (s *Store) install(tmp, final string, stats untar.Stats) error {
-	unlock, err := s.lockLayer(final)
+	var damaged *damagedError
+	if !errors.As(err, &damaged) {
+		return nil, err
+	}
+	unlock, err := lockFile(ctx, filepath.Join(root, "refs.lock"))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer unlock()
-	// Another pull may have finished this layer while we extracted. Keep its
-	// tree: it may already be a lower dir of a running sandbox.
-	if s.reusable(final) {
-		return nil
-	}
-	// What is left is a crash leftover or a layer built another way.
-	if err := os.Remove(final + ".complete"); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("clear stale marker: %w", err)
-	}
-	if err := os.RemoveAll(final); err != nil {
-		return fmt.Errorf("clear stale layer: %w", err)
-	}
-	if err := os.Rename(tmp, final); err != nil {
-		return fmt.Errorf("install layer: %w", err)
-	}
-	m := layerMarker{
-		IDShift:       s.IDShift,
-		Overlay:       whiteoutMode() == untar.WhiteoutOverlay,
-		WhiteoutPaths: stats.WhiteoutPaths,
-		OpaquePaths:   stats.OpaquePaths,
-	}
-	return writeJSON(final+".complete", m)
+	return s.readRefsLocked(root)
 }
 
-func (s *Store) save(img Image) error {
-	hex, err := validHex(strings.TrimPrefix(img.Digest, "sha256:"))
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Join(s.Root, "images"), 0o755); err != nil {
-		return fmt.Errorf("create image dir: %w", err)
-	}
-	if err := writeJSON(filepath.Join(s.Root, "images", hex+".json"), img); err != nil {
-		return fmt.Errorf("save image metadata: %w", err)
-	}
+// damagedError is the error of a refs file that is there and cannot be read
+// as one.
+type damagedError struct{ err error }
 
-	refsMu.Lock()
-	defer refsMu.Unlock()
-	refs, err := s.readRefs()
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	if refs == nil {
-		refs = map[string]string{}
-	}
-	refs[img.Ref] = img.Digest
-	if err := writeJSON(filepath.Join(s.Root, "refs.json"), refs); err != nil {
-		return fmt.Errorf("save refs: %w", err)
-	}
-	return nil
-}
+func (e *damagedError) Error() string { return e.err.Error() }
+func (e *damagedError) Unwrap() error { return e.err }
 
-func (s *Store) readRefs() (map[string]string, error) {
-	data, err := os.ReadFile(filepath.Join(s.Root, "refs.json"))
+func decodeRefs(path string) (map[string]string, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read refs: %w", err)
+		return nil, err
 	}
 	var refs map[string]string
-	if err := json.Unmarshal(data, &refs); err != nil {
-		return nil, fmt.Errorf("decode refs: %w", err)
+	if err := json.Unmarshal(data, &refs); err != nil || refs == nil {
+		if err == nil {
+			err = errors.New("the file is not an object")
+		}
+		return nil, &damagedError{fmt.Errorf("decode %s: %w", path, err)}
 	}
 	return refs, nil
 }
 
-// writeJSON replaces path atomically so readers never see a partial file.
-func writeJSON(path string, v any) error {
-	data, err := json.MarshalIndent(v, "", "  ")
+// readRefsLocked is readRefs for a caller that holds refs.lock.
+func (s *Store) readRefsLocked(root string) (map[string]string, error) {
+	path := filepath.Join(root, "refs.json")
+	refs, err := decodeRefs(path)
+	var damaged *damagedError
+	switch {
+	case err == nil:
+		return refs, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return map[string]string{}, nil
+	case !errors.As(err, &damaged):
+		return nil, err
+	}
+	aside := path + ".corrupt-" + strconv.FormatInt(time.Now().Unix(), 10)
+	if rerr := os.Rename(path, aside); rerr != nil {
+		return nil, fmt.Errorf("%w; and it could not be moved aside: %v", err, rerr)
+	}
+	slog.Warn("the references of the image store could not be read; moved aside, images named in them will be pulled again",
+		"file", aside, "error", err)
+	return map[string]string{}, nil
+}
+
+// updateRefs sets one reference, under the lock of the file: the file is
+// read, changed and replaced as one step, so that two processes that pull at
+// the same time both keep their references.
+func (s *Store) updateRefs(ctx context.Context, root, key, digest string) error {
+	unlock, err := lockFile(ctx, filepath.Join(root, "refs.lock"))
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-")
+	defer unlock()
+	refs, err := s.readRefsLocked(root)
+	if err != nil {
+		return err
+	}
+	refs[key] = digest
+	data, err := json.MarshalIndent(refs, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(root, "refs.json"), data)
+}
+
+// writeFileAtomic replaces path with data so that a reader sees the old file
+// or the new one, and a crash after it returns loses neither: the new file
+// is synced before the rename and the directory after.
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-")
 	if err != nil {
 		return err
 	}
@@ -392,12 +681,164 @@ func writeJSON(path string, v any) error {
 		f.Close()
 		return err
 	}
-	if err := f.Chmod(0o644); err != nil {
+	if err := f.Chmod(layout.FileMode); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
 		f.Close()
 		return err
 	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	return syncDir(dir)
 }
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// lockFile takes an exclusive flock on the file at path, creating it, and
+// waits for it as long as ctx allows. The returned function releases it.
+//
+// A lock file that a sweep removed while somebody waited on it would be a
+// lock on nothing: after the lock is taken, the descriptor is checked to
+// still be the file the path names, and the wait starts over if it is not.
+func lockFile(ctx context.Context, path string) (func(), error) {
+	for {
+		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW|unix.O_CLOEXEC, layout.FileMode)
+		if err != nil {
+			return nil, fmt.Errorf("open lock %s: %w", path, err)
+		}
+		for {
+			err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+			if err == nil {
+				break
+			}
+			if err != unix.EWOULDBLOCK && err != unix.EINTR {
+				f.Close()
+				return nil, fmt.Errorf("lock %s: %w", path, err)
+			}
+			select {
+			case <-ctx.Done():
+				f.Close()
+				return nil, fmt.Errorf("wait for the lock %s: %w", path, ctx.Err())
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+		var held, now unix.Stat_t
+		if unix.Fstat(int(f.Fd()), &held) == nil && unix.Stat(path, &now) == nil && held.Ino == now.Ino && held.Dev == now.Dev {
+			return func() { f.Close() }, nil
+		}
+		f.Close()
+	}
+}
+
+// removeTree removes a tree that was extracted from a layer.
+//
+// A layer may hold directories that their owner cannot enter, and a tree of
+// them cannot be removed until they can: the first attempt is plain, and
+// when it fails for lack of permission every directory is opened up and the
+// removal is repeated. The depth that untar allows (Limits.MaxDepth) bounds
+// the descriptors the removal needs, one per level.
+func removeTree(path string) error {
+	err := os.RemoveAll(path)
+	if err == nil || !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+		if d != nil && d.IsDir() {
+			_ = os.Chmod(p, 0o700)
+		}
+		return nil
+	})
+	return os.RemoveAll(path)
+}
+
+// sweep removes the temporary trees and lock files that earlier pulls left
+// behind, those older than the age that Store.TempMaxAge sets (one hour). It
+// runs at the start of a pull, under the lock of the store, so that two
+// sweeps do not meet.
+//
+// A tree being extracted keeps changing; one that has not for an hour was
+// left by a process that is gone.
+func (s *Store) sweep(ctx context.Context, root string) error {
+	age := s.TempMaxAge
+	if age <= 0 {
+		age = time.Hour
+	}
+	unlock, err := lockFile(ctx, filepath.Join(root, "store.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	bases, err := os.ReadDir(filepath.Join(root, "layers"))
+	if err != nil {
+		return err
+	}
+	cutoff := time.Now().Add(-age)
+	for _, b := range bases {
+		if !b.IsDir() {
+			continue
+		}
+		base := filepath.Join(root, "layers", b.Name())
+		entries, err := os.ReadDir(base)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !strings.HasPrefix(e.Name(), ".tmp-") {
+				continue
+			}
+			if fi, err := e.Info(); err == nil && fi.ModTime().Before(cutoff) {
+				if err := removeTree(filepath.Join(base, e.Name())); err != nil {
+					slog.Warn("could not remove a leftover temporary layer", "dir", filepath.Join(base, e.Name()), "error", err)
+				}
+			}
+		}
+		sweepLocks(filepath.Join(base, "sha256"), cutoff)
+	}
+	return nil
+}
+
+// sweepLocks removes the lock files of a directory of layers that nobody
+// holds and that were last used before cutoff.
+func sweepLocks(dir string, cutoff time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".lock") {
+			continue
+		}
+		if fi, err := e.Info(); err != nil || !fi.ModTime().Before(cutoff) {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		f, err := os.OpenFile(path, os.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			continue
+		}
+		// Only a lock that is free is removed, and it is removed while
+		// held: a process that opened it a moment ago finds, once it has
+		// the lock, that the name no longer leads to its file, and starts
+		// again.
+		if unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil {
+			_ = os.Remove(path)
+		}
+		f.Close()
+	}
+}
+
+// platform is the platform of this host's images.
+func platform() string { return "linux/" + runtime.GOARCH }
