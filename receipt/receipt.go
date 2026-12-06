@@ -1,14 +1,44 @@
-// Package receipt records one command run in a sandbox as a signed file.
+// Package receipt writes and verifies the signed records of what ran in a
+// sandbox.
 //
-// A receipt holds the policy, image, command, exit status, resource counters,
-// network flows and a diff of the writable overlay layer. It is wrapped in a
-// DSSE envelope and signed with an Ed25519 key.
+// A record holds what the host observed of one event of a session: for a
+// command, the policy, the image, the argv, how it ended, resource counters,
+// network flows and a diff of the writable layer. It is wrapped in a DSSE
+// envelope and signed with an Ed25519 key. The records of one session are
+// chained: each carries the digest of the one before it.
 //
-// What a signature proves: the receipt was not modified after the host signed
-// it, and which key signed it. What it does NOT prove: that the host was
-// honest, that the sandbox held, or that the recorded facts are true. There
-// is no attestation of the host or the backend here. This is an educational
-// prototype.
+// The package has no dependency outside the standard library and imports
+// nothing else of this module, so that a verifier can be built from it alone.
+// Every path it reads or writes is an argument. docs/receipt-format.md
+// specifies the format closely enough to verify a record without this
+// package, and the files under testdata are what such a verifier is checked
+// against.
+//
+// # What is here
+//
+//   - SignRecord and VerifyRecord write and read one record. VerifyRecord
+//     reads every schema version; Sign and Verify are the writer and the
+//     reader of schema v1 for the first engine.
+//   - VerifyChain checks the records of a session against each other and
+//     says whether the chain is complete, open or broken.
+//   - EncodeIntent, DecodeIntent and NewInterrupted are the pieces of the
+//     rule that a command cannot run and leave no record.
+//   - CreateKey, LoadKey and LoadKeyDir handle the signing key: created on
+//     purpose and atomically, never replaced, never made in passing.
+//   - TrustDir, KeyOrigin and CheckOrigin are about which key a verifier
+//     believes, which a signature alone does not settle.
+//   - Summarize prints a record for a person, with everything a sandbox could
+//     have chosen escaped.
+//
+// # What a signature proves
+//
+// That the holder of the key signed exactly these bytes, and so that nobody
+// changed them since. It does NOT prove that the host was honest, that the
+// list of network flows is complete, that read-only layers were not altered,
+// that the times are right, that the last records of a chain are present, or
+// anything a client reported about itself. There is no attestation of the
+// host or the backend here, and the format has not been reviewed by a third
+// party.
 //
 // # Schema versions
 //
