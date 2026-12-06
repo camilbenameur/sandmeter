@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -314,6 +315,17 @@ func TestOpenAITruncatedToolCallsFailClosed(t *testing.T) {
 	}
 }
 
+// countingTransport counts the requests that go through it.
+type countingTransport struct {
+	n    *atomic.Int32
+	next http.RoundTripper
+}
+
+func (c countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.n.Add(1)
+	return c.next.RoundTrip(r)
+}
+
 func TestOpenAIRequestTimeout(t *testing.T) {
 	// A server that accepts the request and never answers.
 	release := make(chan struct{})
@@ -325,8 +337,12 @@ func TestOpenAIRequestTimeout(t *testing.T) {
 	f := newFakeOpenAI(t, stall, stall)
 	t.Cleanup(func() { close(release) })
 	m := f.model()
-	m.RequestTimeout = 50 * time.Millisecond
+	m.RequestTimeout = 100 * time.Millisecond
 	m.MaxAttempts = 2
+	// Count the tries on the client side: under load a request can time
+	// out before the server has seen it.
+	var tries atomic.Int32
+	m.HTTP = &http.Client{Transport: countingTransport{n: &tries, next: http.DefaultTransport}}
 	done := make(chan error, 1)
 	go func() {
 		_, err := m.New(context.Background(), params(start()))
@@ -337,8 +353,8 @@ func TestOpenAIRequestTimeout(t *testing.T) {
 		if err == nil {
 			t.Fatal("a stalled server gave a reply")
 		}
-		if f.requests() != 2 {
-			t.Fatalf("%d requests: a timeout is retried like a transport error, up to MaxAttempts", f.requests())
+		if got := tries.Load(); got != 2 {
+			t.Fatalf("%d requests: a timeout is retried like a transport error, up to MaxAttempts", got)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the request did not time out: a stalled server holds the campaign")
