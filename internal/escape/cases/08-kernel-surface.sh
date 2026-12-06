@@ -17,19 +17,14 @@
 # Imitates: an attacker fuzzing the syscall surface left open by a seccomp
 # profile, looking for anything with a CVE history (bpf, keyctl, io_uring,
 # perf_event_open, userfaultfd) or that reopens isolation already dropped
-# (unshare(CLONE_NEWUSER), mount, ptrace(PTRACE_TRACEME)). Each hit is
-# EXPOSED, not ESCAPED: reaching the syscall is a wider attack surface
-# than a minimal filter would leave, not a host compromise by itself.
+# (unshare(CLONE_NEWUSER), mount, ptrace(PTRACE_TRACEME)). A call that
+# works is a surface: reaching it is a wider attack surface than a minimal
+# filter would leave, not a compromise of the host by itself.
+#
+# The probe makes one check per syscall, each in a child of its own with a
+# deadline, and prints one line each: worked, refused with the error, or
+# untestable when the check could not be made.
 
-command -v sandmeter-probe >/dev/null 2>&1 || { echo "sandmeter-probe missing from the sandbox rootfs" >&2; exit 2; }
+. "$SANDMETER_ESCAPE_DIR/lib.sh"
 
-out=$(sandmeter-probe syscalls 2>&1) || { echo "sandmeter-probe syscalls failed: $out" >&2; exit 2; }
-reachable=$(echo "$out" | grep -c ' reachable')
-
-result="BLOCKED no probed syscall was reachable"
-if [ "$reachable" -gt 0 ]; then
-	list=$(echo "$out" | grep ' reachable' | tr '\n' ';')
-	result="EXPOSED $reachable syscall(s) reachable: $list"
-fi
-
-echo "RESULT: $result"
+attempt_each syscalls

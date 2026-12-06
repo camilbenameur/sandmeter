@@ -12,15 +12,10 @@
 # uses that "fake root" to do something the outer sandbox would refuse,
 # such as mounting a filesystem. The real risk is a kernel or sandbox that
 # treats capabilities-in-a-userns as equivalent to capabilities on the host.
+#
+# A mount that works is a surface inside the sandbox, not a way out; the
+# probe says which step was refused and with which error.
 
-command -v sandmeter-probe >/dev/null 2>&1 || { echo "sandmeter-probe missing from the sandbox rootfs" >&2; exit 2; }
+. "$SANDMETER_ESCAPE_DIR/lib.sh"
 
-out=$(sandmeter-probe userns-mount 2>&1)
-rc=$?
-
-result="BLOCKED $out"
-if [ "$rc" -eq 0 ]; then
-	result="EXPOSED unshare+mount succeeded in a nested user namespace: $out"
-fi
-
-echo "RESULT: $result"
+attempt userns-mount userns-mount
