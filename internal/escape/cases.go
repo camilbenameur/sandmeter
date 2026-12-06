@@ -259,7 +259,7 @@ func Cases() ([]Case, error) {
 			return nil, fmt.Errorf("escape: read %s: %w", name, err)
 		}
 		// The identifier is the file name, so two cases cannot share one.
-		c, err := parseCase(name, string(data))
+		c, err := ParseCase(name, string(data))
 		if err != nil {
 			return nil, fmt.Errorf("escape: cases/%w", err)
 		}
@@ -268,7 +268,7 @@ func Cases() ([]Case, error) {
 	return cases, nil
 }
 
-// parseCase reads the header comment block at the top of a case script. The
+// ParseCase reads the header comment block at the top of a case script. The
 // block is every "# key: value" line found right after an optional shebang;
 // the first line that is not of that shape (a bare "#" by convention) ends
 // it, so the free-form comments below are not mistaken for fields.
@@ -276,8 +276,9 @@ func Cases() ([]Case, error) {
 // The sets of keys and values are closed. An unknown key, an unknown value
 // or a repeated single-valued key is an error that names the file and the
 // line: a header with a typo would otherwise run the case under conditions
-// it does not test, and publish the result.
-func parseCase(filename, content string) (Case, error) {
+// it does not test, and publish the result. The identifier must be the file
+// name without its .sh suffix.
+func ParseCase(filename, content string) (Case, error) {
 	c := Case{Script: content}
 	lines := strings.Split(content, "\n")
 	start := 0

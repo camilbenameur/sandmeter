@@ -148,7 +148,7 @@ func TestParseCaseRejects(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := parseCase("01-x.sh", script(tt.headers))
+			_, err := ParseCase("01-x.sh", script(tt.headers))
 			if err == nil {
 				t.Fatal("parseCase: want an error, got nil")
 			}
@@ -195,7 +195,7 @@ func TestParseCaseHappyPath(t *testing.T) {
 		"# A free-form comment: not a header, has a colon too.\n" +
 		"echo hi\n"
 
-	c, err := parseCase("01-x.sh", content)
+	c, err := ParseCase("01-x.sh", content)
 	if err != nil {
 		t.Fatalf("parseCase: %v", err)
 	}
@@ -264,7 +264,7 @@ func FuzzParseCase(f *testing.F) {
 	f.Add("01-x.sh", "# id: 01-x\n# leg:\n# limits: =\n# needs: =\n# host: :\n# covers: ,\n")
 	f.Add("", "")
 	f.Fuzz(func(t *testing.T, filename, content string) {
-		c, err := parseCase(filename, content)
+		c, err := ParseCase(filename, content)
 		if err != nil {
 			return
 		}

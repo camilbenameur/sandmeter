@@ -13,7 +13,7 @@ import (
 // mustCase parses a case from its headers alone.
 func mustCase(t *testing.T, headers string) Case {
 	t.Helper()
-	c, err := parseCase("01-x.sh", script("# id: 01-x\n# title: t\n# class: proc\n# timeout: 20s\n# covers: a-claim\n"+headers))
+	c, err := ParseCase("01-x.sh", script("# id: 01-x\n# title: t\n# class: proc\n# timeout: 20s\n# covers: a-claim\n"+headers))
 	if err != nil {
 		t.Fatal(err)
 	}
