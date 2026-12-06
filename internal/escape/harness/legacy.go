@@ -38,9 +38,6 @@ type Harness struct {
 	Log func(string)
 }
 
-// ModeLegacyRoot is the mode of this runner in a report.
-const ModeLegacyRoot = "legacy-root"
-
 // Run plays every case on every backend, sequentially.
 //
 // It refuses to start unless the machine was declared disposable (see
@@ -133,7 +130,7 @@ type legacyRunner struct {
 	work string
 }
 
-func (r *legacyRunner) Mode() string { return ModeLegacyRoot }
+func (r *legacyRunner) Mode() string { return escape.ModeLegacyRoot }
 
 // Unmet lists what the first engine does not have.
 func (r *legacyRunner) Unmet(_ string, c escape.Case) string {
