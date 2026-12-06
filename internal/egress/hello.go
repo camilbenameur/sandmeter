@@ -8,8 +8,13 @@ import (
 	"time"
 )
 
-// The extensions with which a TLS client hides the name of the server it
-// wants from everybody but that server's front end.
+// The extensions of Encrypted Client Hello. A client that really uses it
+// hides the name of the server it wants from everybody but that server's
+// front end; one that only pretends to, to keep the extension from
+// ossifying (GREASE ECH, which Chromium and Firefox send by default, with
+// the real name in the clear outer message), carries the same extension
+// and cannot be told from the first. The proxy refuses both: it cannot
+// check a name it cannot read, and it cannot know which kind it has.
 const (
 	// extEncryptedClientHello is encrypted_client_hello: the ClientHello in
 	// clear carries a public name, and the real one, with the real server
@@ -31,8 +36,8 @@ type hello struct {
 	// serverName is the server name of that ClientHello, as sent; empty
 	// when it carries none.
 	serverName string
-	// hidden is true when the ClientHello carries an extension that
-	// encrypts the real server name.
+	// hidden is true when the ClientHello carries an Encrypted Client Hello
+	// extension, whether the real name is in it or the extension is GREASE.
 	hidden bool
 }
 

@@ -25,9 +25,9 @@
 //  4. On a tunnel to a destination that requires TLS (port 443, or an entry
 //     marked "/tls"), the proxy answers 200 and reads the ClientHello. Its
 //     server name must be the host of the request; a handshake that carries
-//     another name, no name, or an extension that hides the name ends the
-//     tunnel before anything was connected. Without this an allowed name
-//     on a shared front end is a way to every other site served there.
+//     another name, no name, or an Encrypted Client Hello extension ends
+//     the tunnel before anything was connected. Without this an allowed
+//     name on a shared front end is a way to every other site served there.
 //  5. An allowed name is resolved as an absolute name, for IPv4 addresses
 //     only; an address written in the request is used as it is.
 //  6. The connection is made over tcp4 by a dialer whose Control hook sees
@@ -39,7 +39,15 @@
 //     header says; the proxy follows no redirect and consults no proxy
 //     setting of its own environment.
 //
-// Every request ends in one record (sandbox.Flow), handed to the Sink.
+// Every request ends in one record (sandbox.Flow), handed to the Sink when
+// the request ends. The account lists the records in the order the requests
+// were received, not the order they ended: each carries the number it was
+// given on arrival, and ReadFlows puts them back in that order.
+//
+// A record whose reason is special-address names, in Address, the address
+// the guard refused: the proxy resolved the name to it and did not connect.
+// In every other record Address is an address the proxy connected to, or
+// tried to.
 //
 // # What it does not do
 //
@@ -50,6 +58,30 @@
 // front end serves for the pair. It carries TCP over IPv4 for clients that
 // speak to an HTTP proxy, and nothing else: no UDP, no IPv6, no DNS for the
 // sandbox.
+//
+// The limits of the claim that a tunnel on port 443 is bound to the name
+// that was allowed:
+//
+//   - Encrypted Client Hello is refused, all of it. A client that really
+//     hides its server name cannot be checked, and one that sends the
+//     extension as GREASE, which Chromium and Firefox do by default with
+//     the real name in clear, cannot be told from it. Such a client fails
+//     every HTTPS tunnel through this proxy (the record says sni-mismatch):
+//     turn Encrypted Client Hello off in the browser.
+//   - Only the first ClientHello is read. A client can offer a key share
+//     the server does not accept, so that a TLS 1.3 server answers with a
+//     HelloRetryRequest, and then send a second ClientHello with another
+//     server name. The proxy is already relaying and does not see it: a
+//     front end that takes the site from the second message and does not
+//     compare it with the first serves that site.
+//   - A tunnel to any port that is not checked (everything but 443 and
+//     the entries marked "/tls") is relayed as it is, whatever it
+//     carries. A client that opens one to an allowed name on port 80 can
+//     send a request whose Host header names another site of the same
+//     front end; the claim that the Host header is the URL's holds for the
+//     plain HTTP requests the proxy forwards itself, not for such a tunnel.
+//     An operator who allows a name on port 80 allows what that front end
+//     serves.
 package egress
 
 import (

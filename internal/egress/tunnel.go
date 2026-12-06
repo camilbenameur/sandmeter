@@ -42,9 +42,10 @@ func (p *proxy) connect(ctx context.Context, conn net.Conn, early []byte, dest, 
 		// that names the host of the request and nothing else. The proxy
 		// allowed a name; the front end behind it chooses the site from
 		// the handshake, so the two must be the same name. A handshake
-		// that keeps its real name encrypted cannot be checked and is
-		// refused like one that names another server. For an address, the
-		// handshake carries no name at all.
+		// that carries Encrypted Client Hello cannot be checked, since a
+		// real one keeps its name encrypted and a GREASE one looks the
+		// same, and is refused like one that names another server. For an
+		// address, the handshake carries no name at all.
 		fl.Verdict = sandbox.VerdictDenied
 		switch {
 		case !h.parsed:
@@ -52,6 +53,8 @@ func (p *proxy) connect(ctx context.Context, conn net.Conn, early []byte, dest, 
 			return
 		case h.hidden:
 			fl.Reason = sandbox.FlowSNIMismatch
+			p.log.Info("egress: tunnel closed: the ClientHello carries Encrypted Client Hello, which includes the GREASE extension that Chromium and Firefox send by default; the proxy cannot check the server name of such a handshake, so turn Encrypted Client Hello off in the client",
+				"name", dest.Host, "port", dest.Port)
 			return
 		case dest.IsAddr() && h.serverName != "":
 			fl.Reason = sandbox.FlowSNIMismatch
