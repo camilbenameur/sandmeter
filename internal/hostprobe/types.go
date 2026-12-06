@@ -49,8 +49,10 @@
 // the mechanism on trial and the entry point of the first process of a
 // sandbox, so the child of a trial is started the way a sandbox is, and what
 // is tried is what will run. Whoever runs the probe hands it the trials of
-// the backends the operator enabled (Trials), with its other options: in the
-// product that is the worker, which builds the backends.
+// the backends the operator enabled (Trials), with its other options: the
+// options of the probe have a Trials field for that, and in the product the
+// worker fills it from the Trials function of each backend package it
+// builds.
 //
 // A check whose trial was not supplied is Unknown, which counts as no. A
 // trial that nobody ran proves nothing.
@@ -268,7 +270,9 @@ type Check struct {
 //     leaves no process, no mount, no cgroup and no file behind.
 //   - It returns when ctx is done at the latest, with its child killed, and
 //     then answers Unknown. The probe runs it under the deadline of one
-//     check.
+//     check. Trials.Answer enforces the deadline from outside, but only for
+//     the report: a trial that does not return is abandoned, not stopped,
+//     and its child stays alive until the trial itself kills it.
 //   - It answers for the check it was supplied for, with that check's
 //     identifier. Yes means that every step the check's description lists
 //     did what is expected, on this host, just now. No means that a step
@@ -298,10 +302,15 @@ type Trials map[CheckID]Trial
 //     check.
 //   - A trial that panics: Unknown, with what it said. One backend's fault
 //     does not take the whole report down.
+//   - A trial that is still running when ctx is done: Unknown, with a detail
+//     that says it missed its deadline. Answer does not wait for it: the trial runs in
+//     a goroutine, and one that outlives ctx is abandoned there. It must
+//     still stop its child and clean up when it does return, since nobody
+//     reads its answer any more.
 //   - An identifier that the table does not mark as a trial: Unknown, and no
 //     trial is called. Supplying a function does not turn a check the probe
 //     runs itself into one a backend answers.
-func (t Trials) Answer(ctx context.Context, id CheckID) (answer Check) {
+func (t Trials) Answer(ctx context.Context, id CheckID) Check {
 	unknown := func(detail string) Check {
 		return Check{ID: id, Outcome: Unknown, Detail: detail}
 	}
@@ -313,12 +322,38 @@ func (t Trials) Answer(ctx context.Context, id CheckID) (answer Check) {
 	if trial == nil {
 		return unknown("no trial of it was run: the " + spec.Backend + " backend supplies the trial, and the probe was given none")
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			answer = unknown(fmt.Sprintf("the trial failed before it could answer: %v", r))
-		}
+	// The trial runs in a goroutine of its own, so that one that ignores
+	// ctx (a child start that blocks, a wait nobody wakes) cannot hold the
+	// report and the start of the worker beyond the deadline of the check.
+	type outcome struct {
+		check    Check
+		panicked any
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var o outcome
+		defer func() {
+			if r := recover(); r != nil {
+				o = outcome{panicked: r}
+			}
+			done <- o
+		}()
+		o.check = trial(ctx)
 	}()
-	got := trial(ctx)
+	var o outcome
+	select {
+	case o = <-done:
+	case <-ctx.Done():
+		select {
+		case o = <-done: // it finished at the same moment: take its answer
+		default:
+			return unknown(fmt.Sprintf("the trial did not return before its deadline (%v) and was abandoned", ctx.Err()))
+		}
+	}
+	if o.panicked != nil {
+		return unknown(fmt.Sprintf("the trial failed before it could answer: %v", o.panicked))
+	}
+	got := o.check
 	if got.ID != id {
 		return unknown(fmt.Sprintf("the trial answered for check %q, not for this one", got.ID))
 	}

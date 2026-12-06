@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/camilbenameur/sandmeter/policy"
 )
@@ -418,4 +419,32 @@ func TestATrialAnswersItsOwnCheck(t *testing.T) {
 	if c := own.Answer(ctx, "no-such-check"); c.Outcome != Unknown {
 		t.Errorf("a check that does not exist is answered as %+v", c)
 	}
+}
+
+// TestATrialThatIgnoresItsContextIsAbandoned: a trial hung in the start of
+// its child must not hold the report beyond the deadline of the check, even
+// though it never looks at the context.
+func TestATrialThatIgnoresItsContextIsAbandoned(t *testing.T) {
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	trials := Trials{CheckUsernsLimit: func(context.Context) Check {
+		defer close(finished)
+		<-release
+		return Check{ID: CheckUsernsLimit, Outcome: Yes, Detail: "too late"}
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	answered := make(chan Check, 1)
+	go func() { answered <- trials.Answer(ctx, CheckUsernsLimit) }()
+	select {
+	case c := <-answered:
+		if c.ID != CheckUsernsLimit || c.Outcome != Unknown || !strings.Contains(c.Detail, "deadline") || !strings.Contains(c.Detail, "abandoned") {
+			t.Errorf("the answer of an abandoned trial is %+v", c)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Answer is still waiting for a trial that ignores its context, 10s after the deadline")
+	}
+	close(release)
+	<-finished
 }
