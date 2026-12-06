@@ -390,7 +390,10 @@ func TestRemoveTreeStopsWhenCancelledAndResumes(t *testing.T) {
 
 // TestRemoveTreeStaysOnItsFilesystem: a directory whose device number is not
 // the parent's is the root of another filesystem. It is not entered, nothing
-// under it is removed, and the error names it.
+// under it is removed, and the error names it. This is the check made when
+// the directory is opened, which a mount point does not reach: the kernel
+// refuses its removal first (see the test of the busy answer, and the root
+// test with a real mount).
 func TestRemoveTreeStaysOnItsFilesystem(t *testing.T) {
 	parent, tree := newTree(t)
 	inner := filepath.Join(tree, "mounted", "file")

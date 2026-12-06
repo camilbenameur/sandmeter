@@ -58,11 +58,23 @@ var ErrOtherFilesystem = errors.New("on another filesystem")
 //     touched. No path of the tree is ever resolved from the top again.
 //   - It does not leave the filesystem of parent: a directory that is the
 //     root of another filesystem is not entered, and the error, which wraps
-//     ErrOtherFilesystem, names it.
+//     ErrOtherFilesystem, names it. The kernel refuses to remove a mount
+//     point with EBUSY before RemoveTree could look inside, so it is that
+//     refusal that is looked at: the directory's device number is compared
+//     with the tree's. A mount point of the same filesystem (a bind mount)
+//     has no other device number; it is reported as busy, and nothing under
+//     it is touched either.
 //
 // name is a single file name. The caller needs the right to read and to
 // write every directory of the tree, which root has.
 func RemoveTree(ctx context.Context, parent *os.File, name string) error {
+	return removeTree(ctx, parent, name, nil)
+}
+
+// removeTree is RemoveTree. beforeOpen, which the tests set, is called with
+// the directory and the name of an entry that was found to be a directory
+// with something in it, just before the removal opens it.
+func removeTree(ctx context.Context, parent *os.File, name string, beforeOpen func(dirfd int, name string)) error {
 	if err := checkName(name); err != nil {
 		return fmt.Errorf("remove tree: %w", err)
 	}
@@ -72,7 +84,7 @@ func RemoveTree(ctx context.Context, parent *os.File, name string) error {
 	if err := unix.Fstat(pfd, &st); err != nil {
 		return fmt.Errorf("remove tree: stat %s: %w", strconv.Quote(parent.Name()), err)
 	}
-	r := &remover{ctx: ctx, dev: st.Dev, prefix: parent.Name(), top: -1}
+	r := &remover{ctx: ctx, dev: st.Dev, prefix: parent.Name(), top: -1, beforeOpen: beforeOpen}
 	return r.entry(pfd, name, 0)
 }
 
@@ -98,6 +110,8 @@ type remover struct {
 	// and moved counts the names tried for directories moved there.
 	top   int
 	moved uint64
+	// beforeOpen is a hook of the tests: see removeTree.
+	beforeOpen func(dirfd int, name string)
 }
 
 // where names an entry of the directory the removal is in.
@@ -129,11 +143,16 @@ func (r *remover) entry(dirfd int, name string, open int) error {
 			return nil
 		case errors.Is(err, unix.ENOTDIR):
 			continue // it stopped being a directory: unlink it
+		case errors.Is(err, unix.EBUSY):
+			return r.busy(dirfd, name, err)
 		case !errors.Is(err, unix.ENOTEMPTY) && !errors.Is(err, unix.EEXIST):
 			return fmt.Errorf("remove the directory %s: %w", r.where(name), err)
 		}
 		if open >= maxOpenDirs {
 			return r.moveUp(dirfd, name)
+		}
+		if r.beforeOpen != nil {
+			r.beforeOpen(dirfd, name)
 		}
 		fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		switch {
@@ -159,6 +178,18 @@ func (r *remover) entry(dirfd int, name string, open int) error {
 		}
 	}
 	return fmt.Errorf("remove %s: the entry kept changing while it was removed: something still writes to the tree", r.where(name))
+}
+
+// busy explains the EBUSY of the removal of a directory: the kernel gives
+// it for a mount point, whatever is mounted there, before it looks at what
+// the directory holds. A directory whose device number is not the tree's is
+// the root of another filesystem.
+func (r *remover) busy(dirfd int, name string, busy error) error {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil && st.Dev != r.dev {
+		return fmt.Errorf("%s is %w than the tree it is in: a filesystem is mounted there, and what it holds is not removed", r.where(name), ErrOtherFilesystem)
+	}
+	return fmt.Errorf("remove the directory %s: %w: it is a mount point, or something is using it", r.where(name), busy)
 }
 
 // directory empties the directory behind fd, which entry opened under name,
