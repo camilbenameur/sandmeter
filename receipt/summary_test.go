@@ -1,6 +1,7 @@
 package receipt
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -113,7 +114,9 @@ func hostile() []string {
 	for r := rune(0x7f); r <= 0x9f; r++ {
 		out = append(out, "c1-"+string(r)+"-")
 	}
-	for _, r := range []rune{0x061c, 0x200b, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2028, 0x2029, 0x2066, 0x2067, 0x2068, 0x2069, 0xfeff, 0x00a0, 0x00ad, 0xe0001} {
+	for _, r := range []rune{0x061c, 0x200b, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2028, 0x2029, 0x2066, 0x2067, 0x2068, 0x2069, 0xfeff, 0x00a0, 0x00ad, 0xe0001,
+		// Printable to the standard library, drawn as nothing or as a blank.
+		0x3164, 0x115f, 0x1160, 0xffa0, 0x2800, 0x034f, 0x180b, 0xfe00, 0xfe0f, 0xe0100, 0x2003, 0x3000} {
 		out = append(out, "bidi-"+string(r)+"-")
 	}
 	return out
@@ -130,7 +133,8 @@ func forbidden(s string) (rune, bool) {
 		case r == '\n':
 		case r < 0x20, r >= 0x7f && r <= 0x9f,
 			r == 0x061c, r == 0x200b, r == 0x200e, r == 0x200f, r >= 0x202a && r <= 0x202e, r == 0x2028, r == 0x2029,
-			r >= 0x2066 && r <= 0x2069, r == 0xfeff, r == 0x00a0, r == 0x00ad, r >= 0xe0000 && r <= 0xe007f:
+			r >= 0x2066 && r <= 0x2069, r == 0xfeff, r == 0x00a0, r == 0x00ad, r >= 0xe0000 && r <= 0xe007f,
+			r == 0x3164, r == 0x115f, r == 0x1160, r == 0xffa0, r == 0x2800, r == 0x034f, r == 0x180b, r >= 0xfe00 && r <= 0xfe0f, r >= 0xe0100 && r <= 0xe01ef, r == 0x2003, r == 0x3000:
 			return r, true
 		}
 	}
@@ -358,5 +362,40 @@ func TestSummaryListsAreBounded(t *testing.T) {
 		if !strings.Contains(s, want) {
 			t.Errorf("the summary lacks %q", want)
 		}
+	}
+}
+
+// TestInvisibleCharactersDoNotMakeTwoNamesLookAlike: a Hangul filler is a
+// printable letter to the standard library and draws as nothing, so
+// quoting alone would print two different arguments as the same text.
+func TestInvisibleCharactersDoNotMakeTwoNamesLookAlike(t *testing.T) {
+	filler := string(rune(0x3164))
+	a, b := quoteArgv([]string{"a" + filler + "b"}), quoteArgv([]string{"ab"})
+	if a == b || strings.Contains(a, filler) {
+		t.Errorf("%q and %q print as %s and %s", "a"+filler+"b", "ab", a, b)
+	}
+	if want := `"a` + string(rune(92)) + `u3164b"`; a != want {
+		t.Errorf("an argument with a filler prints as %s, want %s", a, want)
+	}
+	for in, want := range map[string]string{
+		"plain text":         `"plain text"`,
+		"caf\u00e9 \u65e5":   "",
+		"\U0001F600":         "",
+		"tab\there \"q\" \\": "",
+		"\xff\u3164\xfe":     `"\xff\u3164\xfe"`,
+		"\U000e0100":         `"\U000e0100"`,
+	} {
+		got := quote(in)
+		if want == "" {
+			want = strconv.Quote(in)
+		}
+		if got != want {
+			t.Errorf("quote(%q) = %s, want %s", in, got, want)
+		}
+	}
+	// A recorded name that is already in its quoted form is still checked.
+	text, escaped := EscapeName("caf\xe9" + filler)
+	if got := name(text, escaped); strings.Contains(got, filler) || !strings.Contains(got, `\xe9`) {
+		t.Errorf("a quoted name with a filler prints as %s", got)
 	}
 }

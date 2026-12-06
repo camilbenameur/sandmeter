@@ -30,8 +30,10 @@ func Summary(r Receipt) string {
 // line. Paths, link targets, requested names and error texts are printed
 // quoted, and every other text is quoted as soon as it holds anything but
 // printable characters: C0 and C1 controls, DEL, the characters that change
-// the direction of text, line separators and invisible characters all come
-// out as escapes.
+// the direction of text, line separators, spaces other than the plain one
+// and the invisible characters (the Hangul fillers, the variation selectors,
+// the braille blank, the other default-ignorable characters) all come out as
+// escapes.
 //
 // A measurement that was not taken prints as "not measured", never as 0.
 func Summarize(v Verified) string {
@@ -71,12 +73,54 @@ func plain(s string) string {
 	}
 	for i := 0; i < len(s); {
 		r, size := utf8.DecodeRuneInString(s[i:])
-		if (r == utf8.RuneError && size == 1) || !unicode.IsPrint(r) || r == '"' || r == '\\' {
-			return strconv.Quote(s)
+		if (r == utf8.RuneError && size == 1) || !unicode.IsPrint(r) || invisible(r) || r == '"' || r == '\\' {
+			return quote(s)
 		}
 		i += size
 	}
 	return s
+}
+
+// invisible reports whether r is a printable character that draws nothing, or
+// draws as a blank: the Hangul fillers, the combining grapheme joiner, the
+// variation selectors and the other default-ignorable characters that are not
+// format characters, and the braille blank. unicode.IsPrint accepts them
+// (they are letters, marks and symbols), so quoting alone would print "a" and
+// "a" followed by a filler and "b" as lines that look like the same text.
+func invisible(r rune) bool {
+	return r == 0x2800 ||
+		unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) ||
+		unicode.Is(unicode.Variation_Selector, r)
+}
+
+// quote is strconv.Quote with the invisible characters escaped as well: the
+// quoted form of a text that holds one shows it, as \uXXXX. Everything else
+// is written as strconv.Quote writes it.
+func quote(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	start := 0
+	flush := func(end int) {
+		if end > start {
+			q := strconv.Quote(s[start:end])
+			b.WriteString(q[1 : len(q)-1])
+		}
+	}
+	for i, r := range s {
+		if !invisible(r) {
+			continue
+		}
+		flush(i)
+		if r <= 0xffff {
+			fmt.Fprintf(&b, `\u%04x`, r)
+		} else {
+			fmt.Fprintf(&b, `\U%08x`, r)
+		}
+		start = i + utf8.RuneLen(r)
+	}
+	flush(len(s))
+	b.WriteByte('"')
+	return b.String()
 }
 
 // quoteArgv prints a command one quoted element at a time.
@@ -86,7 +130,7 @@ func quoteArgv(argv []string) string {
 	}
 	parts := make([]string, len(argv))
 	for i, a := range argv {
-		parts[i] = strconv.Quote(a)
+		parts[i] = quote(a)
 	}
 	return strings.Join(parts, " ")
 }
@@ -100,10 +144,10 @@ func name(text string, escaped bool) string {
 		// A v1 receipt is not checked for this, so the flag is not believed:
 		// a text that is not the quoted form it claims to be is quoted.
 		if raw, err := strconv.Unquote(text); err == nil && strconv.Quote(raw) == text {
-			return text
+			return quote(raw)
 		}
 	}
-	return strconv.Quote(text)
+	return quote(text)
 }
 
 func signer(p *printer, keyID string, origin KeyOrigin) {
@@ -273,12 +317,12 @@ func renderV2(r RecordV2, keyID string, origin KeyOrigin) string {
 	case r.Stop != nil:
 		p.line("stop", "%s", plain(r.Stop.Reason))
 		if r.Stop.Error != "" {
-			p.line("error", "%s", strconv.Quote(r.Stop.Error))
+			p.line("error", "%s", quote(r.Stop.Error))
 		}
 	case r.Interrupted != nil:
 		in := r.Interrupted
 		p.line("command", "%s", quoteArgv(in.Argv))
-		p.line("workdir", "%s", strconv.Quote(in.Workdir))
+		p.line("workdir", "%s", quote(in.Workdir))
 		p.line("result", "unknown: the service died before the end of this command was recorded")
 		p.line("intent", "written %s; whether the command ran, and what it did, is not known", in.IntentTime.UTC().Format(time.RFC3339))
 		p.line("policy", "%s", plain(in.PolicySHA256))
@@ -290,7 +334,7 @@ func renderCommand(p *printer, seq uint64, c *CommandV2) {
 	p.line("image", "%s", plain(c.Image.Digest))
 	p.line("policy", "%s", plain(c.PolicySHA256))
 	p.line("command", "%s", quoteArgv(c.Argv))
-	p.line("workdir", "%s", strconv.Quote(c.Workdir))
+	p.line("workdir", "%s", quote(c.Workdir))
 
 	o := c.Outcome
 	switch o.Status {
@@ -305,9 +349,9 @@ func renderCommand(p *printer, seq uint64, c *CommandV2) {
 		}
 		p.line("result", "%s", result)
 	case StatusExecFailed:
-		p.line("result", "could not be started, exit %s: %s", optional(o.ExitCode), strconv.Quote(o.Error))
+		p.line("result", "could not be started, exit %s: %s", optional(o.ExitCode), quote(o.Error))
 	case StatusSetupFailed:
-		p.line("result", "did not run, the sandbox could not be set up: %s", strconv.Quote(o.Error))
+		p.line("result", "did not run, the sandbox could not be set up: %s", quote(o.Error))
 	default:
 		p.line("result", "%s", plain(o.Status))
 	}
@@ -332,7 +376,7 @@ func renderCommand(p *printer, seq uint64, c *CommandV2) {
 	p.line("diff", "%d add, %d modify, %d delete, %d opaque since %s; %s; %s",
 		d.Counts.Added, d.Counts.Modified, d.Counts.Deleted, d.Counts.Opaque, base(d.Base), status, exact)
 	if d.Error != "" {
-		p.item("error: %s", strconv.Quote(d.Error))
+		p.item("error: %s", quote(d.Error))
 	}
 	for i, e := range d.Entries {
 		if i == summaryListed {
@@ -361,7 +405,7 @@ func renderCommand(p *printer, seq uint64, c *CommandV2) {
 	case n.Complete:
 		p.line("network", "mode %s; %d allowed, %d denied; the list is complete", plain(n.Mode), allowed, denied)
 	default:
-		p.line("network", "mode %s; %d allowed, %d denied; the list is incomplete: %s", plain(n.Mode), allowed, denied, strconv.Quote(n.Incomplete))
+		p.line("network", "mode %s; %d allowed, %d denied; the list is incomplete: %s", plain(n.Mode), allowed, denied, quote(n.Incomplete))
 	}
 	listed := 0
 	for _, f := range n.Flows {
@@ -373,7 +417,7 @@ func renderCommand(p *printer, seq uint64, c *CommandV2) {
 			break
 		}
 		listed++
-		target := strconv.Quote(f.Name)
+		target := quote(f.Name)
 		if f.Name == "" {
 			target = fmt.Sprintf("an invalid target of %d bytes", f.InvalidBytes)
 		}
@@ -383,7 +427,7 @@ func renderCommand(p *printer, seq uint64, c *CommandV2) {
 	k := c.Counters
 	p.line("counters", "scope %s", plain(k.Scope))
 	if k.Error != "" {
-		p.item("error: %s", strconv.Quote(k.Error))
+		p.item("error: %s", quote(k.Error))
 	}
 	p.line("memory", "%s", measured(k.MemoryPeakBytes, func(v int64) string { return mebibytes(v) + " peak" }))
 	p.line("cpu", "%s", measured(k.CPUUsageUsec, func(v int64) string { return (time.Duration(v) * time.Microsecond).String() }))
@@ -397,7 +441,7 @@ func renderCommand(p *printer, seq uint64, c *CommandV2) {
 	var off []string
 	for _, ctl := range enf.Controls {
 		if !ctl.Enforced {
-			off = append(off, fmt.Sprintf("%s (%s)", plain(ctl.ID), strconv.Quote(ctl.Reason)))
+			off = append(off, fmt.Sprintf("%s (%s)", plain(ctl.ID), quote(ctl.Reason)))
 		}
 	}
 	if len(off) == 0 {
@@ -422,7 +466,7 @@ func renderCommand(p *printer, seq uint64, c *CommandV2) {
 		p.line("project", "%s", project)
 	}
 	for _, e := range c.Errors {
-		p.line("error", "%s", strconv.Quote(e))
+		p.line("error", "%s", quote(e))
 	}
 }
 
