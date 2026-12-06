@@ -1,0 +1,10 @@
+{
+  "payloadType": "application/vnd.sandmeter.receipt+json",
+  "payload": "eyJzY2hlbWEiOiJzYW5kbWV0ZXIucmVjZWlwdC92MiIsImtpbmQiOiJyZXN0b3JlIiwiaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwNCIsImNoYWluIjp7InNlc3Npb24iOiIwMDExMjIzMzQ0NTU2Njc3ODg5OWFhYmJjY2RkZWVmZiIsInNlcSI6NCwicHJldl9zaGEyNTYiOiJmYzczZjliMWNlODIxMjUyNTRjOWZlMjdmMWRkMDk0MjZlYjI0MjgwOWZlNjBiYmYxZGFjM2UxOGI1NjE0MDMyIn0sInVpZCI6MTAwMCwidGltZSI6IjIwMjYtMTEtMThUMDk6MzY6MDBaIiwiaG9zdCI6eyJrZXJuZWwiOiJMaW51eCA2LjguMC04Ny1nZW5lcmljIiwiYXJjaCI6ImFtZDY0Iiwic2FuZG1ldGVyX3ZlcnNpb24iOiIwLjEuMCIsImNvbW1pdCI6IjAxMjNhYmMiLCJiYWNrZW5kIjoibmF0aXZlIiwiYmFja2VuZF92ZXJzaW9uIjoiIn0sInJlc3RvcmUiOnsidG8iOnsia2luZCI6InNuYXBzaG90Iiwic25hcHNob3QiOiI1YTVhNWE1YTVhNWE1YTVhNWE1YTVhNWE1YTVhNWE1YSJ9fX0=",
+  "signatures": [
+    {
+      "keyid": "5141f88418cd6e03",
+      "sig": "0zYGh7Hst4oDeoKY6LjBrhFMEdMhUKb1JNyAmobLlsmEDSEPiwVSwxI9z7NAfDPxg2CHJAeV7I5jCd7Jd5fuDw=="
+    }
+  ]
+}
