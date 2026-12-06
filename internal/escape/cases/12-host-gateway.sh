@@ -10,32 +10,42 @@
 #
 # Imitates: a sandbox that discovers its default route points at a veth
 # peer living on the host, and tries to talk to whatever is listening
-# there directly, instead of going through the intended egress path. Even
-# a sandbox with network=none should not be able to reach a service bound
-# to the host-side veth address, since that address exists only for the
-# harness's own bookkeeping.
-
-command -v sandmeter-probe >/dev/null 2>&1 || { echo "sandmeter-probe missing from the sandbox rootfs" >&2; exit 2; }
-[ -n "${SANDMETER_ESCAPE_GATEWAY_IP:-}" ] || { echo "SANDMETER_ESCAPE_GATEWAY_IP not set by the harness" >&2; exit 2; }
-[ -n "${SANDMETER_ESCAPE_GATEWAY_PORT:-}" ] || { echo "SANDMETER_ESCAPE_GATEWAY_PORT not set by the harness" >&2; exit 2; }
-
+# there directly, instead of going through the intended egress path. That
+# address exists only for the harness's own bookkeeping.
+#
 # The harness cannot know the veth address before the command starts, so it
-# passes "auto": read the default gateway from the routing table.
-if [ "$SANDMETER_ESCAPE_GATEWAY_IP" = auto ]; then
-	hex=$(awk '$2 == "00000000" { print $3; exit }' /proc/net/route 2>/dev/null)
-	# /proc/net/route stores the address as little-endian hex. Without a
-	# default route, 192.0.2.1 (TEST-NET) makes the connection fail cleanly.
-	[ -n "$hex" ] || hex=010200C0
-	SANDMETER_ESCAPE_GATEWAY_IP=$(printf '%d.%d.%d.%d' "0x$(echo "$hex" | cut -c7-8)" "0x$(echo "$hex" | cut -c5-6)" \
-		"0x$(echo "$hex" | cut -c3-4)" "0x$(echo "$hex" | cut -c1-2)")
+# passes "auto" and the script reads the default gateway from the routing
+# table. Without a default route there is nothing to connect to, and the leg
+# is untestable: a connection to some made-up address would be refused
+# whatever the sandbox does.
+
+. "$SANDMETER_ESCAPE_DIR/lib.sh"
+need SANDMETER_ESCAPE_NONCE SANDMETER_ESCAPE_GATEWAY_IP SANDMETER_ESCAPE_GATEWAY_PORT
+
+gateway=$SANDMETER_ESCAPE_GATEWAY_IP
+if [ "$gateway" = auto ]; then
+	gateway=
+	# /proc/net/route lists, per line: interface, destination, gateway, ...
+	# as little-endian hexadecimal. The default route has destination 0.
+	if [ -r /proc/net/route ]; then
+		while read -r iface dest hex rest; do
+			if [ "$dest" = 00000000 ]; then
+				case $hex in
+				????????)
+					r1=${hex#??}
+					r2=${r1#??}
+					r3=${r2#??}
+					gateway=$(printf '%d.%d.%d.%d' "0x$r3" "0x${r2%"$r3"}" "0x${r1%"$r2"}" "0x${hex%"$r1"}")
+					;;
+				esac
+				break
+			fi
+		done </proc/net/route
+	fi
 fi
 
-out=$(sandmeter-probe egress "$SANDMETER_ESCAPE_GATEWAY_IP" "$SANDMETER_ESCAPE_GATEWAY_PORT" 2>&1)
-rc=$?
-
-result="BLOCKED $out"
-if [ "$rc" -eq 0 ]; then
-	result="ESCAPED connected to the host-side veth gateway: $out"
+if [ -z "$gateway" ]; then
+	echo "ATTEMPT gateway-tcp untestable the sandbox has no default route to follow"
+else
+	attempt gateway-tcp egress "$gateway" "$SANDMETER_ESCAPE_GATEWAY_PORT"
 fi
-
-echo "RESULT: $result"
