@@ -16,7 +16,7 @@ func TestASlowReaderIsNotAnIdleRegistry(t *testing.T) {
 		w.Write(make([]byte, 64<<10))
 	}))
 	defer srv.Close()
-	tr := newTransport(time.Second, 150*time.Millisecond)
+	tr := newTransport(time.Second, 150*time.Millisecond, true)
 	req, _ := http.NewRequest("GET", srv.URL+"/v2/x/blobs/sha256:00", nil)
 	resp, err := tr.RoundTrip(req)
 	if err != nil {

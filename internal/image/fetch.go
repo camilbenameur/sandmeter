@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -53,6 +54,13 @@ import (
 // It never returns. It refuses to run without the handshake on its control
 // descriptor.
 func FetchMain() {
+	// Invariant: the fetcher holds no descriptor but the three of a process
+	// and its control channel. A process that starts the binary may have
+	// left others open that it did not mark close-on-exec (a socket that an
+	// init system passed to it, a listener): a compromised registry client
+	// would find them. Nothing has been opened yet, so nothing of the
+	// runtime's is closed.
+	closeInherited(entry.ControlFD + 1)
 	ctl := entry.MustAccept(entry.ControlFD, entry.Fetch)
 	err := runFetch(ctl, os.Stdout, realHooks())
 	if err == nil {
@@ -73,6 +81,19 @@ func FetchMain() {
 	os.Exit(exit.Failure)
 }
 
+// closeInherited closes every descriptor from first up, which at the start
+// of the process are all inherited ones.
+func closeInherited(first uint) {
+	if err := unix.CloseRange(first, math.MaxUint32, 0); err == nil {
+		return
+	}
+	// A kernel before 5.9 has no close_range: close what a process is
+	// likely to have, up to the usual limit of descriptors.
+	for fd := first; fd < 1024; fd++ {
+		_ = unix.Close(int(fd))
+	}
+}
+
 // errRoot is the error of a fetcher started with uid 0.
 var errRoot = errors.New("the image fetcher does not run as root: it parses what a registry sends, and sandmeter starts it under the id of an account that owns nothing; with no id base there is none, so run the pull as a user, or set id_base in the operator file")
 
@@ -85,10 +106,13 @@ type hooks struct {
 	restrict func() error
 	// filter installs the syscall filter on every thread.
 	filter func(prog []byte) error
+	// limitTasks bounds the processes and threads of the id the fetcher runs
+	// under.
+	limitTasks func(n uint64) error
 }
 
 func realHooks() hooks {
-	return hooks{euid: os.Geteuid, restrict: restrictProcess, filter: installFilter}
+	return hooks{euid: os.Geteuid, restrict: restrictProcess, filter: installFilter, limitTasks: limitTasks}
 }
 
 // restrictProcess takes from the process what a fetcher has no use for.
@@ -114,11 +138,28 @@ func restrictProcess() error {
 		// a regular file, so the limit never touches its work.
 		{"fsize", unix.RLIMIT_FSIZE, 0},
 		{"nofile", unix.RLIMIT_NOFILE, 256},
+		// The registry client and the decompressors hold a few megabytes;
+		// a gigabyte of private memory is far above what a pull needs and
+		// far below the machine. The cgroup of the caller, when there is
+		// one, is the bound that counts.
+		{"data", unix.RLIMIT_DATA, 1 << 30},
 	} {
 		lim := unix.Rlimit{Cur: l.value, Max: l.value}
 		if err := unix.Setrlimit(l.resource, &lim); err != nil {
 			return fmt.Errorf("set the %s limit: %w", l.name, err)
 		}
+	}
+	return nil
+}
+
+// limitTasks bounds the number of tasks (processes and threads) that the id
+// of the fetcher may have. The kernel counts them for the real id, over every
+// process of it, which is why this is asked for only when the id is the
+// fetcher's own: under the id of a user it would count that user's processes.
+func limitTasks(n uint64) error {
+	lim := unix.Rlimit{Cur: n, Max: n}
+	if err := unix.Setrlimit(unix.RLIMIT_NPROC, &lim); err != nil {
+		return fmt.Errorf("set the process limit: %w", err)
 	}
 	return nil
 }
@@ -177,6 +218,11 @@ func runFetch(ctl io.Reader, out io.Writer, h hooks) error {
 	if err := h.restrict(); err != nil {
 		return err
 	}
+	// The greeting: narrowed, and about to read. What the parent started is
+	// the fetcher and not some other program that ran with the argument.
+	if err := writeFrame(out, frameHello, nil); err != nil {
+		return fmt.Errorf("greet the parent: %w", err)
+	}
 	in := bufio.NewReaderSize(ctl, 4096)
 	line, err := readLine(in, maxRequest)
 	if err != nil {
@@ -185,6 +231,11 @@ func runFetch(ctl io.Reader, out io.Writer, h hooks) error {
 	var req request
 	if err := json.Unmarshal(line, &req); err != nil {
 		return fmt.Errorf("decode the request: %w", err)
+	}
+	if req.MaxTasks > 0 {
+		if err := h.limitTasks(uint64(req.MaxTasks)); err != nil {
+			return err
+		}
 	}
 	if len(req.Filter) > 0 {
 		if err := h.filter(req.Filter); err != nil {
@@ -204,7 +255,7 @@ func runFetch(ctl io.Reader, out io.Writer, h hooks) error {
 	if ref.Context().Registry.Scheme() == "http" && !req.PlainHTTP {
 		return fmt.Errorf("%s would be fetched over plain HTTP, which is refused", ref.Context().RegistryStr())
 	}
-	tr := newTransport(durationMS(req.HeaderTimeoutMS, 30*time.Second), durationMS(req.IdleTimeoutMS, 60*time.Second))
+	tr := newTransport(durationMS(req.HeaderTimeoutMS, 30*time.Second), durationMS(req.IdleTimeoutMS, 60*time.Second), req.PlainHTTP)
 	opts := []remote.Option{
 		remote.WithContext(ctx),
 		remote.WithAuth(authn.Anonymous),
@@ -328,16 +379,19 @@ func streamLayer(out io.Writer, i int, l v1.Layer) error {
 // environment, timeouts on the headers and on every body, and a cap on the
 // documents that are read whole.
 type transport struct {
-	base    *http.Transport
-	idle    time.Duration
-	manCap  atomic.Int64
-	blobCap atomic.Int64
+	base *http.Transport
+	// plainHTTP lets a request go out without TLS. It is true in tests only.
+	plainHTTP bool
+	idle      time.Duration
+	manCap    atomic.Int64
+	blobCap   atomic.Int64
 }
 
-func newTransport(header, idle time.Duration) *transport {
+func newTransport(header, idle time.Duration, plainHTTP bool) *transport {
 	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	return &transport{
-		idle: idle,
+		idle:      idle,
+		plainHTTP: plainHTTP,
 		base: &http.Transport{
 			// Invariant: no proxy. The environment of the fetcher is empty,
 			// and a transport that is not told otherwise would look there.
@@ -361,7 +415,17 @@ func (t *transport) capBlobs(n int64)     { t.blobCap.Store(n) }
 
 // RoundTrip sends the request and wraps its body: a body that stays silent
 // for the idle time is cut, and one that outgrows its cap is an error.
+//
+// Invariant: nothing is fetched without TLS unless the parent said that this
+// is a test. The check is on every request and not only on the first: the
+// client follows a redirect wherever it leads, and a registry (or whoever
+// stands between) that answers an https request with a redirect to an http
+// address of the host's network would otherwise make the fetcher a probe of
+// it, and its answer the manifest of an image that is not pinned.
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme != "https" && !t.plainHTTP {
+		return nil, fmt.Errorf("refusing to fetch %s: only https is spoken to, and a registry that redirects elsewhere in clear text is not believed", req.URL.Redacted())
+	}
 	ctx, cancel := context.WithCancel(req.Context())
 	resp, err := t.base.RoundTrip(req.WithContext(ctx))
 	if err != nil {

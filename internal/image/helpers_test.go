@@ -217,9 +217,10 @@ type procSpawner struct {
 
 func newProcSpawner() *procSpawner {
 	return &procSpawner{hooks: hooks{
-		euid:     func() int { return 1000 },
-		restrict: func() error { return nil },
-		filter:   func([]byte) error { return nil },
+		euid:       func() int { return 1000 },
+		restrict:   func() error { return nil },
+		filter:     func([]byte) error { return nil },
+		limitTasks: func(uint64) error { return nil },
 	}}
 }
 
@@ -277,6 +278,18 @@ func (f *procFetcher) Kill() {
 	})
 }
 
+// skipAsRoot skips a test that pulls as an unprivileged process: the store
+// of such a test has no id base, which a pull as root refuses, and records
+// whiteouts where root makes real ones. The job that runs this package as
+// root has its own tests (TestRoot..., behind the integration tag), which
+// pull with an id base and judge what only root can do.
+func skipAsRoot(t testing.TB) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("a test of the unprivileged pull; the tests that run as root are the TestRoot ones")
+	}
+}
+
 // umaskSet sets the umask of the process and returns the previous one.
 func umaskSet(mask int) int { return unix.Umask(mask) }
 
@@ -284,6 +297,7 @@ func umaskSet(mask int) int { return unix.Umask(mask) }
 // registry on the loopback with a fetcher that runs in the test process.
 func newTestStore(t testing.TB) (*Store, *procSpawner) {
 	t.Helper()
+	skipAsRoot(t)
 	sp := newProcSpawner()
 	return &Store{Root: t.TempDir() + "/store", Spawner: sp, Insecure: true}, sp
 }

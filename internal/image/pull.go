@@ -15,10 +15,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/camilbenameur/sandmeter/internal/hidden/entry"
 	"github.com/camilbenameur/sandmeter/internal/layout"
 	"github.com/camilbenameur/sandmeter/internal/untar"
 )
@@ -51,6 +53,15 @@ import (
 //
 // A root process with no id base does not pull: there would be no account to
 // run the fetcher under but root's.
+//
+// The binary that calls Pull must hand control to the hidden entry points
+// before it does anything else (package hidden): the fetcher is that binary,
+// run again with an argument that selects it. One that does not is told so,
+// in the error, within a few seconds.
+//
+// A cancelled or expired ctx ends the pull, kills the fetcher and leaves no
+// layer behind; the error then wraps ctx.Err(). Store.Timeout sets a
+// deadline for callers whose context has none.
 func (s *Store) Pull(ctx context.Context, ref string) (Image, error) {
 	r, err := ParseReference(ref)
 	if err != nil {
@@ -62,6 +73,11 @@ func (s *Store) Pull(ctx context.Context, ref string) (Image, error) {
 	cfg, err := s.spawnConfig()
 	if err != nil {
 		return Image{}, err
+	}
+	if s.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.Timeout)
+		defer cancel()
 	}
 	root, err := s.open()
 	if err != nil {
@@ -80,12 +96,22 @@ func (s *Store) Pull(ctx context.Context, ref string) (Image, error) {
 	if err != nil {
 		return Image{}, err
 	}
-	p := &pull{s: s, root: root, ref: r, lim: lim, f: f, frames: newFrameReader(withIdle(f.Output(), s.idle()+30*time.Second))}
+	p := &pull{
+		s: s, root: root, ref: r, lim: lim, f: f, dedicated: cfg.SetIDs,
+		frames:     newFrameReader(withIdle(f.Output(), s.idle()+30*time.Second)),
+		streamLeft: 2*lim.MaxImageBytes + int64(lim.MaxLayers)<<20,
+	}
 	img, err := p.run(ctx)
 	if err != nil {
 		f.Kill()
 		if werr := f.Wait(); werr != nil {
 			err = fmt.Errorf("%w (%v)", err, werr)
+		}
+		// The context is what ended the pull when it is done, whatever the
+		// stream said about it: a killed fetcher leaves a short stream, and
+		// "the stream is short" is not what the caller asked to know.
+		if cerr := ctx.Err(); cerr != nil {
+			err = fmt.Errorf("pull %s: %w (%v)", r, cerr, err)
 		}
 		return Image{}, err
 	}
@@ -98,6 +124,15 @@ func (s *Store) idle() time.Duration {
 		return s.IdleTimeout
 	}
 	return 60 * time.Second
+}
+
+// floorInterval is the number of bytes of an extraction after which the free
+// space of the filesystem is looked at again: 64 MiB, or what a test set.
+func (s *Store) floorInterval() int64 {
+	if s.floorEvery > 0 {
+		return s.floorEvery
+	}
+	return 64 << 20
 }
 
 func (s *Store) header() time.Duration {
@@ -144,6 +179,56 @@ type pull struct {
 	lim    Limits
 	f      Fetcher
 	frames *frameReader
+	// dedicated says that the fetcher runs under an id of its own, which is
+	// what makes limits that count the processes of an id apply to it alone.
+	dedicated bool
+	// streamLeft is how many more bytes of layers this pull accepts from the
+	// fetcher, all layers together.
+	streamLeft int64
+}
+
+// errShort is the error of a fetcher whose stream ended before the pull was
+// done.
+var errShort = errors.New("the image fetcher stopped before it was done: the stream is short")
+
+// helloTimeout is how long a fetcher has to greet by default.
+const helloTimeout = 15 * time.Second
+
+// exitGrace is the time a fetcher that said it was done has to exit.
+const exitGrace = 5 * time.Second
+
+// maxTrailer is the most that a layer's stream may carry after the
+// end-of-archive blocks of its tar: the padding to a blocking factor that
+// tools write, and nothing more. The diff id covers it, so it is hashed,
+// but it is not content that anybody asked for.
+const maxTrailer = 1 << 20
+
+// greeting waits for the first frame, which a fetcher sends once it has
+// narrowed itself and before it reads the request.
+//
+// A program that was started as the fetcher without handing control to the
+// hidden entry points runs its own main with an argument it does not know,
+// and what it writes is not a frame, or nothing at all. That is told here,
+// in words that say what to fix, instead of as a broken protocol.
+func (p *pull) greeting() error {
+	var late atomic.Bool
+	wait := p.s.helloTimeout
+	if wait <= 0 {
+		wait = helloTimeout
+	}
+	t := time.AfterFunc(wait, func() { late.Store(true); p.f.Kill() })
+	defer t.Stop()
+	_, _, err := p.expect(frameHello)
+	if err == nil {
+		return nil
+	}
+	if late.Load() {
+		return fmt.Errorf("the image fetcher did not greet within %v: the program run as the fetcher (this binary, with the argument %s) must call hidden.Dispatch first thing in main or TestMain", wait, entry.Fetch)
+	}
+	if errors.Is(err, errProtocol) || errors.Is(err, errShort) {
+		return fmt.Errorf("the program run as the image fetcher did not behave as one (%w): it is this binary run with the argument %s, so its main or TestMain must call hidden.Dispatch before anything else", err, entry.Fetch)
+	}
+	return err
 }
 
 // fetchFailed is the error of a fetcher that reported a failure itself.
@@ -157,7 +242,7 @@ func (p *pull) expect(types ...byte) (byte, []byte, error) {
 	typ, payload, err := p.frames.next()
 	if err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return 0, nil, errors.New("the image fetcher stopped before it was done: the stream is short")
+			return 0, nil, errShort
 		}
 		return 0, nil, err
 	}
@@ -172,7 +257,8 @@ func (p *pull) expect(types ...byte) (byte, []byte, error) {
 	return 0, nil, fmt.Errorf("%w: a frame %q where one of %q was due", errProtocol, typ, types)
 }
 
-func (p *pull) run(ctx context.Context) (Image, error) {
+// request is what the fetcher is told to fetch and under which limits.
+func (p *pull) request() request {
 	req := request{
 		Ref:             p.ref.Key(),
 		OS:              "linux",
@@ -183,7 +269,17 @@ func (p *pull) run(ctx context.Context) (Image, error) {
 		IdleTimeoutMS:   p.s.idle().Milliseconds(),
 		Filter:          p.s.FetchFilter,
 	}
-	line, err := json.Marshal(req)
+	if p.dedicated {
+		req.MaxTasks = fetchMaxTasks
+	}
+	return req
+}
+
+func (p *pull) run(ctx context.Context) (Image, error) {
+	if err := p.greeting(); err != nil {
+		return Image{}, err
+	}
+	line, err := json.Marshal(p.request())
 	if err != nil {
 		return Image{}, err
 	}
@@ -253,7 +349,7 @@ func (p *pull) run(ctx context.Context) (Image, error) {
 		return Image{}, err
 	}
 	p.f.Control().Close()
-	if err := p.f.Wait(); err != nil {
+	if err := waitForExit(p.f, exitGrace); err != nil {
 		return Image{}, err
 	}
 
@@ -285,6 +381,10 @@ func (p *pull) run(ctx context.Context) (Image, error) {
 // cannot take, before anything is downloaded: the layers that are not
 // in the store, at the size their manifest gives, with the floor that
 // must remain.
+//
+// The sizes are the registry's word, so their sum is taken with a ceiling:
+// sizes that add up past what an int64 holds are a sum nobody can pay, not a
+// negative number that passes.
 func (p *pull) checkSpace(v *verified, dirs []string) error {
 	var need int64
 	counted := map[string]bool{}
@@ -293,27 +393,70 @@ func (p *pull) checkSpace(v *verified, dirs []string) error {
 			continue
 		}
 		counted[d] = true
-		need += v.layerSizes[i]
+		if size := v.layerSizes[i]; size > math.MaxInt64-need {
+			need = math.MaxInt64
+		} else {
+			need += size
+		}
 	}
 	if len(counted) == 0 {
 		return nil
 	}
 	dir := filepath.Join(p.root, "layers")
-	var st unix.Statfs_t
-	if err := unix.Statfs(dir, &st); err != nil {
-		return fmt.Errorf("measure the free space of %s: %w", dir, err)
+	st, err := p.statfs(dir)
+	if err != nil {
+		return err
 	}
 	free := int64(st.Bavail) * int64(st.Bsize)
-	if free < need+p.lim.MinFreeBytes {
+	// free-floor, not need+floor: need can be as large as an int64.
+	if free-p.lim.MinFreeBytes < need {
 		return fmt.Errorf("not enough free space for %s in %s: the layers to download are %d bytes, %d bytes are free and %d must stay free; free some space, or move the store to a larger filesystem",
 			p.ref, dir, need, free, p.lim.MinFreeBytes)
 	}
+	return p.checkInodes(dir, st)
+}
+
+func (p *pull) statfs(dir string) (unix.Statfs_t, error) {
+	var st unix.Statfs_t
+	fn := p.s.statfs
+	if fn == nil {
+		fn = unix.Statfs
+	}
+	if err := fn(dir, &st); err != nil {
+		return st, fmt.Errorf("measure the free space of %s: %w", dir, err)
+	}
+	return st, nil
+}
+
+func (p *pull) checkInodes(dir string, st unix.Statfs_t) error {
 	// Some filesystems have no inode count: a total of zero.
 	if st.Files > 0 && int64(st.Ffree) < p.lim.MinFreeInodes {
 		return fmt.Errorf("not enough free inodes for %s in %s: %d are free and %d must stay free; free some inodes, or move the store to another filesystem",
 			p.ref, dir, st.Ffree, p.lim.MinFreeInodes)
 	}
 	return nil
+}
+
+// checkFloor looks again at the free space while a layer is being
+// extracted.
+//
+// Invariant: the state filesystem keeps its floor of free space and inodes
+// for the whole of an extraction, not only at its start. What a manifest
+// says a layer weighs is the weight of the compressed bytes, and a layer
+// that expands a thousand fold passes the first check; this one is what
+// stops it, within the bytes of one interval, long before the filesystem is
+// full.
+func (p *pull) checkFloor(layer string) error {
+	dir := filepath.Join(p.root, "layers")
+	st, err := p.statfs(dir)
+	if err != nil {
+		return err
+	}
+	if free := int64(st.Bavail) * int64(st.Bsize); free < p.lim.MinFreeBytes {
+		return fmt.Errorf("not enough free space in %s while layer %s of %s is extracted: %d bytes are free and %d must stay free; the layer is larger than the manifest says. Free some space, or move the store to a larger filesystem",
+			dir, layer, p.ref, free, p.lim.MinFreeBytes)
+	}
+	return p.checkInodes(dir, st)
 }
 
 // layer makes the layer at position i usable, under the lock of its
@@ -347,7 +490,9 @@ func (p *pull) layer(ctx context.Context, i int, hexID, dir string, budget int64
 	}
 
 	// Same filesystem as the final directory, so that the rename is one.
-	tmp, err := os.MkdirTemp(base, ".tmp-")
+	// The name says which layer the tree is for: the sweep leaves a tree
+	// alone while the lock of that layer, which is held here, is held.
+	tmp, err := os.MkdirTemp(base, tempTreePrefix+hexID+"-")
 	if err != nil {
 		return LayerStats{}, false, fmt.Errorf("create the temporary layer: %w", err)
 	}
@@ -401,7 +546,7 @@ func (p *pull) fetchLayer(ctx context.Context, i int, hexID, tmp string, maxByte
 	}
 	// What the tar reader consumes is more than the content it writes: the
 	// headers and the padding. The stream is cut well above that.
-	ls := &layerStream{p: p, left: 2*maxBytes + 1<<20}
+	ls := &layerStream{p: p, layer: "sha256:" + hexID, left: 2*maxBytes + 1<<20}
 	h := sha256.New()
 	stats, err := untar.Extract(ctx, io.TeeReader(ls, h), tmp, untar.Options{
 		IDShift:    p.s.IDShift,
@@ -416,9 +561,15 @@ func (p *pull) fetchLayer(ctx context.Context, i int, hexID, tmp string, maxByte
 		return stats, fmt.Errorf("extract: %w", err)
 	}
 	// The tar reader stops at the end-of-archive blocks; what follows is
-	// padding that the diff id covers.
-	if _, err := io.Copy(h, ls); err != nil {
+	// padding that the diff id covers, and it is a few blocks. A stream that
+	// goes on is a fetcher or a registry that wants the parent to hash for
+	// as long as it likes.
+	n, err := io.Copy(h, io.LimitReader(ls, maxTrailer+1))
+	if err != nil {
 		return stats, err
+	}
+	if n > maxTrailer {
+		return stats, fmt.Errorf("%w: the layer goes on for more than %d bytes after the end of its archive", untar.ErrLimit, maxTrailer)
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != hexID {
 		return stats, fmt.Errorf("the layer hashes to sha256:%s, not to the diff id %s that the configuration gives", got, "sha256:"+hexID)
@@ -429,11 +580,14 @@ func (p *pull) fetchLayer(ctx context.Context, i int, hexID, tmp string, maxByte
 // layerStream is the data frames of one layer as a reader. It ends at the
 // end frame, and fails on anything else that is not data.
 type layerStream struct {
-	p    *pull
-	buf  []byte
-	left int64
-	done bool
-	err  error
+	p     *pull
+	layer string
+	buf   []byte
+	left  int64
+	// sinceFloor counts the bytes since the free space was last looked at.
+	sinceFloor int64
+	done       bool
+	err        error
 }
 
 func (l *layerStream) Read(b []byte) (int, error) {
@@ -454,9 +608,18 @@ func (l *layerStream) Read(b []byte) (int, error) {
 			return 0, io.EOF
 		}
 		l.left -= int64(len(payload))
-		if l.left < 0 {
+		l.p.streamLeft -= int64(len(payload))
+		if l.left < 0 || l.p.streamLeft < 0 {
 			l.err = fmt.Errorf("%w: the stream of the layer is longer than it can be", untar.ErrLimit)
 			return 0, l.err
+		}
+		l.sinceFloor += int64(len(payload))
+		if every := l.p.s.floorInterval(); l.sinceFloor >= every {
+			l.sinceFloor = 0
+			if err := l.p.checkFloor(l.layer); err != nil {
+				l.err = err
+				return 0, err
+			}
 		}
 		l.buf = payload
 	}
@@ -645,4 +808,22 @@ func verifyImage(ref Reference, index, manifest, config []byte, lim Limits, arch
 	v.diffIDs = c.RootFS.DiffIDs
 	v.config = Config{Env: c.Config.Env, Entrypoint: c.Config.Entrypoint, Cmd: c.Config.Cmd, WorkingDir: c.Config.WorkingDir, User: c.Config.User}
 	return v, nil
+}
+
+// waitForExit waits for the fetcher to end, which it does as soon as it has
+// said it is done. One that does not within grace is killed: it has nothing
+// more to say, and the pull is not to wait for it.
+func waitForExit(f Fetcher, grace time.Duration) error {
+	ended := make(chan error, 1)
+	go func() { ended <- f.Wait() }()
+	t := time.NewTimer(grace)
+	defer t.Stop()
+	select {
+	case err := <-ended:
+		return err
+	case <-t.C:
+		f.Kill()
+		<-ended
+		return fmt.Errorf("the image fetcher said it was done and did not exit within %v; it was killed", grace)
+	}
 }

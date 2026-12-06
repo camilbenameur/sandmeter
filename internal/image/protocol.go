@@ -25,6 +25,12 @@ import (
 
 // Frame types.
 const (
+	// frameHello is the first frame of every stream, and has no payload. A
+	// fetcher sends it once it has narrowed itself and before it reads the
+	// request, so that the parent knows that what it started is a fetcher
+	// and not a program that ran its own main with an argument it does not
+	// know.
+	frameHello byte = 'H'
 	// frameIndex carries the raw bytes of an image index, when the reference
 	// resolved to one. At most maxDocFrame bytes.
 	frameIndex byte = 'I'
@@ -72,7 +78,7 @@ func limitOf(typ byte) (int, bool) {
 		return maxDataFrame, true
 	case frameError:
 		return maxErrorFrame, true
-	case frameLayerEnd, frameDone:
+	case frameLayerEnd, frameDone, frameHello:
 		return 0, true
 	}
 	return 0, false
@@ -164,7 +170,18 @@ type request struct {
 	// on itself before it speaks to anybody, in the kernel's layout, or
 	// empty for none.
 	Filter []byte `json:"filter,omitempty"`
+	// MaxTasks, when it is not zero, is the number of processes and threads
+	// the fetcher's id may have, as a limit of the kernel. It is set when the
+	// fetcher runs under an id of its own, because the kernel counts the
+	// tasks of an id and not of a process: under the id of a user, who has
+	// many, the limit would stop the fetcher from starting a thread.
+	MaxTasks int `json:"max_tasks,omitempty"`
 }
+
+// fetchMaxTasks is the limit that the parent asks for. A fetcher has a few
+// dozen threads, and the pulls that run at once share the id: this is above
+// all of them and far below what a fork bomb needs.
+const fetchMaxTasks = 4096
 
 // The commands after the request, one per line.
 const (

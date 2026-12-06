@@ -67,15 +67,81 @@ func TestPullAndLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	byDigest, err := s.Load("example.invalid/whatever@" + img.Digest)
+	parsed, err := ParseReference(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	underName := parsed.Name() + "@" + img.Digest
+	byDigest, err := s.Load(underName)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if byRef.Digest != img.Digest || byDigest.Digest != img.Digest || len(byRef.Layers) != 2 || byRef.Ref != ref {
 		t.Fatalf("Load mismatch: %+v / %+v", byRef, byDigest)
 	}
-	if byDigest.Ref != "example.invalid/whatever@"+img.Digest {
+	if byDigest.Ref != underName {
 		t.Errorf("a Load by digest reports the reference %q, not the one it was given", byDigest.Ref)
+	}
+}
+
+// What an operator pulled under one name is not usable under another by
+// whoever knows its digest: the rules of who may use an image are written
+// over names, and the digest of a public image is no secret.
+func TestADigestIsNotLookedUpUnderAnotherName(t *testing.T) {
+	ref := pushTestImage(t)
+	s, _ := newTestStore(t)
+	img, err := s.Pull(context.Background(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParseReference(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []string{
+		"docker.io/library/other@" + img.Digest,
+		parsed.Registry + "/test/other@" + img.Digest,
+		parsed.Registry + "/test/img-2@" + img.Digest,
+		parsed.Name() + "x@" + img.Digest,
+	} {
+		got, err := s.Load(other)
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Load(%s) = %+v, %v; want the image to be unknown under that name", other, got, err)
+		}
+	}
+	// Under its own name, the digest finds it, and the name is the one asked.
+	got, err := s.Load(parsed.Name() + "@" + img.Digest)
+	if err != nil || got.Digest != img.Digest {
+		t.Fatalf("Load under its own name = %+v, %v", got, err)
+	}
+}
+
+// A digest of an index that listed the image is found under the name that
+// was pulled, as the manifest's is.
+func TestTheDigestOfTheIndexIsFoundUnderItsName(t *testing.T) {
+	tr := newRegistry(t)
+	img := makeImage(t, tarLayer(t, fileE("a", "a", 0o644)))
+	idx := mutate.AppendManifests(empty.Index, mutate.IndexAddendum{
+		Add:        img,
+		Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: runtime.GOARCH}},
+	})
+	ref := tr.push(t, "test/idx", "v1", idx)
+	s, _ := newTestStore(t)
+	pulled, err := s.Pull(context.Background(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pulled.IndexDigest == "" {
+		t.Fatal("the pull of an index recorded no index digest")
+	}
+	parsed, _ := ParseReference(ref)
+	for _, d := range []string{pulled.IndexDigest, pulled.Digest} {
+		if _, err := s.Load(parsed.Name() + "@" + d); err != nil {
+			t.Errorf("Load by %s: %v", d, err)
+		}
+	}
+	if _, err := s.Load(parsed.Registry + "/test/else@" + pulled.IndexDigest); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the index digest under another name: %v", err)
 	}
 }
 
@@ -444,6 +510,7 @@ func TestARelativeRootIsMadeAbsolute(t *testing.T) {
 	}
 	defer os.Chdir(old)
 	ref := pushTestImage(t)
+	skipAsRoot(t)
 	s := &Store{Root: "relative-store", Spawner: newProcSpawner(), Insecure: true}
 	img, err := s.Pull(context.Background(), ref)
 	if err != nil {

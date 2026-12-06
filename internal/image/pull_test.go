@@ -135,9 +135,13 @@ func serveLayer(out io.Writer, i int, tar []byte) error {
 
 // scripted starts fetchers that run a script.
 type scripted struct {
-	d      docs
-	run    script
-	exit   error
+	d    docs
+	run  script
+	exit error
+	// raw, when it is not nil, is what a program that is no fetcher writes
+	// instead of the greeting, or nothing at all when it is empty; the
+	// script is not run.
+	raw    []byte
 	mu     sync.Mutex
 	killed int
 }
@@ -155,6 +159,20 @@ func (s *scripted) Spawn(ctx context.Context, cfg SpawnConfig) (Fetcher, error) 
 	f := &scriptedFetcher{s: s, ctlW: ctlW, outR: outR, done: make(chan struct{})}
 	go func() {
 		defer close(f.done)
+		if s.raw != nil {
+			if len(s.raw) > 0 {
+				outW.Write(s.raw)
+			} else {
+				// Says nothing at all, until it is killed.
+				io.Copy(io.Discard, ctlR)
+			}
+			outW.CloseWithError(io.EOF)
+			return
+		}
+		if err := writeFrame(outW, frameHello, nil); err != nil {
+			outW.CloseWithError(err)
+			return
+		}
 		in := bufio.NewReader(ctlR)
 		if _, err := readLine(in, maxRequest); err != nil {
 			outW.CloseWithError(err)
@@ -193,6 +211,7 @@ const pullRef = "registry.example/test/img:v1"
 
 func pullWith(t *testing.T, ref string, sc *scripted) (Image, *Store, error) {
 	t.Helper()
+	skipAsRoot(t)
 	s := &Store{Root: t.TempDir() + "/store", Spawner: sc}
 	img, err := s.Pull(context.Background(), ref)
 	return img, s, err
@@ -459,6 +478,7 @@ func TestAStreamLongerThanItCanBeIsCut(t *testing.T) {
 		}
 		return writeFrame(out, frameLayerEnd, nil)
 	}}
+	skipAsRoot(t)
 	s := &Store{Root: t.TempDir() + "/store", Spawner: sc, Limits: Limits{MaxLayerBytes: 1000}}
 	_, err := s.Pull(context.Background(), pullRef)
 	if err == nil || !strings.Contains(err.Error(), "longer") {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,9 +38,10 @@ type Fetcher interface {
 	Control() io.WriteCloser
 	// Output is what the fetcher writes: the frames.
 	Output() io.Reader
-	// Wait returns when the fetcher has ended and nil only if it ended with
-	// status 0. The error says how it ended and carries what it wrote on its
-	// standard error.
+	// Wait returns when the fetcher has ended. It is nil when it ended with
+	// status 0, and also when Kill ended it: whoever killed it knows why, and
+	// what it says is not the cause. Otherwise the error says how it ended
+	// and carries what it wrote on its standard error.
 	Wait() error
 	// Kill ends the fetcher at once. It may be called any number of times,
 	// and before or after Wait.
@@ -56,6 +58,11 @@ type Spawner interface {
 // ExecSpawner starts the fetcher by executing this very binary with the
 // hidden argument that selects it, under the ids and in the cgroup that the
 // configuration names. It is what a Store uses when its Spawner is nil.
+//
+// The binary that runs it must hand control to the hidden entry points
+// before anything else in its main or TestMain (package hidden): a binary
+// that does not runs its own main again, and the fetcher it started never
+// greets. Pull says so in its error, after a few seconds at most.
 type ExecSpawner struct{}
 
 // execFetcher is the child process of an ExecSpawner.
@@ -190,7 +197,10 @@ func (t *tail) text() string {
 	if s == "" {
 		return ""
 	}
-	return ": " + s
+	// What the fetcher writes here includes what a registry told it, and
+	// the text goes to a terminal and to logs: quoted, so that no escape
+	// sequence or control character of a stranger reaches either.
+	return ": " + strconv.Quote(s)
 }
 
 // deadliner is what a pipe offers to bound a read.

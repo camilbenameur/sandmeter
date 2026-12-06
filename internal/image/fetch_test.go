@@ -3,9 +3,12 @@ package image
 import (
 	"bufio"
 	"bytes"
+	cryptotls "crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -203,7 +206,7 @@ func TestAnIdleBodyIsCut(t *testing.T) {
 	}))
 	defer srv.Close()
 	defer close(release)
-	tr := newTransport(5*time.Second, 200*time.Millisecond)
+	tr := newTransport(5*time.Second, 200*time.Millisecond, true)
 	req, _ := http.NewRequest("GET", srv.URL+"/v2/x/blobs/sha256:00", nil)
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
@@ -230,7 +233,7 @@ func TestAStalledHeaderIsCut(t *testing.T) {
 	}))
 	defer srv.Close()
 	defer close(release)
-	tr := newTransport(200*time.Millisecond, time.Minute)
+	tr := newTransport(200*time.Millisecond, time.Minute, true)
 	req, _ := http.NewRequest("GET", srv.URL+"/v2/", nil)
 	start := time.Now()
 	if _, err := tr.RoundTrip(req); err == nil {
@@ -252,7 +255,7 @@ func TestDocumentsAreCapped(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	tr := newTransport(time.Second, time.Second)
+	tr := newTransport(time.Second, time.Second, true)
 	tr.capManifests(maxDocFrame)
 	req, _ := http.NewRequest("GET", srv.URL+"/v2/x/manifests/latest", nil)
 	resp, err := tr.RoundTrip(req)
@@ -293,7 +296,7 @@ func TestTheTransportReadsNoProxyFromTheEnvironment(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) }))
 	defer srv.Close()
-	tr := newTransport(time.Second, time.Second)
+	tr := newTransport(time.Second, time.Second, true)
 	if tr.base.Proxy != nil {
 		t.Fatal("the transport has a proxy function")
 	}
@@ -303,4 +306,92 @@ func TestTheTransportReadsNoProxyFromTheEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
+}
+
+// The invariant that nothing is fetched without TLS holds for every request
+// the client makes, the ones it makes after a redirect included.
+func TestTheTransportSpeaksOnlyHTTPS(t *testing.T) {
+	var asked atomic.Int32
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		w.Write([]byte("internal"))
+	}))
+	defer plain.Close()
+
+	// A registry over TLS that sends the client to an address in clear text.
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+"/latest/meta-data/", http.StatusTemporaryRedirect)
+	}))
+	defer secure.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(secure.Certificate())
+
+	tr := newTransport(time.Second, time.Second, false)
+	tr.base.TLSClientConfig = &cryptotls.Config{RootCAs: pool}
+	client := &http.Client{Transport: tr}
+	resp, err := client.Get(secure.URL + "/v2/x/manifests/latest")
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("a redirect from https to http was followed")
+	}
+	if !strings.Contains(err.Error(), plain.URL) || !strings.Contains(err.Error(), "https") {
+		t.Errorf("the error does not name the address it refused: %v", err)
+	}
+	if asked.Load() != 0 {
+		t.Errorf("the address in clear text was asked %d times", asked.Load())
+	}
+
+	// Without a redirect, https works, so the refusal is of the scheme.
+	ok := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) }))
+	defer ok.Close()
+	pool.AddCert(ok.Certificate())
+	resp, err = client.Get(ok.URL)
+	if err != nil {
+		t.Fatalf("a request over https: %v", err)
+	}
+	resp.Body.Close()
+
+	// A transport told that this is a test goes where it is sent.
+	tr = newTransport(time.Second, time.Second, true)
+	resp, err = (&http.Client{Transport: tr}).Get(plain.URL)
+	if err != nil {
+		t.Fatalf("a test transport: %v", err)
+	}
+	resp.Body.Close()
+}
+
+// The greeting comes after the fetcher has narrowed itself and before it
+// reads anything, and the limit on the tasks of its id before the filter,
+// which could forbid it.
+func TestTheFetcherGreetsAndLimitsItsTasksBeforeItReadsMore(t *testing.T) {
+	var order []string
+	h := hooks{
+		euid:     func() int { return 1000 },
+		restrict: func() error { order = append(order, "restrict"); return nil },
+		filter:   func([]byte) error { order = append(order, "filter"); return nil },
+		limitTasks: func(n uint64) error {
+			order = append(order, fmt.Sprintf("tasks %d", n))
+			return nil
+		},
+	}
+	var out bytes.Buffer
+	// A request that cannot be fetched: everything up to there is what is
+	// looked at.
+	err := runFetch(requestLine(t, request{Ref: "not a reference", OS: "linux", Architecture: runtime.GOARCH, MaxTasks: 4096, Filter: []byte("xxxxxxxx")}), &out, h)
+	if err == nil {
+		t.Fatal("a request for nothing was served")
+	}
+	if got := out.Bytes(); !bytes.Equal(got, []byte{frameHello, 0, 0, 0, 0}) {
+		t.Errorf("the fetcher wrote %q before it failed, want the greeting alone", got)
+	}
+	if want := "restrict,tasks 4096,filter"; strings.Join(order, ",") != want {
+		t.Errorf("order %v, want %s", order, want)
+	}
+
+	// Without a limit in the request, none is set.
+	order = nil
+	_ = runFetch(requestLine(t, request{Ref: "not a reference", OS: "linux", Architecture: runtime.GOARCH}), io.Discard, h)
+	if strings.Contains(strings.Join(order, ","), "tasks") {
+		t.Errorf("a limit was set without being asked: %v", order)
+	}
 }

@@ -29,7 +29,7 @@
 //	layers/<id base>/sha256/<diff id>   one extracted layer, an overlayfs lower dir
 //	layers/<id base>/sha256/<diff id>.complete   its marker, written last
 //	layers/<id base>/sha256/<diff id>.lock       held while the layer is extracted
-//	layers/<id base>/.tmp-*             a layer being extracted
+//	layers/<id base>/.tmp-<diff id>-*   a layer being extracted, while its lock above is held
 //
 // A layer is keyed by the id base it was extracted with, because that is
 // what its files are owned by: a layer cannot be told from the same layer
@@ -92,6 +92,11 @@ type Store struct {
 	FetchFilter []byte
 	// FetchCgroup is, when it is set, a descriptor of the cgroup directory
 	// the fetcher is started in, so that its memory and tasks are bounded.
+	// The limits the fetcher puts on itself (no new privileges, no core
+	// file, no file to write, few descriptors, a data size) do not bound
+	// the memory of its decompressors or the processes it could start: a
+	// root service that pulls images sets FetchCgroup, with the limits of a
+	// leaf cgroup, and FetchFilter, as well as an id base.
 	FetchCgroup *os.File
 	// FetchUID and FetchGID are the ids the fetcher runs under when the
 	// process that pulls is root. Zero means IDShift plus
@@ -103,6 +108,12 @@ type Store struct {
 	// headers of a response and the time any body may stay silent. Zero
 	// means 30 and 60 seconds.
 	HeaderTimeout, IdleTimeout time.Duration
+	// Timeout is the time one Pull may take from start to end. Zero means
+	// none beyond the context's own: the idle timeouts end a registry that
+	// goes silent, but one that sends a byte every few seconds satisfies
+	// them for as long as it likes, so a caller that cannot wait for ever
+	// sets this, or gives Pull a context with a deadline.
+	Timeout time.Duration
 	// TempMaxAge is the age at which a leftover temporary tree is swept.
 	// Zero means one hour.
 	TempMaxAge time.Duration
@@ -110,6 +121,14 @@ type Store struct {
 	// tests against a registry on the loopback and is never set in a
 	// product build.
 	Insecure bool
+
+	// The three below are for the tests of this package: a fetcher that does
+	// not greet is given this long, the free space is looked at every so
+	// many bytes of an extraction, and statfs is how it is looked at. Zero
+	// and nil mean 15 seconds, 64 MiB and unix.Statfs.
+	helloTimeout time.Duration
+	floorEvery   int64
+	statfs       func(path string, st *unix.Statfs_t) error
 
 	mu   sync.Mutex
 	root string
@@ -279,18 +298,19 @@ func (s *Store) open() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("make the store path absolute: %w", err)
 	}
-	// Two processes that open a store that is still empty can meet in the
-	// writing of the format file: one removes the other's temporary file
-	// as a leftover. The one that loses sees "no such file", and by its
-	// second look the winner's format file is there.
-	for attempt := 1; ; attempt++ {
-		err := layout.Ensure(abs, layout.StoreImages, discardFirstRelease(abs))
-		if err == nil {
-			break
-		}
-		if attempt == 5 || !errors.Is(err, fs.ErrNotExist) {
-			return "", fmt.Errorf("image store: %w", err)
-		}
+	// Invariant: one process at a time makes the store ready. Two processes
+	// that open a store that is still empty would meet in the writing of the
+	// format file (one removes the other's temporary file as a leftover), and
+	// two that find the first release's layout would both discard it. The
+	// lock is on the store directory itself, so it needs no file of its own
+	// and the kernel releases it if the process dies.
+	unlock, err := lockDirectory(abs)
+	if err != nil {
+		return "", fmt.Errorf("image store: %w", err)
+	}
+	defer unlock()
+	if err := layout.Ensure(abs, layout.StoreImages, discardFirstRelease(abs)); err != nil {
+		return "", fmt.Errorf("image store: %w", err)
 	}
 	for _, d := range []string{"images", "layers"} {
 		if err := mkdirPrivate(filepath.Join(abs, d)); err != nil {
@@ -299,6 +319,38 @@ func (s *Store) open() (string, error) {
 	}
 	s.root = abs
 	return abs, nil
+}
+
+// lockDirectory takes an exclusive flock on the directory dir, creating it
+// closed to everybody but its owner when it is not there, and returns the
+// function that releases it.
+//
+// A path that cannot be opened as a directory without following a link is
+// not locked: layout.Ensure, which runs next, says what is wrong with it,
+// in words that name the fix.
+func lockDirectory(dir string) (func(), error) {
+	if err := os.MkdirAll(dir, layout.DirMode); err != nil {
+		if _, lerr := os.Lstat(dir); lerr != nil {
+			return nil, fmt.Errorf("create %s: %w", dir, err)
+		}
+		// Something is there that is not a directory: Ensure says so.
+		return func() {}, nil
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return func() {}, nil
+	}
+	for {
+		err = unix.Flock(fd, unix.LOCK_EX)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		unix.Close(fd)
+		return nil, fmt.Errorf("lock %s: %w", dir, err)
+	}
+	return func() { unix.Close(fd) }, nil
 }
 
 // discardFirstRelease is the store's answer to a directory the first
@@ -351,7 +403,10 @@ func (s *Store) layerDir(root, hex string) string {
 
 // Load returns a previously pulled image without touching the network. ref
 // is a reference the store was asked to pull, or a digest reference such as
-// "name@sha256:..." that names a manifest the store holds.
+// "name@sha256:..." whose repository the store holds under another tag or
+// digest and whose digest is that image's manifest, or the index it came
+// from. A digest that the store holds only under another repository is not
+// found.
 //
 // An image that is known and cannot be used as it stands (a layer is gone,
 // or was extracted for another id base) is ErrPullAgain. One the store does
@@ -371,10 +426,12 @@ func (s *Store) Load(ref string) (Image, error) {
 	}
 	digest, ok := refs[r.Key()]
 	if !ok {
-		if r.Digest == "" {
+		if r.Digest != "" {
+			digest, ok = s.knownUnderName(root, refs, r)
+		}
+		if !ok {
 			return Image{}, fmt.Errorf("image %s is not in the store: %w", r, fs.ErrNotExist)
 		}
-		digest = r.Digest
 	}
 	hex, err := digestHex(digest)
 	if err != nil {
@@ -407,6 +464,37 @@ func (s *Store) Load(ref string) (Image, error) {
 	}
 	img.Layers = topmost(dirs)
 	return img, nil
+}
+
+// knownUnderName resolves a reference that names a digest the store has no
+// reference for, such as "name@sha256:..." after "name:tag" was pulled. It
+// returns the digest of the manifest, and only when some reference of the
+// store has the same repository and leads to that digest: the manifest
+// itself, or the index that listed it.
+//
+// Invariant: a digest is never looked up on its own. The rules of who may
+// use an image (Access) are written over names, so an image that was pulled
+// under one name must not be reachable under another by anybody who knows
+// its digest: the digest of a public image is no secret, and the one that
+// comes back would carry a name the run did not use.
+func (s *Store) knownUnderName(root string, refs map[string]string, r Reference) (string, bool) {
+	for key, d := range refs {
+		kr, err := ParseReference(key)
+		if err != nil || kr.Name() != r.Name() {
+			continue
+		}
+		if d == r.Digest {
+			return d, true
+		}
+		hex, err := digestHex(d)
+		if err != nil {
+			continue
+		}
+		if f, err := s.readImageFile(root, hex); err == nil && f.IndexDigest == r.Digest {
+			return d, true
+		}
+	}
+	return "", false
 }
 
 // pullAgain explains why an image of the store needs to be pulled again.
@@ -777,8 +865,15 @@ func removeTree(path string) error {
 // runs at the start of a pull, under the lock of the store, so that two
 // sweeps do not meet.
 //
-// A tree being extracted keeps changing; one that has not for an hour was
-// left by a process that is gone.
+// Invariant: a tree that is being extracted is never removed. Its age says
+// nothing about that: the time of a directory changes only when an entry is
+// added to it, and a large layer on a slow link takes longer than an hour to
+// extract below a single top directory. What says it is the lock of the
+// layer, which the process that extracts holds from before it creates the
+// tree until after it has installed or removed it, and the name of the tree
+// says which layer that is. A tree whose layer lock somebody holds is left
+// alone, whatever its age; one whose name does not say is judged by its age
+// alone.
 func (s *Store) sweep(ctx context.Context, root string) error {
 	age := s.TempMaxAge
 	if age <= 0 {
@@ -807,15 +902,57 @@ func (s *Store) sweep(ctx context.Context, root string) error {
 			if !strings.HasPrefix(e.Name(), ".tmp-") {
 				continue
 			}
-			if fi, err := e.Info(); err == nil && fi.ModTime().Before(cutoff) {
-				if err := removeTree(filepath.Join(base, e.Name())); err != nil {
-					slog.Warn("could not remove a leftover temporary layer", "dir", filepath.Join(base, e.Name()), "error", err)
-				}
+			fi, err := e.Info()
+			if err != nil || !fi.ModTime().Before(cutoff) {
+				continue
 			}
+			s.sweepTree(base, e.Name())
 		}
 		sweepLocks(filepath.Join(base, "sha256"), cutoff)
 	}
 	return nil
+}
+
+// sweepTree removes the temporary tree name of the layers directory base,
+// unless the layer it belongs to is being extracted by a live process.
+func (s *Store) sweepTree(base, name string) {
+	path := filepath.Join(base, name)
+	if hex, ok := tempTreeLayer(name); ok {
+		lock, err := os.OpenFile(filepath.Join(base, "sha256", hex+".lock"), os.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		switch {
+		case err == nil:
+			defer lock.Close()
+			// The lock is held while the tree goes: a pull that starts
+			// meanwhile waits for it, and makes a tree of its own.
+			if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+				return
+			}
+		case errors.Is(err, fs.ErrNotExist):
+			// No lock file: nobody holds the lock.
+		default:
+			return
+		}
+	}
+	if err := removeTree(path); err != nil {
+		slog.Warn("could not remove a leftover temporary layer", "dir", path, "error", err)
+	}
+}
+
+// tempTreePrefix is the start of the name of the tree a layer is extracted
+// in; the diff id and a random suffix follow.
+const tempTreePrefix = ".tmp-"
+
+// tempTreeLayer returns the hexadecimal diff id in the name of a temporary
+// tree, and false for a name that does not carry one.
+func tempTreeLayer(name string) (string, bool) {
+	rest, ok := strings.CutPrefix(name, tempTreePrefix)
+	if !ok || len(rest) < 65 || rest[64] != '-' {
+		return "", false
+	}
+	if _, err := digestHex("sha256:" + rest[:64]); err != nil {
+		return "", false
+	}
+	return rest[:64], true
 }
 
 // sweepLocks removes the lock files of a directory of layers that nobody
