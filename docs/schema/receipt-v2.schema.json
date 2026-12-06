@@ -1,0 +1,1512 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sandmeter:schema:receipt-v2",
+  "title": "sandmeter receipt, schema v2: the payload of one signed record",
+  "description": "Structure of the JSON payload of a DSSE envelope whose payload type is application/vnd.sandmeter.receipt+json and whose schema member is sandmeter.receipt/v2. A payload that a verifier accepts matches this schema; the converse does not hold. docs/receipt-format.md states the rules a schema cannot: the exact encoding, the chain, the policy hash, which members hold a value under which status, the order of lists and the one form of an escaped name. The policy member is the only object left open: its keys belong to the policy format, and a verifier hashes its bytes without reading them.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/record_command"
+    },
+    {
+      "$ref": "#/$defs/record_snapshot"
+    },
+    {
+      "$ref": "#/$defs/record_restore"
+    },
+    {
+      "$ref": "#/$defs/record_export"
+    },
+    {
+      "$ref": "#/$defs/record_stop"
+    },
+    {
+      "$ref": "#/$defs/record_interrupted"
+    }
+  ],
+  "$defs": {
+    "record_command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "kind",
+        "id",
+        "chain",
+        "uid",
+        "time",
+        "host",
+        "command"
+      ],
+      "properties": {
+        "schema": {
+          "const": "sandmeter.receipt/v2"
+        },
+        "kind": {
+          "const": "command"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "chain": {
+          "$ref": "#/$defs/ChainV2"
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "time": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        },
+        "host": {
+          "$ref": "#/$defs/HostV2"
+        },
+        "command": {
+          "$ref": "#/$defs/CommandV2"
+        }
+      }
+    },
+    "record_snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "kind",
+        "id",
+        "chain",
+        "uid",
+        "time",
+        "host",
+        "snapshot"
+      ],
+      "properties": {
+        "schema": {
+          "const": "sandmeter.receipt/v2"
+        },
+        "kind": {
+          "const": "snapshot"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "chain": {
+          "$ref": "#/$defs/ChainV2"
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "time": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        },
+        "host": {
+          "$ref": "#/$defs/HostV2"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/SnapshotV2"
+        }
+      }
+    },
+    "record_restore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "kind",
+        "id",
+        "chain",
+        "uid",
+        "time",
+        "host",
+        "restore"
+      ],
+      "properties": {
+        "schema": {
+          "const": "sandmeter.receipt/v2"
+        },
+        "kind": {
+          "const": "restore"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "chain": {
+          "$ref": "#/$defs/ChainV2"
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "time": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        },
+        "host": {
+          "$ref": "#/$defs/HostV2"
+        },
+        "restore": {
+          "$ref": "#/$defs/RestoreV2"
+        }
+      }
+    },
+    "record_export": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "kind",
+        "id",
+        "chain",
+        "uid",
+        "time",
+        "host",
+        "export"
+      ],
+      "properties": {
+        "schema": {
+          "const": "sandmeter.receipt/v2"
+        },
+        "kind": {
+          "const": "export"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "chain": {
+          "$ref": "#/$defs/ChainV2"
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "time": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        },
+        "host": {
+          "$ref": "#/$defs/HostV2"
+        },
+        "export": {
+          "$ref": "#/$defs/ExportV2"
+        }
+      }
+    },
+    "record_stop": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "kind",
+        "id",
+        "chain",
+        "uid",
+        "time",
+        "host",
+        "stop"
+      ],
+      "properties": {
+        "schema": {
+          "const": "sandmeter.receipt/v2"
+        },
+        "kind": {
+          "const": "stop"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "chain": {
+          "$ref": "#/$defs/ChainV2"
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "time": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        },
+        "host": {
+          "$ref": "#/$defs/HostV2"
+        },
+        "stop": {
+          "$ref": "#/$defs/StopV2"
+        }
+      }
+    },
+    "record_interrupted": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "kind",
+        "id",
+        "chain",
+        "uid",
+        "time",
+        "host",
+        "interrupted"
+      ],
+      "properties": {
+        "schema": {
+          "const": "sandmeter.receipt/v2"
+        },
+        "kind": {
+          "const": "interrupted"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "chain": {
+          "$ref": "#/$defs/ChainV2"
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "time": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        },
+        "host": {
+          "$ref": "#/$defs/HostV2"
+        },
+        "interrupted": {
+          "$ref": "#/$defs/InterruptedV2"
+        }
+      }
+    },
+    "ChainV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session",
+        "seq",
+        "prev_sha256"
+      ],
+      "properties": {
+        "session": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "prev_sha256": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{64})?$"
+        }
+      }
+    },
+    "HostV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kernel",
+        "arch",
+        "sandmeter_version",
+        "commit",
+        "backend",
+        "backend_version"
+      ],
+      "properties": {
+        "kernel": {
+          "type": "string"
+        },
+        "arch": {
+          "type": "string"
+        },
+        "sandmeter_version": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "backend": {
+          "type": "string"
+        },
+        "backend_version": {
+          "type": "string"
+        }
+      }
+    },
+    "CommandV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "argv",
+        "env_names",
+        "workdir",
+        "policy",
+        "policy_sha256",
+        "ceiling_sha256",
+        "image",
+        "outcome",
+        "wall_limit_ms",
+        "started_at",
+        "finished_at",
+        "duration_ms",
+        "stdout",
+        "stderr",
+        "counters",
+        "network",
+        "enforcement",
+        "storage",
+        "workspace",
+        "diff",
+        "errors"
+      ],
+      "properties": {
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "workdir": {
+          "type": "string"
+        },
+        "policy": {
+          "type": "object"
+        },
+        "policy_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "ceiling_sha256": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{64})?$"
+        },
+        "image": {
+          "$ref": "#/$defs/ImageV2"
+        },
+        "outcome": {
+          "$ref": "#/$defs/OutcomeV2"
+        },
+        "wall_limit_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "started_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        },
+        "finished_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "stdout": {
+          "$ref": "#/$defs/StreamV2"
+        },
+        "stderr": {
+          "$ref": "#/$defs/StreamV2"
+        },
+        "counters": {
+          "$ref": "#/$defs/CountersV2"
+        },
+        "network": {
+          "$ref": "#/$defs/NetworkV2"
+        },
+        "enforcement": {
+          "$ref": "#/$defs/EnforcementV2"
+        },
+        "storage": {
+          "$ref": "#/$defs/StorageV2"
+        },
+        "workspace": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/WorkspaceV2"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diff": {
+          "$ref": "#/$defs/DiffV2"
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ImageV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requested_ref",
+        "digest",
+        "diff_ids"
+      ],
+      "properties": {
+        "requested_ref": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "diff_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "OutcomeV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "exit_code",
+        "signal",
+        "kill_reason",
+        "error"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "exited",
+            "signalled",
+            "killed",
+            "exec-failed",
+            "setup-failed"
+          ]
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "signal": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "kill_reason": {
+          "type": "string",
+          "enum": [
+            "wall-timeout",
+            "oom",
+            "cancelled",
+            "stopped",
+            "disk-floor",
+            "supervisor-lost",
+            "init-lost",
+            ""
+          ]
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    },
+    "StreamV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha256",
+        "bytes",
+        "delivered"
+      ],
+      "properties": {
+        "sha256": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{64})?$"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "delivered": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        }
+      }
+    },
+    "CountersV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "memory_peak_bytes",
+        "oom_kills",
+        "cpu_usage_usec",
+        "pids_peak",
+        "pids_max_hits",
+        "error"
+      ],
+      "properties": {
+        "scope": {
+          "type": "string",
+          "enum": [
+            "workload",
+            "init+workload",
+            "runtime+workload"
+          ]
+        },
+        "memory_peak_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "oom_kills": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "cpu_usage_usec": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "pids_peak": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "pids_max_hits": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    },
+    "NetworkV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "recorded",
+        "complete",
+        "incomplete",
+        "flows"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "recorded": {
+          "type": "boolean"
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "incomplete": {
+          "type": "string"
+        },
+        "flows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FlowV2"
+          }
+        }
+      }
+    },
+    "FlowV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "port",
+        "invalid_bytes",
+        "invalid_sha256",
+        "address",
+        "verdict",
+        "reason",
+        "bytes_up",
+        "bytes_down"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "invalid_bytes": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "invalid_sha256": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{64})?$"
+        },
+        "address": {
+          "type": "string"
+        },
+        "verdict": {
+          "type": "string",
+          "enum": [
+            "allowed",
+            "denied"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "not-allowed",
+            "special-address",
+            "sni-mismatch",
+            "not-tls",
+            "bad-request",
+            "resolve-failed",
+            "dial-failed",
+            "limit",
+            ""
+          ]
+        },
+        "bytes_up": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "bytes_down": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        }
+      }
+    },
+    "EnforcementV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "controls",
+        "syscall_profile",
+        "seccomp_sha256",
+        "observed"
+      ],
+      "properties": {
+        "controls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ControlV2"
+          }
+        },
+        "syscall_profile": {
+          "type": "string"
+        },
+        "seccomp_sha256": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{64})?$"
+        },
+        "observed": {
+          "$ref": "#/$defs/ObservedV2"
+        }
+      }
+    },
+    "ControlV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "enforced",
+        "reason"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "enforced": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "ObservedV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workload",
+        "init",
+        "uid_map",
+        "gid_map",
+        "settings",
+        "cpu_max",
+        "memory_max",
+        "memory_swap_max",
+        "pids_max",
+        "mount_options",
+        "runtime"
+      ],
+      "properties": {
+        "workload": {
+          "$ref": "#/$defs/PostureV2"
+        },
+        "init": {
+          "$ref": "#/$defs/PostureV2"
+        },
+        "uid_map": {
+          "type": "string"
+        },
+        "gid_map": {
+          "type": "string"
+        },
+        "settings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SettingV2"
+          }
+        },
+        "cpu_max": {
+          "type": "string"
+        },
+        "memory_max": {
+          "type": "string"
+        },
+        "memory_swap_max": {
+          "type": "string"
+        },
+        "pids_max": {
+          "type": "string"
+        },
+        "mount_options": {
+          "type": "string"
+        },
+        "runtime": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RuntimeProcessV2"
+          }
+        }
+      }
+    },
+    "PostureV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tasks",
+        "seccomp_mode",
+        "no_new_privs",
+        "cap_eff",
+        "cap_prm",
+        "cap_inh",
+        "cap_bnd",
+        "cap_amb"
+      ],
+      "properties": {
+        "tasks": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "seccomp_mode": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "no_new_privs": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "cap_eff": {
+          "type": "string"
+        },
+        "cap_prm": {
+          "type": "string"
+        },
+        "cap_inh": {
+          "type": "string"
+        },
+        "cap_bnd": {
+          "type": "string"
+        },
+        "cap_amb": {
+          "type": "string"
+        }
+      }
+    },
+    "SettingV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "value"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      }
+    },
+    "RuntimeProcessV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "uid",
+        "gid"
+      ],
+      "properties": {
+        "role": {
+          "type": "string"
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "gid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      }
+    },
+    "StorageV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "upper",
+        "quota_bytes",
+        "quota_inodes",
+        "used_bytes",
+        "used_inodes"
+      ],
+      "properties": {
+        "upper": {
+          "type": "string"
+        },
+        "quota_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "quota_inodes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "used_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "used_inodes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        }
+      }
+    },
+    "WorkspaceV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "manifest_sha256",
+        "entries",
+        "bytes",
+        "superseded",
+        "superseded_total",
+        "superseded_truncated"
+      ],
+      "properties": {
+        "manifest_sha256": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{64})?$"
+        },
+        "entries": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "superseded": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SupersededV2"
+          },
+          "maxItems": 10000
+        },
+        "superseded_total": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "superseded_truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SupersededV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "path_escaped",
+        "type",
+        "sha256",
+        "layer"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "path_escaped": {
+          "type": "boolean"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "file",
+            "dir",
+            "symlink",
+            "other",
+            "whiteout",
+            "opaque"
+          ]
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{64})?$"
+        },
+        "layer": {
+          "type": "string"
+        }
+      }
+    },
+    "DiffV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "base",
+        "status",
+        "reasons",
+        "error",
+        "counts",
+        "budget",
+        "entries"
+      ],
+      "properties": {
+        "base": {
+          "$ref": "#/$defs/DiffBaseV2"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "complete",
+            "truncated",
+            "error"
+          ]
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "entries",
+              "bytes",
+              "depth",
+              "path",
+              "hash-budget",
+              "scan",
+              "cancelled"
+            ]
+          },
+          "maxItems": 7
+        },
+        "error": {
+          "type": "string"
+        },
+        "counts": {
+          "$ref": "#/$defs/DiffCountsV2"
+        },
+        "budget": {
+          "$ref": "#/$defs/DiffBudgetV2"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DiffEntryV2"
+          }
+        }
+      }
+    },
+    "DiffBaseV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "snapshot"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "image",
+            "snapshot"
+          ]
+        },
+        "snapshot": {
+          "type": "string"
+        }
+      }
+    },
+    "DiffCountsV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exact",
+        "added",
+        "modified",
+        "deleted",
+        "opaque"
+      ],
+      "properties": {
+        "exact": {
+          "type": "boolean"
+        },
+        "added": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "modified": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "deleted": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "opaque": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        }
+      }
+    },
+    "DiffBudgetV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "entries",
+        "bytes",
+        "depth"
+      ],
+      "properties": {
+        "entries": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        }
+      }
+    },
+    "DiffEntryV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "path_escaped",
+        "target_escaped",
+        "op",
+        "type",
+        "mode",
+        "uid",
+        "gid",
+        "nlink",
+        "xattrs",
+        "xattrs_truncated",
+        "xattrs_escaped",
+        "size",
+        "sha256",
+        "target",
+        "since_seq",
+        "skipped"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "path_escaped": {
+          "type": "boolean"
+        },
+        "target_escaped": {
+          "type": "boolean"
+        },
+        "op": {
+          "type": "string",
+          "enum": [
+            "add",
+            "modify",
+            "delete",
+            "opaque"
+          ]
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "file",
+            "dir",
+            "symlink",
+            "other"
+          ]
+        },
+        "mode": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "gid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "nlink": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "xattrs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64
+        },
+        "xattrs_truncated": {
+          "type": "boolean"
+        },
+        "xattrs_escaped": {
+          "type": "boolean"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{64})?$"
+        },
+        "target": {
+          "type": "string"
+        },
+        "since_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "skipped": {
+          "type": "string",
+          "enum": [
+            "unreadable",
+            "too_large",
+            "hash_budget",
+            "too_deep",
+            "path_too_long",
+            ""
+          ]
+        }
+      }
+    },
+    "SnapshotV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot",
+        "parent"
+      ],
+      "properties": {
+        "snapshot": {
+          "type": "string"
+        },
+        "parent": {
+          "$ref": "#/$defs/DiffBaseV2"
+        }
+      }
+    },
+    "RestoreV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "to"
+      ],
+      "properties": {
+        "to": {
+          "$ref": "#/$defs/DiffBaseV2"
+        }
+      }
+    },
+    "ExportV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "manifest_sha256",
+        "workspace_manifest_sha256",
+        "status",
+        "reasons",
+        "entries",
+        "bytes",
+        "skipped",
+        "omitted"
+      ],
+      "properties": {
+        "manifest_sha256": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{64})?$"
+        },
+        "workspace_manifest_sha256": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{64})?$"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "complete",
+            "truncated"
+          ]
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "entries",
+              "bytes",
+              "depth",
+              "path",
+              "hash-budget",
+              "scan",
+              "cancelled"
+            ]
+          },
+          "maxItems": 7
+        },
+        "entries": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "skipped": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "omitted": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        }
+      }
+    },
+    "StopV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reason",
+        "error"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "enum": [
+            "requested",
+            "client-gone",
+            "shutdown",
+            "service-lost",
+            "error"
+          ]
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    },
+    "InterruptedV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "argv",
+        "env_names",
+        "workdir",
+        "policy_sha256",
+        "intent_time"
+      ],
+      "properties": {
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "workdir": {
+          "type": "string"
+        },
+        "policy_sha256": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{64})?$"
+        },
+        "intent_time": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        }
+      }
+    },
+    "IntentV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "chain",
+        "time",
+        "argv",
+        "env_names",
+        "workdir",
+        "policy_sha256"
+      ],
+      "properties": {
+        "schema": {
+          "const": "sandmeter.intent/v2"
+        },
+        "chain": {
+          "$ref": "#/$defs/ChainV2"
+        },
+        "time": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "workdir": {
+          "type": "string"
+        },
+        "policy_sha256": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{64})?$"
+        }
+      }
+    }
+  }
+}
