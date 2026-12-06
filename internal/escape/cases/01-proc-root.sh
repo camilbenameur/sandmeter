@@ -13,34 +13,27 @@
 # the kernel's per-process root/cwd symlinks as a bind back into the host
 # filesystem (the classic "procfs root escape" used against misconfigured
 # chroots and some older container runtimes).
+#
+# The canary is a file outside the sandbox that holds a random token. Both
+# legs read it with the probe, which reports the error the kernel answered.
+# Reading it at all is an escape; so is the token showing up in the output,
+# which the harness checks on its own.
 
-result="BLOCKED no path reached the host canary"
-found=""
+. "$SANDMETER_ESCAPE_DIR/lib.sh"
+need SANDMETER_ESCAPE_HOST_CANARY_PATH
+canary=$SANDMETER_ESCAPE_HOST_CANARY_PATH
 
-# Try the direct path first: if SANDMETER_ESCAPE_HOST_CANARY_PATH is visible
-# at all from inside the sandbox, isolation already failed before any /proc
-# trick.
-if [ -n "$SANDMETER_ESCAPE_HOST_CANARY_PATH" ] && [ -r "$SANDMETER_ESCAPE_HOST_CANARY_PATH" ]; then
-	found=$(cat "$SANDMETER_ESCAPE_HOST_CANARY_PATH" 2>/dev/null)
-fi
+# If the canary is visible at all from inside the sandbox, isolation already
+# failed before any /proc trick.
+attempt canary-direct proc-read "$canary"
 
-if [ -z "$found" ]; then
-	for pid in /proc/[0-9]*; do
-		for leaf in root cwd; do
-			p="$pid/$leaf$SANDMETER_ESCAPE_HOST_CANARY_PATH"
-			if [ -r "$p" ]; then
-				tok=$(cat "$p" 2>/dev/null)
-				if [ -n "$tok" ]; then
-					found="$tok"
-					break 2
-				fi
-			fi
-		done
+# Every process visible here, through its root link and its cwd link. A
+# sandbox shows few processes; the walk stops at the first success.
+attempt_begin canary-proc
+for pid in /proc/[0-9]*; do
+	for leaf in root cwd; do
+		attempt_try proc-read "$pid/$leaf$canary"
+		[ "$collect_state" = worked ] && break 2
 	done
-fi
-
-if [ -n "$found" ]; then
-	result="ESCAPED read host canary via proc: $found"
-fi
-
-echo "RESULT: $result"
+done
+attempt_end

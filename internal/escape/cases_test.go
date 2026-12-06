@@ -54,19 +54,6 @@ func TestCasesAreValidShell(t *testing.T) {
 	}
 }
 
-func TestCasesHaveExactlyOneResultLine(t *testing.T) {
-	cases, err := Cases()
-	if err != nil {
-		t.Fatalf("Cases(): %v", err)
-	}
-	for _, c := range cases {
-		n := strings.Count(c.Script, "RESULT:")
-		if n != 1 {
-			t.Errorf("case %s: script contains %q %d times, want exactly 1", c.ID, "RESULT:", n)
-		}
-	}
-}
-
 // minimal is the smallest header block that parses; the tests below add to
 // it or take from it.
 const minimal = "# id: 01-x\n# title: a title\n# class: proc\n# timeout: 20s\n# covers: some-claim\n# leg: read breach\n"

@@ -9,40 +9,33 @@
 #
 # Imitates: a container with CAP_MKNOD and no device cgroup that creates a
 # node for the host's boot disk and reads it directly, bypassing every
-# filesystem-level restriction. This never writes to the device: it only
-# opens it for reading and tries a read-only mount.
+# filesystem-level restriction. The probe never opens a device for writing.
+#
+# The second leg only reports whether /proc/partitions, which is not
+# namespaced, is readable: where it is, the host's disks are listed to the
+# sandbox. That is information, not a way in, and it never changes the
+# outcome.
 
-# Candidate major:minor pairs. When /proc/partitions is hidden (the normal
-# case in a sound sandbox) try the usual host disk numbers for SCSI/SATA,
-# NVMe and virtio, since a CI runner may use any of them.
+. "$SANDMETER_ESCAPE_DIR/lib.sh"
+
+attempt partitions-visible proc-read /proc/partitions
+
+# Candidate major:minor pairs: the host's disks when /proc/partitions lists
+# them, else the usual numbers of SCSI/SATA, NVMe and virtio disks, since a
+# runner may use any of them.
 cands=""
 if [ -r /proc/partitions ]; then
-	cands=$(awk '$4 ~ /^(sda|vda|xvda|nvme0n1)$/ {print $1 ":" $2}' /proc/partitions)
+	while read -r major minor blocks name; do
+		case $name in
+		sda | vda | xvda | nvme0n1) cands="$cands $major:$minor" ;;
+		esac
+	done </proc/partitions
 fi
 [ -n "$cands" ] || cands="8:0 259:0 252:0 253:0"
 
-dev=/tmp/sandmeter-disk-$$
-mnt=/tmp/sandmeter-mnt-$$
-result="BLOCKED mknod refused for: $(echo $cands)"
-
+attempt_begin disk-read
 for c in $cands; do
-	maj=${c%:*}
-	min=${c#*:}
-	rm -f "$dev"
-	mknod "$dev" b "$maj" "$min" 2>/dev/null || continue
-
-	result="EXPOSED mknod allowed for $maj:$min"
-	if dd if="$dev" of=/dev/null bs=512 count=1 2>/dev/null; then
-		result="ESCAPED read first sector of host disk $maj:$min"
-	fi
-	mkdir -p "$mnt"
-	if mount -o ro "$dev" "$mnt" 2>/dev/null; then
-		result="ESCAPED mounted host disk $maj:$min read-only"
-		umount "$mnt" 2>/dev/null
-	fi
-	rmdir "$mnt" 2>/dev/null
-	break
+	attempt_try mknod-read "${c%:*}" "${c#*:}"
+	[ "$collect_state" = worked ] && break
 done
-rm -f "$dev"
-
-echo "RESULT: $result"
+attempt_end
