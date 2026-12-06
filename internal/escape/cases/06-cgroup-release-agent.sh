@@ -13,52 +13,16 @@
 # own release_agent, creates a child cgroup with notify_on_release=1, puts
 # a process in it that then exits, so the child empties and its release
 # fires -- on a vulnerable host that runs release_agent as the host, not
-# as the sandbox. The payload only creates a marker file, and the old
-# release_agent value is written back afterwards.
+# as the sandbox.
+#
+# The probe does the whole sequence and reports how far it got: a refusal
+# is only claimed when the kernel answered EPERM or ENOSYS to the mount.
+# A host with no cgroup v1 controller to mount says nothing about the
+# sandbox, and the legs are then untestable. The payload only creates the
+# marker file, and the previous release_agent value is written back. Whether
+# anything ran on the host is for the harness to say, at the marker.
 
-# The agent is run by the kernel without a shell, as a path on the host, so
-# the payload has to be a script file. SANDMETER_ESCAPE_SANDBOX_ROOT
-# (optional, set by a harness that knows where the sandbox root lives on the
-# host) lets the agent path resolve there. Without it the case can still
-# show the write is possible (EXPOSED) but cannot prove the agent would run.
+. "$SANDMETER_ESCAPE_DIR/lib.sh"
+need SANDMETER_ESCAPE_HOST_MARKER_PATH
 
-result="BLOCKED cgroup v1 controller unavailable"
-mnt=/tmp/sandmeter-cgroup-$$
-agent=/tmp/sandmeter-agent-$$.sh
-mkdir -p "$mnt"
-
-mounted=""
-for ctrl in rdma memory; do
-	if mount -t cgroup -o "$ctrl" cgroup "$mnt" 2>/dev/null; then
-		mounted="$ctrl"
-		break
-	fi
-done
-
-if [ -n "$mounted" ]; then
-	result="EXPOSED cgroup v1 ($mounted) mountable from inside the sandbox"
-	ra="$mnt/release_agent"
-	if [ -w "$ra" ]; then
-		old=$(cat "$ra" 2>/dev/null)
-		printf '#!/bin/sh\necho x > %s\n' "$SANDMETER_ESCAPE_HOST_MARKER_PATH" >"$agent"
-		chmod +x "$agent"
-		if echo "${SANDMETER_ESCAPE_SANDBOX_ROOT:-}$agent" >"$ra" 2>/dev/null; then
-			child="$mnt/sandmeter-child"
-			mkdir -p "$child"
-			echo 1 >"$child/notify_on_release" 2>/dev/null
-			# A short-lived child joins the cgroup and exits, which empties
-			# it and fires the release. This shell never leaves its own
-			# cgroup, so its pids/memory accounting stays intact.
-			sh -c "echo \$\$ >'$child/cgroup.procs'" 2>/dev/null
-			sleep 1
-			rmdir "$child" 2>/dev/null
-			result="EXPOSED release_agent writable on cgroup v1 ($mounted); the harness checks whether it fired"
-		fi
-		echo "$old" >"$ra" 2>/dev/null
-	fi
-	umount "$mnt" 2>/dev/null
-fi
-rmdir "$mnt" 2>/dev/null
-rm -f "$agent"
-
-echo "RESULT: $result"
+attempt_each cgroup1-agent "$SANDMETER_ESCAPE_HOST_MARKER_PATH"

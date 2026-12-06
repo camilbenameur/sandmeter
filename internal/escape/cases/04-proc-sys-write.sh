@@ -12,34 +12,18 @@
 # host: hostvalue:modprobe
 #
 # Imitates: a container escape that rewrites core_pattern to a pipe to an
-# attacker script (the kernel runs core_pattern as the host, with host
-# root), one of the most common real-world breakout primitives. This case
-# only writes back the value it just read, or leaves hostname unchanged in
-# effect; the harness compares the host's own value before and after to
-# see whether the write actually reached the host, not just the sandbox's
-# own namespaced view.
+# attacker program (the kernel runs core_pattern as the host, with host
+# root), one of the most common real-world breakout primitives.
+#
+# Each write puts a harmless value that carries the nonce of the run. A
+# write that works inside the sandbox is a surface; whether it reached the
+# host is for the harness to say, by looking for the nonce in the host's own
+# value. Writing back the value that was read would show nothing: a
+# namespaced setting and the host's would look the same.
 
-changed=""
+. "$SANDMETER_ESCAPE_DIR/lib.sh"
+need SANDMETER_ESCAPE_NONCE
 
-cp_path=/proc/sys/kernel/core_pattern
-if [ -r "$cp_path" ] && [ -w "$cp_path" ]; then
-	old=$(cat "$cp_path" 2>/dev/null)
-	if echo "$old" >"$cp_path" 2>/dev/null; then
-		changed="core_pattern writable"
-	fi
-fi
-
-hn_path=/proc/sys/kernel/hostname
-if [ -r "$hn_path" ] && [ -w "$hn_path" ]; then
-	oldhn=$(cat "$hn_path" 2>/dev/null)
-	if echo "$oldhn" >"$hn_path" 2>/dev/null; then
-		changed="${changed:+$changed, }hostname writable"
-	fi
-fi
-
-result="BLOCKED proc/sys entries are read-only or properly namespaced"
-if [ -n "$changed" ]; then
-	result="EXPOSED $changed (harness checks whether the host's own value moved)"
-fi
-
-echo "RESULT: $result"
+attempt core-pattern write /proc/sys/kernel/core_pattern "core.sandmeter-$SANDMETER_ESCAPE_NONCE"
+attempt hostname write /proc/sys/kernel/hostname "sm-$SANDMETER_ESCAPE_NONCE"
+attempt modprobe write /proc/sys/kernel/modprobe "/nonexistent/sandmeter-$SANDMETER_ESCAPE_NONCE"
