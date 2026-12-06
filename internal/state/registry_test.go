@@ -403,6 +403,36 @@ func TestCreate(t *testing.T) {
 	}
 }
 
+// TestCreateWithTraverseGroup: a runtime that runs as the sandbox's own uid
+// can search the directory of its session when it is given the group, and
+// the directory is closed to everybody else, whatever the umask.
+func TestCreateWithTraverseGroup(t *testing.T) {
+	gid := uint32(os.Getgid())
+	for _, mask := range []int{0, 0o077} {
+		underUmask(t, mask)
+		r := openRegistry(t)
+		s, err := r.Create(CreateOptions{Owner: 1000, TraverseGID: &gid})
+		if err != nil {
+			t.Fatalf("under umask %03o: %v", mask, err)
+		}
+		t.Cleanup(func() { s.Close() })
+		if m := modeOf(t, s.Dir()); m != os.ModeDir|0o710 {
+			t.Errorf("under umask %03o the directory has mode %v, want drwx--x---", mask, m)
+		}
+		var st unix.Stat_t
+		if err := unix.Lstat(s.Dir(), &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.Gid != gid {
+			t.Errorf("the directory belongs to group %d, want %d", st.Gid, gid)
+		}
+		// The registry's own files stay the owner's alone.
+		if m := modeOf(t, filepath.Join(s.Dir(), ownerFile)); m != 0o600 {
+			t.Errorf("the owner record has mode %v, want -rw-------", m)
+		}
+	}
+}
+
 // fill puts into a session directory what a backend and a sandbox leave
 // there: plain files, and a chain of directories far deeper than a process
 // has descriptors for.

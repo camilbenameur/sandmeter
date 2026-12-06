@@ -6,7 +6,7 @@
 //
 //	<state>/format          the format version of the store (package layout)
 //	<state>/lock            the registry lock
-//	<state>/<id>/           one session, named after its identifier, mode 0700
+//	<state>/<id>/           one session, named after its identifier, mode 0700 (0710 for a traverse group)
 //	<state>/<id>/lock       held (flock) by the owning process while it lives
 //	<state>/<id>/busy       held while a command runs in the session
 //	<state>/<id>/owner      who the session belongs to, and since when

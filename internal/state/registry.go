@@ -206,6 +206,14 @@ type CreateOptions struct {
 	// Owner is the uid the session belongs to: the user the service acts
 	// for, not the uid of the service.
 	Owner uint32
+	// TraverseGID, when set, lets the members of that group search the
+	// directory of the session, and nothing more: it is then created with
+	// mode 0710 and that group, not 0700. It is for a runtime that runs as
+	// the sandbox's own uid and reaches its root by path. The state directory
+	// above it stays closed, so the group gets in only where every directory
+	// on the way allows it: the caller walks the path and says so. Nil keeps
+	// the directory root's alone.
+	TraverseGID *uint32
 }
 
 // Create makes a new session: a fresh identifier, its directory with mode
@@ -228,7 +236,13 @@ func (r *Registry) Create(opts CreateOptions) (s *Session, err error) {
 		return nil, err
 	}
 	dir := filepath.Join(r.root, id.String())
-	if err := fsx.Mkdir(dir, layout.DirMode, -1, -1); err != nil {
+	mode, gid := layout.DirMode, -1
+	if opts.TraverseGID != nil {
+		// Search permission for the group and no other: it can enter the
+		// directory by a name it knows, never list it.
+		mode, gid = 0o710, int(*opts.TraverseGID)
+	}
+	if err := fsx.Mkdir(dir, mode, -1, gid); err != nil {
 		return nil, fmt.Errorf("create a session: %w", err)
 	}
 	defer func() {
