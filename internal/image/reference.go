@@ -248,7 +248,7 @@ func (r Reference) Key() string {
 // reach in clear text.
 func (r Reference) plainHTTP() (bool, string) {
 	host, _, _ := strings.Cut(r.Registry, ":")
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
 		return true, "it names this machine"
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {

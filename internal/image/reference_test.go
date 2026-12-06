@@ -78,6 +78,7 @@ func TestPlainHTTPRegistries(t *testing.T) {
 		"localhost/a":              true,
 		"localhost:5000/a":         true,
 		"foo.localhost/a":          true,
+		"printer.local:5000/a":     true,
 		"127.0.0.1:5000/a":         true,
 		"10.0.0.5:8080/a/b:c":      true,
 		"192.168.1.1/a":            true,
