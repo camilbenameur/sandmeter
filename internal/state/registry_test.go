@@ -39,7 +39,7 @@ func TestMain(m *testing.M) {
 	if root := os.Getenv(helperEnv); root != "" {
 		os.Exit(holdSessions(root))
 	}
-	os.Exit(m.Run())
+	os.Exit(runTests(m))
 }
 
 func holdSessions(root string) int {
