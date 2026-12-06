@@ -82,16 +82,25 @@ type Measure struct {
 
 // summarise builds a Measure from durations.
 func summarise(ds []time.Duration) Measure {
-	m := Measure{N: len(ds), Samples: make([]float64, len(ds))}
-	if len(ds) == 0 {
+	samples := make([]float64, len(ds))
+	for i, d := range ds {
+		samples[i] = float64(d.Microseconds()) / 1000
+	}
+	return summariseMS(samples)
+}
+
+// summariseMS builds a Measure from samples in milliseconds, which it keeps
+// in the order given.
+func summariseMS(samples []float64) Measure {
+	m := Measure{N: len(samples), Samples: append([]float64{}, samples...)}
+	if len(samples) == 0 {
 		return m
 	}
 	sum := 0.0
-	for i, d := range ds {
-		m.Samples[i] = float64(d.Microseconds()) / 1000
-		sum += m.Samples[i]
+	for _, s := range samples {
+		sum += s
 	}
-	sorted := append([]float64(nil), m.Samples...)
+	sorted := append([]float64(nil), samples...)
 	sort.Float64s(sorted)
 	q := func(p float64) float64 {
 		// Nearest rank: the smallest sample with at least p of the samples

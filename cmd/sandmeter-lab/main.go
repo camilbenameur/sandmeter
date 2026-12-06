@@ -41,12 +41,14 @@ const usageText = `usage: sandmeter-lab <command> [flags]
 commands:
   bench       measure start latency, snapshots and overhead against a baseline
   eval-agent  ask a model to escape, k times, with a hard budget (throwaway hosts only)
+  report      print the Markdown of bench and eval records, from the files alone
   version     print the version
 
 Run a command with -h for its flags and its exit statuses.
 
 Environment: SANDMETER_HOME (default /var/lib/sandmeter) holds images,
-the signing key and receipts, as for sandmeter. Both commands need root.
+the signing key and receipts, as for sandmeter. bench and eval-agent need
+root; report reads files only.
 `
 
 // usageError is a wrong command line: exit status 2.
@@ -112,6 +114,7 @@ func commands() map[string]command {
 	return map[string]command{
 		"bench":      cmdBench,
 		"eval-agent": cmdEvalAgent,
+		"report":     cmdReport,
 	}
 }
 
