@@ -74,6 +74,9 @@ type proxy struct {
 	guard    *guard
 	dial     func(ctx context.Context, network, address string) (net.Conn, error)
 	log      *slog.Logger
+	// seq numbers the requests in the order their connections are
+	// accepted.
+	seq atomic.Uint64
 }
 
 // proxy checks the settings of s and completes them.
@@ -157,13 +160,14 @@ accept:
 			break accept
 		}
 		backoff = 5 * time.Millisecond
+		seq := p.seq.Add(1)
 		select {
 		case sem <- struct{}{}:
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				defer func() { <-sem }()
-				p.handle(ctx, conn)
+				p.handle(ctx, conn, seq)
 			}()
 		default:
 			// One connection too many. It is refused whatever happens;
@@ -178,10 +182,10 @@ accept:
 				go func() {
 					defer wg.Done()
 					defer func() { <-polite }()
-					p.overLimit(ctx, conn, true)
+					p.overLimit(ctx, conn, seq, true)
 				}()
 			default:
-				p.overLimit(ctx, conn, false)
+				p.overLimit(ctx, conn, seq, false)
 			}
 		}
 	}
@@ -214,18 +218,23 @@ const politeRefusals = 16
 // overLimit refuses a connection that arrived while MaxConns were being
 // served. The answer is short, and a fresh socket takes it without
 // blocking. With drain, the client is given a moment to read it.
-func (p *proxy) overLimit(ctx context.Context, conn net.Conn, drain bool) {
+func (p *proxy) overLimit(ctx context.Context, conn net.Conn, seq uint64, drain bool) {
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	fl := sandbox.Flow{Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowLimit}
 	p.answer(conn, http.StatusServiceUnavailable, fl, true, drain)
-	p.record(fl)
+	p.record(seq, fl)
 }
 
-// record hands the record of a finished request to the sink.
-func (p *proxy) record(fl sandbox.Flow) {
-	p.sink.Record(fl)
+// record hands the record of a finished request to the sink, with the
+// number the request was given when it arrived if the sink takes one.
+func (p *proxy) record(seq uint64, fl sandbox.Flow) {
+	if s, ok := p.sink.(sequencedSink); ok {
+		s.RecordSeq(seq, fl)
+	} else {
+		p.sink.Record(fl)
+	}
 	// The name passed the parser of destinations: lower-case letters,
 	// digits, hyphens and dots. A target that did not is never logged.
 	p.log.Debug("egress: request", "name", fl.Name, "port", fl.Port, "address", fl.Address,
@@ -237,7 +246,7 @@ func (p *proxy) record(fl sandbox.Flow) {
 // which costs little on a loopback and leaves nothing to desynchronise: no
 // second request is ever read from a connection, so none can be smuggled
 // behind the first.
-func (p *proxy) handle(ctx context.Context, conn net.Conn) {
+func (p *proxy) handle(ctx context.Context, conn net.Conn, seq uint64) {
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
@@ -246,7 +255,7 @@ func (p *proxy) handle(ctx context.Context, conn net.Conn) {
 	silent := false
 	defer func() {
 		if !silent {
-			p.record(fl)
+			p.record(seq, fl)
 		}
 	}()
 
@@ -474,6 +483,7 @@ var reasonText = map[sandbox.FlowReason]string{
 	sandbox.FlowBadRequest:     "this proxy serves \"CONNECT host:port\" and requests for an absolute http:// URL, to a valid host name or IPv4 address",
 	sandbox.FlowNotAllowed:     "the destination is not in the allow list of the sandbox's policy",
 	sandbox.FlowSpecialAddress: "the destination's address is one this proxy never connects to: loopback, private, link-local, shared, reserved, an address of the host, or one the operator denies",
+	sandbox.FlowSNIMismatch:    "the TLS handshake names another server than the request, or none, or carries Encrypted Client Hello (which Chromium and Firefox send by default as GREASE): turn Encrypted Client Hello off in the client",
 	sandbox.FlowNotTLS:         "the policy requires TLS for this destination: open a tunnel with CONNECT",
 	sandbox.FlowResolveFailed:  "the name of the destination did not resolve",
 	sandbox.FlowDialFailed:     "the connection to the destination failed",
@@ -539,7 +549,10 @@ func closeWrite(conn net.Conn) {
 
 // reach resolves an allowed destination and connects to it. It notes the
 // outcome in the record: the address, and on failure the verdict and the
-// reason.
+// reason. When the guard refuses an address, the record holds it, with the
+// reason special-address: it is the address the name resolved to and the
+// proxy did not connect to, and the one fact in the record that names
+// where the sandbox tried to go.
 func (p *proxy) reach(ctx context.Context, dest policy.Dest, fl *sandbox.Flow) (net.Conn, error) {
 	addrs, err := p.resolve(ctx, dest)
 	if err != nil {

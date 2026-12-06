@@ -176,7 +176,7 @@ func FuzzTarget(f *testing.F) {
 			defer clientDone.Done()
 			_, _ = io.Copy(io.Discard, client)
 		}()
-		p.handle(context.Background(), server)
+		p.handle(context.Background(), server, 1)
 		server.Close()
 		clientDone.Wait()
 		client.Close()

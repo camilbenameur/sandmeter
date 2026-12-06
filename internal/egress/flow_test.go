@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"reflect"
 	"strings"
 	"sync"
@@ -81,14 +82,11 @@ func TestTheAccountSaysWhatItLeavesOut(t *testing.T) {
 	var stream bytes.Buffer
 	w := NewFlowWriter(&stream)
 	const extraAllowed, extraDenied = 30, 12
-	for i := 0; i < MaxFlowRecords; i++ {
+	for i := 0; i < maxRecordsPerVerdict+extraDenied; i++ {
 		w.Record(sandbox.Flow{Name: fmt.Sprintf("n%d.example", i), Port: 443, Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowNotAllowed})
 	}
-	for i := 0; i < extraAllowed; i++ {
+	for i := 0; i < maxRecordsPerVerdict+extraAllowed; i++ {
 		w.Record(sandbox.Flow{Name: "late.example", Port: 443, Address: addr("203.0.113.9"), Verdict: sandbox.VerdictAllowed})
-	}
-	for i := 0; i < extraDenied; i++ {
-		w.Record(sandbox.Flow{Name: "late.example", Port: 80, Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowNotAllowed})
 	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
@@ -100,13 +98,47 @@ func TestTheAccountSaysWhatItLeavesOut(t *testing.T) {
 	if got.Complete || len(got.Records) != MaxFlowRecords {
 		t.Errorf("Complete %v with %d records; want incomplete with %d", got.Complete, len(got.Records), MaxFlowRecords)
 	}
-	want := fmt.Sprintf("the proxy received %d requests (%d allowed, %d denied) and its account holds the first %d",
-		MaxFlowRecords+extraAllowed+extraDenied, extraAllowed, MaxFlowRecords+extraDenied, MaxFlowRecords)
+	want := fmt.Sprintf("the proxy received %d requests (%d allowed, %d denied) and its account holds %d of them (%d allowed, %d denied): the records of one verdict stop at %d",
+		MaxFlowRecords+extraAllowed+extraDenied, maxRecordsPerVerdict+extraAllowed, maxRecordsPerVerdict+extraDenied, MaxFlowRecords, maxRecordsPerVerdict, maxRecordsPerVerdict, maxRecordsPerVerdict)
 	if got.Incomplete != want {
 		t.Errorf("Incomplete = %q\n want %q", got.Incomplete, want)
 	}
-	if got.Records[MaxFlowRecords-1].Name != fmt.Sprintf("n%d.example", MaxFlowRecords-1) {
-		t.Errorf("the account does not hold the first %d requests", MaxFlowRecords)
+	if got.Records[maxRecordsPerVerdict-1].Name != fmt.Sprintf("n%d.example", maxRecordsPerVerdict-1) {
+		t.Errorf("the account does not hold the first %d refusals", maxRecordsPerVerdict)
+	}
+}
+
+// TestRefusalsDoNotUseUpTheRoomOfAllowedRequests: a program that makes
+// thousands of cheap refused requests and then uses an allowed host leaves
+// a record of what it did with the allowed host. The two verdicts have a
+// budget each.
+func TestRefusalsDoNotUseUpTheRoomOfAllowedRequests(t *testing.T) {
+	var stream bytes.Buffer
+	w := NewFlowWriter(&stream)
+	for i := 0; i < 5000; i++ {
+		w.Record(sandbox.Flow{Name: fmt.Sprintf("n%d.example", i), Port: 443, Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowNotAllowed})
+	}
+	late := sandbox.Flow{Name: "pypi.org", Port: 443, Address: addr("203.0.113.9"), Verdict: sandbox.VerdictAllowed, BytesUp: 1 << 20, BytesDown: 5}
+	w.Record(late)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadFlows(&stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Complete {
+		t.Errorf("an account that left 2952 refusals out says it is complete")
+	}
+	if !strings.Contains(got.Incomplete, "received 5001 requests (1 allowed, 5000 denied)") {
+		t.Errorf("Incomplete = %q; want the exact totals", got.Incomplete)
+	}
+	found := false
+	for _, f := range got.Records {
+		found = found || f == late
+	}
+	if !found {
+		t.Errorf("the allowed request that came after 5000 refusals is not in the account")
 	}
 }
 
@@ -115,7 +147,7 @@ func TestTheAccountSaysWhatItLeavesOut(t *testing.T) {
 func TestTheBoundOnRecordsHoldsThroughTheProxy(t *testing.T) {
 	var stream syncBuffer
 	w := NewFlowWriter(&stream)
-	w.max = 5
+	w.perVerdict = 5
 	h := newHarness(t)
 	h.serve([]string{"ok.example:443"}, func(s *Server) { s.Sink = w })
 	for i := 0; i < 8; i++ {
@@ -210,14 +242,30 @@ func TestADamagedAccountIsNeverComplete(t *testing.T) {
 		}
 	})
 
+	t.Run("a stream that never stops is not read for ever", func(t *testing.T) {
+		// A taken-over proxy writes without end. The reader gives up on
+		// it after a bound and says so, instead of blocking its caller.
+		r := &countingReader{r: io.MultiReader(strings.NewReader(body), endless{})}
+		got, err := ReadFlows(r)
+		if r.n > len(body)+maxDrain+2*MaxFlowLine {
+			t.Errorf("read %d bytes of an endless stream, more than the bound of %d", r.n, maxDrain)
+		}
+		if err == nil || got.Complete || !strings.Contains(got.Incomplete, "was not read to its end") {
+			t.Errorf("%+v, %v; want the damage and the note that the stream goes on", got, err)
+		}
+		if len(got.Records) != 3 {
+			t.Errorf("%d records kept, want the 3 before the damage", len(got.Records))
+		}
+	})
+
 	t.Run("more records than the bound", func(t *testing.T) {
 		var b strings.Builder
-		for i := 0; i < MaxFlowRecords+10; i++ {
+		for i := 0; i < maxRecordsPerVerdict+10; i++ {
 			b.WriteString(record)
 		}
-		fmt.Fprintf(&b, `{"end":{"allowed":%d,"denied":0,"recorded":%d}}`+"\n", MaxFlowRecords+10, MaxFlowRecords+10)
+		fmt.Fprintf(&b, `{"end":{"allowed":%d,"denied":0,"recorded":%d}}`+"\n", maxRecordsPerVerdict+10, maxRecordsPerVerdict+10)
 		got, err := ReadFlows(strings.NewReader(b.String()))
-		if err == nil || got.Complete || len(got.Records) != MaxFlowRecords || !strings.Contains(got.Incomplete, "more than 4096 records") {
+		if err == nil || got.Complete || len(got.Records) != maxRecordsPerVerdict || !strings.Contains(got.Incomplete, "more than 2048 allowed records") {
 			t.Errorf("%d records, Complete %v, Incomplete %q, error %v", len(got.Records), got.Complete, got.Incomplete, err)
 		}
 	})
@@ -388,6 +436,68 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// endless is a reader of a stream that holds text without a line end, for
+// ever.
+type endless struct{}
+
+func (endless) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 'x'
+	}
+	return len(p), nil
+}
+
 type failingReader struct{}
 
 func (failingReader) Read([]byte) (int, error) { return 0, errors.New("input/output error") }
+
+// TestTheAccountIsInTheOrderOfArrival: a record is written when its request
+// ends, and the account lists the requests in the order they came in.
+func TestTheAccountIsInTheOrderOfArrival(t *testing.T) {
+	var stream syncBuffer
+	w := NewFlowWriter(&stream)
+	h := newHarness(t)
+	h.resolve("slow.example", "203.0.113.60")
+	h.route("203.0.113.60:8080", echo(t))
+	h.serve([]string{"slow.example:8080"}, func(s *Server) { s.Sink = w })
+
+	// A tunnel that is open first and ends last.
+	conn, br, resp := h.tunnel("slow.example:8080")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	io.WriteString(conn, "x")
+	br.ReadByte()
+	// Then three requests that arrive later and end at once.
+	for _, target := range []string{"a.example:443", "b.example:443", "c.example:443"} {
+		h.do("CONNECT " + target + " HTTP/1.1\r\n\r\n")
+	}
+	waitFor(t, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.denied == 3
+	})
+	conn.Close()
+	waitFor(t, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.allowed == 1
+	})
+	w.Close()
+	got, err := ReadFlows(strings.NewReader(stream.String()))
+	if err != nil || !got.Complete {
+		t.Fatalf("%+v, %v", got, err)
+	}
+	var names []string
+	for _, f := range got.Records {
+		names = append(names, f.Name)
+	}
+	if want := []string{"slow.example", "a.example", "b.example", "c.example"}; !reflect.DeepEqual(names, want) {
+		t.Errorf("the account lists %q, want the order the requests arrived in: %q", names, want)
+	}
+	// The tunnel's record was written last.
+	lines := strings.Split(strings.TrimSpace(stream.String()), "\n")
+	if !strings.Contains(lines[len(lines)-2], "slow.example") {
+		t.Errorf("the record of the tunnel was not written last, so the test does not test the order:\n%s", stream.String())
+	}
+}

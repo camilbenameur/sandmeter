@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sort"
 	"strconv"
 	"sync"
 
@@ -21,7 +22,21 @@ const (
 	// MaxFlowRecords is how many requests one proxy records in full. Past
 	// it the proxy keeps serving and keeps counting, and its account says
 	// that it is incomplete and by how much.
+	//
+	// The bound is shared by the two verdicts in halves: at most
+	// MaxFlowRecords/2 allowed requests and as many denied ones. A program
+	// in the sandbox chooses how many requests it makes and how many of
+	// them are refused, so a single bound would let it use up the account
+	// with cheap refusals and then move data through an allowed host
+	// without leaving a record.
 	MaxFlowRecords = 4096
+	// maxRecordsPerVerdict is the half of MaxFlowRecords that each verdict
+	// has.
+	maxRecordsPerVerdict = MaxFlowRecords / 2
+	// maxDrain is how much ReadFlows reads of a stream after it found it
+	// damaged: a bit more than the largest account a proxy writes. A
+	// proxy that has been taken over can write for ever.
+	maxDrain = 8 << 20
 	// MaxFlowLine is the longest line of the account, newline included.
 	MaxFlowLine = 1024
 )
@@ -42,7 +57,9 @@ type Sink interface {
 //
 //	{"end":{"allowed":1,"denied":0,"recorded":1}}
 //
-// An account without its closing line was cut short. The format is private
+// A record may carry "seq", the number the request was given when the
+// proxy received it, from 1 up; ReadFlows returns the records in that
+// order. An account without its closing line was cut short. The format is private
 // to this package: FlowWriter writes it and ReadFlows reads it, and both
 // ends come from one build.
 type wireLine struct {
@@ -51,6 +68,7 @@ type wireLine struct {
 }
 
 type wireFlow struct {
+	Seq           uint64 `json:"seq,omitempty"`
 	Name          string `json:"name,omitempty"`
 	Port          uint16 `json:"port,omitempty"`
 	InvalidBytes  int64  `json:"invalid_bytes,omitempty"`
@@ -71,27 +89,31 @@ type wireEnd struct {
 // FlowWriter is the Sink of a proxy process: it writes the account on a
 // stream, for ReadFlows at the other end.
 //
-// It writes at most MaxFlowRecords records and counts every request, so
-// that an account that leaves requests out says exactly how many. Close
-// writes the closing line; without it the reader takes the account for cut
-// short, which is the truth when the process dies before it.
+// It writes at most MaxFlowRecords records, half of them for each verdict,
+// and counts every request, so that an account that leaves requests out
+// says exactly how many. Close writes the closing line; without it the
+// reader takes the account for cut short, which is the truth when the
+// process dies before it.
 type FlowWriter struct {
-	mu       sync.Mutex
-	w        io.Writer
-	max      int
-	recorded int64
-	allowed  int64
-	denied   int64
-	closed   bool
-	err      error
-	onError  func(error)
+	mu         sync.Mutex
+	w          io.Writer
+	perVerdict int
+	recorded   int64
+	// keptAllowed and keptDenied are the records written, by verdict.
+	keptAllowed int
+	keptDenied  int
+	allowed     int64
+	denied      int64
+	closed      bool
+	err         error
+	onError     func(error)
 }
 
 // NewFlowWriter returns a FlowWriter on w. The reader of the stream must
 // consume it while the proxy runs: a record is written when its request
 // ends, and a stream nobody reads ends up blocking the requests.
 func NewFlowWriter(w io.Writer) *FlowWriter {
-	return &FlowWriter{w: w, max: MaxFlowRecords}
+	return &FlowWriter{w: w, perVerdict: maxRecordsPerVerdict}
 }
 
 // OnError sets a function that is called once, with the error, the first
@@ -104,22 +126,42 @@ func (fw *FlowWriter) OnError(f func(error)) {
 	fw.onError = f
 }
 
-// Record implements Sink.
-func (fw *FlowWriter) Record(f sandbox.Flow) {
+// Record implements Sink. The record carries no sequence number: the
+// reader keeps it where it came in the stream.
+func (fw *FlowWriter) Record(f sandbox.Flow) { fw.RecordSeq(0, f) }
+
+// sequencedSink is a Sink that is also given the number a request received
+// when it arrived. A proxy writes a record when its request ends, which
+// is not the order the requests came in: a tunnel opened first and held
+// for a minute ends after a request that came later and ended at once. The
+// number lets the reader of the account put them back in order.
+type sequencedSink interface {
+	Sink
+	RecordSeq(seq uint64, f sandbox.Flow)
+}
+
+// RecordSeq records a request and the number it was given on arrival, 1 or
+// more. It implements the sequenced form of Sink.
+func (fw *FlowWriter) RecordSeq(seq uint64, f sandbox.Flow) {
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
 	if fw.closed {
 		return
 	}
+	kept := &fw.keptDenied
 	if f.Verdict == sandbox.VerdictAllowed {
 		fw.allowed++
+		kept = &fw.keptAllowed
 	} else {
 		fw.denied++
 	}
-	if fw.err != nil || fw.recorded >= int64(fw.max) {
+	// Invariant: each verdict has a budget of its own. What the sandbox
+	// does with one cannot use up the other.
+	if fw.err != nil || *kept >= fw.perVerdict {
 		return
 	}
 	wf := wireFlow{
+		Seq:           seq,
 		Name:          f.Name,
 		Port:          f.Port,
 		InvalidBytes:  f.InvalidBytes,
@@ -140,6 +182,7 @@ func (fw *FlowWriter) Record(f sandbox.Flow) {
 	fw.write(append(line, '\n'))
 	if fw.err == nil {
 		fw.recorded++
+		*kept++
 	}
 }
 
@@ -177,7 +220,9 @@ func (fw *FlowWriter) write(line []byte) {
 
 // ReadFlows is the supervisor's side of the account: it reads what a
 // FlowWriter wrote on r, until the end of the stream, and returns the
-// network record of the command. Recorded is always true.
+// network record of the command. Recorded is always true. The records are
+// in the order the proxy received the requests, whatever order they ended
+// in.
 //
 // Complete is true only when every line was a valid record, the closing
 // line was there and it says that no request was left out. In every other
@@ -192,15 +237,25 @@ func (fw *FlowWriter) write(line []byte) {
 // decoded as the text of a stranger: lines longer than MaxFlowLine, unknown
 // fields, values outside the closed lists and names that are not what
 // policy.ParseDest returns are damage, and at most MaxFlowRecords records
-// are kept. ReadFlows reads r to its end even after damage, so that the
-// writer is never left blocked on a full stream.
+// are kept, at most half of them for each verdict. After damage ReadFlows
+// goes on reading, so that the writer is not left blocked on a full
+// stream, but only for maxDrain bytes: a writer that never stops is a proxy
+// that has been taken over, and the caller, who gets the damage, closes the
+// stream and ends the process.
 func ReadFlows(r io.Reader) (sandbox.Flows, error) {
 	flows := sandbox.Flows{Recorded: true}
 	br := bufio.NewReaderSize(r, MaxFlowLine)
-	var end *wireEnd
+	var (
+		end                     *wireEnd
+		seqs                    []uint64
+		keptAllowed, keptDenied int
+	)
 	damage := func(format string, args ...any) (sandbox.Flows, error) {
-		_, _ = io.Copy(io.Discard, br)
 		flows.Incomplete = fmt.Sprintf(format, args...)
+		if n, _ := io.Copy(io.Discard, io.LimitReader(br, maxDrain)); n == maxDrain {
+			flows.Incomplete += "; the stream was not read to its end: it goes on for more than the largest account a proxy writes"
+		}
+		sortBySeq(flows.Records, seqs)
 		return flows, errors.New("account of the egress proxy: " + flows.Incomplete)
 	}
 	for n := 1; ; n++ {
@@ -234,11 +289,18 @@ func ReadFlows(r io.Reader) (sandbox.Flows, error) {
 		if !ok {
 			return damage("line %d is not a valid record; %d records were read before it", n, len(flows.Records))
 		}
-		if len(flows.Records) >= MaxFlowRecords {
-			return damage("the stream holds more than %d records", MaxFlowRecords)
+		kept := &keptDenied
+		if f.Verdict == sandbox.VerdictAllowed {
+			kept = &keptAllowed
 		}
+		if *kept >= maxRecordsPerVerdict {
+			return damage("the stream holds more than %d %s records", maxRecordsPerVerdict, f.Verdict)
+		}
+		*kept++
 		flows.Records = append(flows.Records, f)
+		seqs = append(seqs, wl.Flow.Seq)
 	}
+	sortBySeq(flows.Records, seqs)
 	switch got := int64(len(flows.Records)); {
 	case end == nil:
 		flows.Incomplete = fmt.Sprintf("the account of the proxy stops after %d records without its closing line: the proxy was stopped or died before it finished", got)
@@ -246,11 +308,29 @@ func ReadFlows(r io.Reader) (sandbox.Flows, error) {
 		flows.Incomplete = fmt.Sprintf("the closing line of the account does not agree with the %d records before it", got)
 		return flows, errors.New("account of the egress proxy: " + flows.Incomplete)
 	case end.Allowed+end.Denied > got:
-		flows.Incomplete = fmt.Sprintf("the proxy received %d requests (%d allowed, %d denied) and its account holds the first %d", end.Allowed+end.Denied, end.Allowed, end.Denied, got)
+		flows.Incomplete = fmt.Sprintf("the proxy received %d requests (%d allowed, %d denied) and its account holds %d of them (%d allowed, %d denied): the records of one verdict stop at %d", end.Allowed+end.Denied, end.Allowed, end.Denied, got, keptAllowed, keptDenied, maxRecordsPerVerdict)
 	default:
 		flows.Complete = true
 	}
 	return flows, nil
+}
+
+// sortBySeq puts records in the order of their sequence numbers, keeping
+// the order of the stream among equal ones. The two slices are parallel.
+func sortBySeq(records []sandbox.Flow, seqs []uint64) {
+	if len(records) != len(seqs) || sort.SliceIsSorted(records, func(i, j int) bool { return seqs[i] < seqs[j] }) {
+		return
+	}
+	idx := make([]int, len(records))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.SliceStable(idx, func(a, b int) bool { return seqs[idx[a]] < seqs[idx[b]] })
+	sorted := make([]sandbox.Flow, len(records))
+	for i, from := range idx {
+		sorted[i] = records[from]
+	}
+	copy(records, sorted)
 }
 
 // flow checks one record of the wire and returns it as the contract's type.
