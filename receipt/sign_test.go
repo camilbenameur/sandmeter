@@ -216,7 +216,7 @@ func TestKeyFileGarbage(t *testing.T) {
 
 func TestSummary(t *testing.T) {
 	s := Summary(sample())
-	for _, want := range []string{"native", "sha256:00", "echo hi", "exit 0", "1 add", "1 allowed, 1 denied", "5.0 MiB", "3 peak"} {
+	for _, want := range []string{"native", "sha256:00", `"echo" "hi"`, "exit 0", "1 add", "1 allowed, 1 denied", "5.0 MiB", "3 peak"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("summary lacks %q:\n%s", want, s)
 		}
