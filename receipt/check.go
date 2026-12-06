@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
@@ -424,6 +425,15 @@ func checkWorkspace(w *WorkspaceV2) error {
 	if len(w.Superseded) > MaxSupersededEntries {
 		return at(bad("%d entries, more than the %d a record lists", len(w.Superseded), MaxSupersededEntries), "superseded")
 	}
+	// Invariant: the list is no larger than MaxSupersededBytes once encoded,
+	// as the constant says. The count alone leaves room for ten thousand
+	// paths of any length. The list is measured in the form the record
+	// carries it in: the bytes from the opening to the closing bracket.
+	if encoded, err := json.Marshal(w.Superseded); err != nil {
+		return at(bad("the list cannot be encoded: %v", err), "superseded")
+	} else if len(encoded) > MaxSupersededBytes {
+		return at(bad("the list is %d bytes encoded, more than the %d a record lists", len(encoded), MaxSupersededBytes), "superseded")
+	}
 	// Invariant: a list that was cut says so. The total is exact, so a list
 	// shorter than it is a truncated list and nothing else.
 	if w.SupersededTotal < int64(len(w.Superseded)) {
@@ -442,11 +452,31 @@ func checkWorkspace(w *WorkspaceV2) error {
 		if err := checkDigest(s.SHA256, true); err != nil {
 			return atIndex(at(err, "sha256"), "superseded", i)
 		}
-		if i > 0 && NameLess(s.Path, s.PathEscaped, w.Superseded[i-1].Path, w.Superseded[i-1].PathEscaped) {
-			return atIndex(bad("the list is not sorted: this entry belongs before the previous one"), "superseded", i)
+		// Invariant: one valid order, so one valid byte sequence for the
+		// same content: ascending by name, then by layer, and no pair
+		// (name, layer) twice.
+		if i > 0 && !SupersededLess(w.Superseded[i-1], s) {
+			return atIndex(bad("the list is not sorted by path and then layer, or holds the same path of the same layer twice: this entry does not come after the previous one"), "superseded", i)
 		}
 	}
 	return nil
+}
+
+// SupersededLess reports whether a is listed before b in
+// WorkspaceV2.Superseded: by name as NameLess orders names, and, for the same
+// name, by Layer compared as bytes. The layer is part of the order because
+// the same path can be listed once for the writable layer and once for each
+// snapshot, and two writers must then produce the same bytes. A list is
+// strictly ascending under this order: a path appears at most once for a
+// layer.
+func SupersededLess(a, b SupersededV2) bool {
+	if NameLess(a.Path, a.PathEscaped, b.Path, b.PathEscaped) {
+		return true
+	}
+	if NameLess(b.Path, b.PathEscaped, a.Path, a.PathEscaped) {
+		return false
+	}
+	return a.Layer < b.Layer
 }
 
 func checkBase(b DiffBaseV2) error {

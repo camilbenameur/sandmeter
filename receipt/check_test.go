@@ -115,6 +115,23 @@ func TestV2Rules(t *testing.T) {
 			c.Workspace.Superseded = []SupersededV2{{Path: "b", Type: TypeFile, Layer: "upper"}, {Path: "a", Type: TypeFile, Layer: "upper"}}
 			c.Workspace.SupersededTotal = 2
 		}), "command.workspace.superseded[1]: the list is not sorted"},
+		"superseded layers swapped": {byKind[KindCommand], cmd(func(c *CommandV2) {
+			c.Workspace.Superseded = []SupersededV2{{Path: "a", Type: TypeFile, Layer: "upper"}, {Path: "a", Type: TypeFile, Layer: strings.Repeat("5a", 16)}}
+			c.Workspace.SupersededTotal = 2
+		}), "command.workspace.superseded[1]: the list is not sorted by path and then layer"},
+		"superseded the same twice": {byKind[KindCommand], cmd(func(c *CommandV2) {
+			c.Workspace.Superseded = []SupersededV2{{Path: "a", Type: TypeFile, Layer: "upper"}, {Path: "a", Type: TypeDir, Layer: "upper"}}
+			c.Workspace.SupersededTotal = 2
+		}), "command.workspace.superseded[1]: the list is not sorted by path and then layer, or holds the same path of the same layer twice"},
+		"superseded over the bytes": {byKind[KindCommand], cmd(func(c *CommandV2) {
+			// 5,000 entries, under the bound on their number, and each with
+			// a path of a kilobyte: about 5 MiB encoded.
+			long := make([]SupersededV2, 5000)
+			for i := range long {
+				long[i] = SupersededV2{Path: strconv.Itoa(100000+i) + strings.Repeat("x", 1024), Type: TypeFile, Layer: "upper"}
+			}
+			c.Workspace.Superseded, c.Workspace.SupersededTotal = long, int64(len(long))
+		}), "command.workspace.superseded: the list is "},
 		"diff base":                {byKind[KindCommand], diff(func(d *DiffV2) { d.Base = DiffBaseV2{Kind: BaseSnapshot} }), "command.diff.base.snapshot: a base of kind"},
 		"diff status":              {byKind[KindCommand], diff(func(d *DiffV2) { d.Status = "partial" }), `command.diff.status: "partial" is not a diff status`},
 		"complete with a budget":   {byKind[KindCommand], diff(func(d *DiffV2) { d.Reasons = []string{DiffReasonEntries} }), "command.diff.reasons: budgets are named although nothing is said to be truncated"},
@@ -192,7 +209,8 @@ func TestV2RulesAccept(t *testing.T) {
 		"superseded cut":        {base, func(c *CommandV2) { c.Workspace.SupersededTotal, c.Workspace.SupersededTruncated = 12000, true }},
 		"superseded marks":      {base, func(c *CommandV2) { c.Workspace.Superseded[0].Type = TypeWhiteout }},
 		"the same path, two layers": {base, func(c *CommandV2) {
-			c.Workspace.Superseded = append(c.Workspace.Superseded, SupersededV2{Path: "src/app.py", Type: TypeFile, Layer: strings.Repeat("5a", 16)})
+			// "5a5a..." sorts before "upper": the layer is the tie-break.
+			c.Workspace.Superseded = append([]SupersededV2{{Path: "src/app.py", Type: TypeFile, Layer: strings.Repeat("5a", 16)}}, c.Workspace.Superseded...)
 			c.Workspace.SupersededTotal = 2
 		}},
 		"64 xattrs": {base, func(c *CommandV2) {
