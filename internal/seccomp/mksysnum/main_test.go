@@ -1,0 +1,177 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// checkedIn is the generated file, as seen from this directory.
+const checkedIn = "../zsysnum.go"
+
+// TestCheckedInTablesAreCurrent generates the tables again, in memory, from
+// the module the build uses, and compares them with the file in the
+// repository. It is what turns an update of golang.org/x/sys that adds or
+// renumbers a system call into a red test.
+func TestCheckedInTablesAreCurrent(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("the go command is not on PATH: it is needed to find the module the tables come from")
+	}
+	dir, err := moduleDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := render(dir)
+	if err != nil {
+		t.Fatalf("generate from %s: %v", dir, err)
+	}
+	got, err := os.ReadFile(checkedIn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(got, want) {
+		return
+	}
+	t.Errorf("%s is not what %s generates today (module at %s).\n%s\nRun go generate in internal/seccomp, then give every new name a class in table.go.",
+		filepath.Base(checkedIn), "mksysnum", dir, lineDiff(string(got), string(want)))
+}
+
+// lineDiff lists the lines that are in one text and not in the other. The
+// tables have one call per line, so this names the calls that changed.
+func lineDiff(old, new string) string {
+	count := func(s string) map[string]int {
+		m := map[string]int{}
+		for _, l := range strings.Split(s, "\n") {
+			m[l]++
+		}
+		return m
+	}
+	inOld, inNew := count(old), count(new)
+	var b strings.Builder
+	shown := 0
+	show := func(prefix string, lines string, other map[string]int) {
+		seen := map[string]int{}
+		for _, l := range strings.Split(lines, "\n") {
+			seen[l]++
+			if seen[l] > other[l] {
+				if shown++; shown <= 40 {
+					b.WriteString(prefix + strings.TrimSpace(l) + "\n")
+				}
+			}
+		}
+	}
+	show("  only in the repository: ", old, inNew)
+	show("  only in the module:     ", new, inOld)
+	if shown > 40 {
+		b.WriteString("  ...\n")
+	}
+	if shown == 0 {
+		return "  (the same lines in another order, or a difference in spacing)"
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func TestParse(t *testing.T) {
+	src := `// header
+
+//go:build amd64 && linux
+
+package unix
+
+const (
+	SYS_WRITE         = 1
+	SYS_READ          = 0
+	SYS__SYSCTL       = 156
+	SYS_PREAD64       = 17
+	SYS_ARCH_SPECIFIC_SYSCALL = 244
+	SYS_IO_URING_SETUP = 0x1a9
+)
+`
+	got, err := parse("zsysnum_test.go", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []call{{0, "read"}, {1, "write"}, {17, "pread64"}, {156, "_sysctl"}, {425, "io_uring_setup"}}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("entry %d: got %v, want %v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestParseRefusesWhatItDoesNotExpect(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, wantErr string
+	}{
+		{"number shared by two names", "const (\n\tSYS_A = 1\n\tSYS_B = 1\n)", "share number 1"},
+		{"name defined twice", "const (\n\tSYS_A = 1\n)\nconst (\n\tSYS_A = 2\n)", "defined twice"},
+		{"value that is an expression", "const (\n\tSYS_A = 1\n\tSYS_B = SYS_A + 1\n)", "not a number written out"},
+		{"value that is a string", "const SYS_A = \"1\"", "not a number written out"},
+		{"negative number", "const SYS_A = -1", "not a number written out"},
+		{"number too large", "const SYS_A = 4294967296", "out of range"},
+		{"constant of another family", "const (\n\tSYS_A = 1\n\tSIGHUP = 1\n)", "does not start with SYS_"},
+		{"bare prefix", "const SYS_ = 1", "does not start with SYS_"},
+		{"implicit value", "const (\n\tSYS_A = 1\n\tSYS_B\n)", "not of the form"},
+		{"value from iota", "const SYS_A = iota", "not a number written out"},
+		{"two names in one line", "const SYS_A, SYS_B = 1, 2", "not of the form"},
+		{"variable", "var SYS_A = 1", "not a constant block"},
+		{"function", "func f() {}", "not a constant block"},
+		{"no call at all", "const SYS_ARCH_SPECIFIC_SYSCALL = 244", "no system call"},
+		{"not Go", "const (", "expected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parse("zsysnum_test.go", []byte("package unix\n\n"+tc.body+"\n"))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %v, want one that contains %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestRenderIsGeneratedGoForBothArchitectures(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "unix"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for arch, body := range map[string]string{
+		"amd64": "const (\n\tSYS_READ = 0\n\tSYS_OPEN = 2\n)",
+		"arm64": "const (\n\tSYS_READ = 63\n)",
+	} {
+		path := filepath.Join(dir, "unix", "zsysnum_linux_"+arch+".go")
+		if err := os.WriteFile(path, []byte("package unix\n\n"+body+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := render(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"// Code generated by mksysnum from golang.org/x/sys/unix; DO NOT EDIT.\n",
+		"//go:build linux && (amd64 || arm64)\n",
+		"package seccomp\n",
+		"var numbersAMD64 = []sysnum{\n\t{0, \"read\"},\n\t{2, \"open\"},\n}\n",
+		"var numbersARM64 = []sysnum{\n\t{63, \"read\"},\n}\n",
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("the output lacks %q:\n%s", want, out)
+		}
+	}
+	again, err := render(dir)
+	if err != nil || !bytes.Equal(out, again) {
+		t.Errorf("two runs differ (error %v)", err)
+	}
+
+	if err := os.Remove(filepath.Join(dir, "unix", "zsysnum_linux_arm64.go")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := render(dir); err == nil || !strings.Contains(err.Error(), "arm64") {
+		t.Errorf("a module without the arm64 table: error = %v, want one that names arm64", err)
+	}
+}
