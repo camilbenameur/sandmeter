@@ -3,6 +3,7 @@
 package layers
 
 import (
+	"fmt"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -23,8 +24,10 @@ type host interface {
 	mount(source, target, fstype string, flags uintptr, data string) error
 	// unmount is umount2(2).
 	unmount(target string, flags int) error
-	// mountinfo returns the mount table of this process.
+	// mountinfo returns the mount table of this process, and hostMountinfo
+	// that of process 1, which is the host's.
 	mountinfo() ([]byte, error)
+	hostMountinfo() ([]byte, error)
 	// openTree returns a detached copy of the mount at path.
 	openTree(path string) (*os.File, error)
 	// mkdir creates a directory with exactly this mode and owner; -1 leaves
@@ -53,10 +56,21 @@ func (linux) unmount(target string, flags int) error { return unix.Unmount(targe
 
 func (linux) mountinfo() ([]byte, error) { return os.ReadFile("/proc/self/mountinfo") }
 
+func (linux) hostMountinfo() ([]byte, error) { return os.ReadFile("/proc/1/mountinfo") }
+
 func (linux) openTree(path string) (*os.File, error) {
 	fd, err := unix.OpenTree(unix.AT_FDCWD, path, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
 	if err != nil {
 		return nil, err
+	}
+	// A copy of a mount joins the peer group of the mount it was made from.
+	// Whatever the original's propagation, the copy that a sandbox gets
+	// shares with nobody: what is mounted under it never travels, and
+	// nothing travels to it.
+	attr := unix.MountAttr{Propagation: unix.MS_PRIVATE}
+	if err := unix.MountSetattr(fd, "", unix.AT_EMPTY_PATH, &attr); err != nil {
+		unix.Close(fd)
+		return nil, fmt.Errorf("make the copy of the mount private: %w", err)
 	}
 	return os.NewFile(uintptr(fd), path), nil
 }

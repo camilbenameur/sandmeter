@@ -30,6 +30,10 @@ type Mounted struct {
 	root    string
 	options string
 	done    bool
+	// opened are the detached copies handed out by OpenRoot: each keeps the
+	// overlay's superblock alive for as long as a descriptor of it is open,
+	// so Unmount closes them.
+	opened []*os.File
 }
 
 // options returns the option string of a mount with n lower layers, or
@@ -126,7 +130,10 @@ func (t *Tree) relink(lowers []lower) error {
 // Mount mounts the overlay at the root directory of the tree, for one
 // command, and returns it. The caller unmounts it when the command is over.
 //
-// It refuses with ErrHostMountNamespace in the mount namespace of the host.
+// It refuses with ErrHostMountNamespace in the mount namespace of the host,
+// and with ErrSharedMounts in a namespace whose mounts still share their
+// events with it.
+//
 // The option string is built and measured before anything is changed: with
 // ErrTooManyLayers nothing was touched. The mount has the flags nosuid and
 // nodev, and the options index=off, metacopy=off, redirect_dir=nofollow and
@@ -254,6 +261,65 @@ func unescape(s string) string {
 	return b.String()
 }
 
+// mountHolding finds the mount that holds the path in the text of a mountinfo
+// file: the one with the longest mount point that is path or a directory
+// above it. Of several mounts stacked on the same point, the last line is
+// the one on top. It returns the mount point and the optional fields of the
+// line ("shared:N", "master:N", "propagate_from:N", "unbindable").
+func mountHolding(table, path string) (point string, optional []string, ok bool) {
+	for _, line := range strings.Split(table, "\n") {
+		left, _, found := strings.Cut(line, " - ")
+		if !found {
+			continue
+		}
+		l := strings.Fields(left)
+		if len(l) < 6 {
+			continue
+		}
+		mp := unescape(l[4])
+		if mp != "/" && path != mp && !strings.HasPrefix(path, mp+"/") {
+			continue
+		}
+		if !ok || len(mp) >= len(point) {
+			point, optional, ok = mp, l[6:], true
+		}
+	}
+	return point, optional, ok
+}
+
+// sharedGroups returns the peer groups ("shared:N" fields, as the numbers)
+// of the mount that holds path.
+func sharedGroups(table, path string) (point string, groups []string, ok bool) {
+	point, optional, ok := mountHolding(table, path)
+	for _, o := range optional {
+		if n, isShared := strings.CutPrefix(o, "shared:"); isShared {
+			groups = append(groups, n)
+		}
+	}
+	return point, groups, ok
+}
+
+// allSharedGroups returns the peer groups of every mount of a table.
+func allSharedGroups(table string) []string {
+	var out []string
+	for _, line := range strings.Split(table, "\n") {
+		left, _, found := strings.Cut(line, " - ")
+		if !found {
+			continue
+		}
+		l := strings.Fields(left)
+		if len(l) < 7 {
+			continue
+		}
+		for _, o := range l[6:] {
+			if n, isShared := strings.CutPrefix(o, "shared:"); isShared {
+				out = append(out, n)
+			}
+		}
+	}
+	return out
+}
+
 // checkReported compares what the kernel reports for a mount with what was
 // asked for.
 //
@@ -312,7 +378,10 @@ func (m *Mounted) Options() string { return m.options }
 // A plain descriptor of the mounted directory would not do: it would name
 // the mount of this namespace, which the kernel refuses to copy from
 // another one. The caller closes the descriptor once the other process holds
-// it; the copy lives as long as somebody has it attached or open.
+// it; the copy lives as long as somebody has it attached or open. The copy is
+// made private: it shares no mount events with the overlay it came from or
+// with anything else. Unmount closes every descriptor that is still open
+// here, so that a caller that forgot one does not keep the overlay alive.
 func (m *Mounted) OpenRoot() (*os.File, error) {
 	m.t.mu.Lock()
 	defer m.t.mu.Unlock()
@@ -323,24 +392,40 @@ func (m *Mounted) OpenRoot() (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open a detached copy of the overlay at %s: %w", strconv.Quote(m.root), err)
 	}
+	m.opened = append(m.opened, f)
 	return f, nil
 }
 
 // Unmount unmounts the overlay. An overlay that is not mounted any more is
 // success, so Unmount is idempotent.
 //
-// While the kernel answers that the mount is busy the unmount is tried again
-// for two seconds, or until ctx ends. If it is still busy then, the mount is
-// detached: it leaves the namespace at once and the kernel takes it down
-// when its last user lets go. That is reported as an error, since something
-// still held the overlay of a command that was over; the tree is at rest
-// again all the same.
+// Unmount does not know whether a command still uses the overlay, and must
+// not be what finds out. The copy that a sandbox gets from OpenRoot is a
+// mount of its own in another mount namespace: unmounting the original
+// succeeds while sandbox processes run on the copy, and an EBUSY from the
+// kernel says only that something in this namespace holds the original. The
+// caller therefore ends the command first (Leaf.Kill of the cgroup package,
+// which returns once the leaf holds no process) and only then unmounts,
+// snapshots or restores. Until the processes are gone the layers are in use,
+// and renaming or removing them under a live overlay would let late writes
+// land in a frozen snapshot.
 //
-// Unmounting an overlay makes the kernel write out the filesystem that
-// holds the writable layer, as syncfs does: with the layer on disk that is
-// the whole state filesystem, with everybody's unwritten data, and it can
-// take a second after a command that wrote much. Callers answer whoever
-// waits for the command before they unmount.
+// The descriptors that OpenRoot returned and the caller did not close are
+// closed first. While the kernel answers that the mount is busy the unmount
+// is tried again for two seconds, or until ctx ends. If it is still busy
+// then, the mount is detached: it leaves the namespace at once and the
+// kernel takes it down when its last user lets go. That is reported as an
+// error, and the tree is not usable after it: the detached overlay may still
+// hold the writable layer, and a snapshot or a restore would rename it from
+// under a live mount. Remove the session instead.
+//
+// A successful unmount of an overlay with nothing left on it makes the
+// kernel write out the filesystem that holds the writable layer, as syncfs
+// does: with the layer on disk that is the whole state filesystem, with
+// everybody's unwritten data, and it can take a second after a command that
+// wrote much. Callers answer whoever waits for the command before they
+// unmount. If something still held the overlay, which a detach reports, that
+// write-out happens when it lets go, not now.
 func (m *Mounted) Unmount(ctx context.Context) error {
 	m.t.mu.Lock()
 	defer m.t.mu.Unlock()
@@ -351,6 +436,10 @@ func (t *Tree) unmountLocked(ctx context.Context, m *Mounted) error {
 	if m.done {
 		return nil
 	}
+	for _, f := range m.opened {
+		f.Close() // already closed by the caller is fine
+	}
+	m.opened = nil
 	err := t.unmountPath(ctx, m.root)
 	var left *stillMounted
 	if errors.As(err, &left) {
@@ -361,6 +450,11 @@ func (t *Tree) unmountLocked(ctx context.Context, m *Mounted) error {
 	m.done = true
 	if t.mounted == m {
 		t.mounted = nil
+	}
+	if err != nil {
+		// Detached: something still uses the overlay, and with it the
+		// writable layer and the lower layers.
+		t.broken = fmt.Errorf("the overlay was detached while it was in use, and may still be: %w", err)
 	}
 	return err
 }

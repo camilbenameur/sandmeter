@@ -427,16 +427,18 @@ func TestMountFailsCleanlyAtEachStep(t *testing.T) {
 		report kernel
 		says   string
 	}{
-		"the first link cannot be made":   {op: "symlink", n: 1},
-		"a later link cannot be made":     {op: "symlink", n: 3},
-		"a link cannot be put in place":   {op: "rename", n: 2},
-		"the mount is refused":            {op: "mount", n: 1},
-		"the mount table cannot be read":  {op: "mountinfo", n: 1},
-		"the kernel kept its own index":   {report: func(uintptr, string) (string, string) { return "rw,nosuid,nodev", "rw,index=on" }, says: `index is "on"`},
-		"the kernel kept metadata copies": {report: func(uintptr, string) (string, string) { return "rw,nosuid,nodev", "rw,metacopy=on" }, says: "metacopy"},
-		"the kernel follows redirects":    {report: func(uintptr, string) (string, string) { return "rw,nosuid,nodev", "rw,redirect_dir=on" }, says: "redirect_dir"},
-		"the mount came without nosuid":   {report: func(uintptr, string) (string, string) { return "rw,nodev,relatime", "rw" }, says: "nosuid"},
-		"the mount came without nodev":    {report: func(uintptr, string) (string, string) { return "rw,nosuid", "rw" }, says: "nodev"},
+		"the first link cannot be made":                  {op: "symlink", n: 1},
+		"a later link cannot be made":                    {op: "symlink", n: 3},
+		"a link cannot be put in place":                  {op: "rename", n: 2},
+		"the mount is refused":                           {op: "mount", n: 1},
+		"the mount table cannot be read":                 {op: "mountinfo", n: 1},
+		"the mount table cannot be read after the mount": {op: "mountinfo", n: 2},
+		"the host's mount table cannot be read":          {op: "hostMountinfo", n: 1},
+		"the kernel kept its own index":                  {report: func(uintptr, string) (string, string) { return "rw,nosuid,nodev", "rw,index=on" }, says: `index is "on"`},
+		"the kernel kept metadata copies":                {report: func(uintptr, string) (string, string) { return "rw,nosuid,nodev", "rw,metacopy=on" }, says: "metacopy"},
+		"the kernel follows redirects":                   {report: func(uintptr, string) (string, string) { return "rw,nosuid,nodev", "rw,redirect_dir=on" }, says: "redirect_dir"},
+		"the mount came without nosuid":                  {report: func(uintptr, string) (string, string) { return "rw,nodev,relatime", "rw" }, says: "nosuid"},
+		"the mount came without nodev":                   {report: func(uintptr, string) (string, string) { return "rw,nosuid", "rw" }, says: "nodev"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			tree, h := newTree(t)
@@ -1132,11 +1134,25 @@ func TestUnmountOfABusyOverlay(t *testing.T) {
 	if len(h.mounts) != 0 {
 		t.Errorf("still mounted: %v", h.mounts)
 	}
-	// Detached is unmounted: the tree is at rest and the session goes on.
+	// Detached is gone from this namespace but may still be in use, with the
+	// layers under it: nothing may be renamed or mounted again.
 	h.busy = 0
-	if _, err := tree.Snapshot(); err != nil {
-		t.Errorf("Snapshot after a detached unmount: %v", err)
+	if _, err := tree.Snapshot(); err == nil || !strings.Contains(err.Error(), "detached") {
+		t.Errorf("Snapshot after a detached unmount: %v, want a refusal that says why", err)
 	}
+	if err := tree.Restore(sandbox.ImageBase); err == nil || !strings.Contains(err.Error(), "detached") {
+		t.Errorf("Restore after a detached unmount: %v, want a refusal that says why", err)
+	}
+	if _, err := tree.Mount(t.Context()); err == nil || !strings.Contains(err.Error(), "detached") {
+		t.Errorf("Mount after a detached unmount: %v, want a refusal that says why", err)
+	}
+	if err := tree.Close(t.Context()); err != nil {
+		t.Errorf("Close of a tree whose overlay was detached: %v", err)
+	}
+
+	// A fresh tree for the rest.
+	tree, h = newTree(t)
+	tree.patience, tree.retry = 200*time.Millisecond, time.Millisecond
 
 	// A context that ends cuts the wait short.
 	m, err = tree.Mount(t.Context())
@@ -1154,6 +1170,7 @@ func TestUnmountOfABusyOverlay(t *testing.T) {
 
 	// An unmount that fails outright leaves the overlay mounted: the tree
 	// cannot be used, since nothing may be renamed under a live overlay.
+	tree, h = newTree(t)
 	m, err = tree.Mount(t.Context())
 	if err != nil {
 		t.Fatal(err)

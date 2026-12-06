@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -66,6 +67,12 @@ var (
 	// memory-backed writable layer, when the process is in the mount
 	// namespace of the host, or cannot tell.
 	ErrHostMountNamespace = errors.New("this process is in the mount namespace of the host, where sandmeter mounts nothing: call state.EnterPrivateMountNS when the program starts, or run the service from its unit, which gives it a mount namespace of its own")
+	// ErrSharedMounts is returned by Mount, and by Create with a
+	// memory-backed writable layer, when the process has a mount namespace
+	// of its own but the mount that holds the tree's directory still shares
+	// its mount events with the host's: a mount made here would appear
+	// there.
+	ErrSharedMounts = errors.New("the mounts of this process's namespace are shared with the host's: make them slaves first, as state.EnterPrivateMountNS does (mount --make-rslave /)")
 	// ErrMounted is returned by an operation that needs the tree at rest
 	// while the overlay is mounted.
 	ErrMounted = errors.New("the overlay is mounted: this is done between two commands")
@@ -188,6 +195,14 @@ func create(h host, dir string, cfg Config) (_ *Tree, err error) {
 	if err := check(dir, &cfg); err != nil {
 		return nil, fmt.Errorf("create the layers of a session: %w", err)
 	}
+	// The kernel prints a mount point with its symbolic links resolved, and
+	// the read-back of the mount compares paths: the tree lives at the real
+	// path of its directory, as the host that has /var/lib on another
+	// volume, behind a link, needs.
+	dir, err = resolveDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("create the layers of a session: %w", err)
+	}
 	fail := func(err error) error { return fmt.Errorf("create the layers in %s: %w", strconv.Quote(dir), err) }
 	bg, stop := context.WithCancel(context.Background())
 	t := &Tree{
@@ -253,10 +268,8 @@ func create(h host, dir string, cfg Config) (_ *Tree, err error) {
 
 // check validates what Create was given and fills the defaults.
 func check(dir string, cfg *Config) error {
-	// The directory is written into the mount options, where a comma ends an
-	// option, a colon ends a lower layer and a backslash escapes.
-	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || strings.ContainsAny(dir, ",:\\\x00") {
-		return fmt.Errorf("the directory %s is not an absolute, clean path without a comma, a colon or a backslash", strconv.Quote(dir))
+	if err := checkDirName(dir); err != nil {
+		return err
 	}
 	if len(cfg.Image) == 0 {
 		return errors.New("the image has no layer")
@@ -282,6 +295,12 @@ func check(dir string, cfg *Config) error {
 	if cfg.IDBase < sandbox.IDCount {
 		return fmt.Errorf("the id base %d is an id of the host's own accounts: the layers of a sandbox are never given to one", cfg.IDBase)
 	}
+	// The largest id, 2^32-1, means "leave unchanged" to chown: a range that
+	// reaches it, or goes past it and wraps, would leave layers with the
+	// owner they were made with, root's.
+	if uint64(cfg.IDBase)+sandbox.IDCount-1 > math.MaxUint32-1 {
+		return fmt.Errorf("the id base %d leaves no room for the %d ids of a sandbox under the largest id", cfg.IDBase, sandbox.IDCount)
+	}
 	if cfg.Hostname == "" {
 		cfg.Hostname = defaultHostname
 	}
@@ -300,6 +319,36 @@ func check(dir string, cfg *Config) error {
 		return fmt.Errorf("unknown kind of writable layer %T", u)
 	}
 	return nil
+}
+
+// checkDirName refuses a directory that cannot be written into mount
+// options.
+func checkDirName(dir string) error {
+	// The directory is written into the mount options, where a comma ends an
+	// option, a colon ends a lower layer and a backslash escapes.
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || strings.ContainsAny(dir, ",:\\\x00") {
+		return fmt.Errorf("the directory %s is not an absolute, clean path without a comma, a colon or a backslash", strconv.Quote(dir))
+	}
+	return nil
+}
+
+// resolveDir returns the path of dir with every symbolic link in it
+// resolved. dir may not exist yet: its parent then has to.
+func resolveDir(dir string) (string, error) {
+	real, err := filepath.EvalSymlinks(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		var parent string
+		if parent, err = filepath.EvalSymlinks(filepath.Dir(dir)); err == nil {
+			real = filepath.Join(parent, filepath.Base(dir))
+		}
+	}
+	if err != nil {
+		return "", fmt.Errorf("find the real path of the directory %s: %w", strconv.Quote(dir), err)
+	}
+	if err := checkDirName(real); err != nil {
+		return "", fmt.Errorf("the directory %s, which is really %s: %w", strconv.Quote(dir), strconv.Quote(real), err)
+	}
+	return real, nil
 }
 
 func (t *Tree) path(elem ...string) string {
@@ -374,6 +423,12 @@ func (t *Tree) mountTmpfs(tm Tmpfs) error {
 // host's. There a mount is invisible to every other user of the machine and
 // is taken down by the kernel when the process dies. A process that cannot
 // tell where it is does not mount.
+//
+// A namespace of its own is not enough: one made with CLONE_NEWNS keeps the
+// peer groups of the host's mounts until it makes them slaves, and a mount
+// made on a shared mount is copied to every peer. So the mount that holds
+// the tree's directory must not be in a peer group that the host's own
+// table also has.
 func (t *Tree) requirePrivate() error {
 	private, err := t.h.private()
 	if err != nil {
@@ -381,6 +436,27 @@ func (t *Tree) requirePrivate() error {
 	}
 	if !private {
 		return ErrHostMountNamespace
+	}
+	own, err := t.h.mountinfo()
+	if err != nil {
+		return fmt.Errorf("%w: read the mount table: %w", ErrSharedMounts, err)
+	}
+	host, err := t.h.hostMountinfo()
+	if err != nil {
+		return fmt.Errorf("%w: read the mount table of process 1: %w", ErrSharedMounts, err)
+	}
+	mount, groups, ok := sharedGroups(string(own), t.dir)
+	if !ok {
+		return fmt.Errorf("%w: no mount of this process's table holds %s", ErrSharedMounts, strconv.Quote(t.dir))
+	}
+	hostGroups := map[string]bool{}
+	for _, g := range allSharedGroups(string(host)) {
+		hostGroups[g] = true
+	}
+	for _, g := range groups {
+		if hostGroups[g] {
+			return fmt.Errorf("%w: the mount %s that holds %s is in peer group %s, which the host's mounts are in too", ErrSharedMounts, strconv.Quote(mount), strconv.Quote(t.dir), g)
+		}
 	}
 	return nil
 }
@@ -588,10 +664,54 @@ func (t *Tree) run(steps []step) error {
 	return nil
 }
 
+// copyXattrs gives the directory to the extended attributes of the directory
+// from, those of the overlay's own marks excepted. They are what the root
+// directory of a sandbox shows besides its owner and mode: an access control
+// list, a default one that every new file inherits, a security label. An
+// attribute that the filesystem of to cannot hold is left out; from may be
+// empty, which copies nothing.
+func copyXattrs(from, to string) error {
+	if from == "" {
+		return nil
+	}
+	size, err := unix.Llistxattr(from, nil)
+	if err != nil && !errors.Is(err, unix.ENOTSUP) {
+		return fmt.Errorf("list the extended attributes of %s: %w", strconv.Quote(from), err)
+	}
+	if size <= 0 {
+		return nil
+	}
+	list := make([]byte, size)
+	if size, err = unix.Llistxattr(from, list); err != nil {
+		return fmt.Errorf("list the extended attributes of %s: %w", strconv.Quote(from), err)
+	}
+	for _, name := range strings.Split(string(list[:size]), "\x00") {
+		if name == "" || strings.HasPrefix(name, XattrNamespace+".overlay.") {
+			continue
+		}
+		n, err := unix.Lgetxattr(from, name, nil)
+		if errors.Is(err, unix.ENODATA) {
+			continue // gone since the list was made
+		}
+		if err != nil {
+			return fmt.Errorf("read the extended attribute %s of %s: %w", name, strconv.Quote(from), err)
+		}
+		value := make([]byte, n)
+		if n, err = unix.Lgetxattr(from, name, value); err != nil {
+			return fmt.Errorf("read the extended attribute %s of %s: %w", name, strconv.Quote(from), err)
+		}
+		if err := unix.Lsetxattr(to, name, value[:n], 0); err != nil && !errors.Is(err, unix.ENOTSUP) {
+			return fmt.Errorf("set the extended attribute %s of %s: %w", name, strconv.Quote(to), err)
+		}
+	}
+	return nil
+}
+
 // replaceUpper returns the steps that move the writable layer to moved,
-// start an empty one with the given owner and mode, and start an empty work
-// directory beside it, the old one going to the trash name workTrash.
-func (t *Tree) replaceUpper(moved string, a attrs, workTrash string) []step {
+// start an empty one with the given owner and mode and the extended
+// attributes of the directory xattrFrom, and start an empty work directory
+// beside it, the old one going to the trash name workTrash.
+func (t *Tree) replaceUpper(moved string, a attrs, xattrFrom, workTrash string) []step {
 	upper, work := t.path("rw", "upper"), t.path("rw", "work")
 	return []step{
 		{"move the writable layer away",
@@ -600,6 +720,9 @@ func (t *Tree) replaceUpper(moved string, a attrs, workTrash string) []step {
 		{"create an empty writable layer",
 			func() error { return t.h.mkdir(upper, a.perm, a.uid, a.gid) },
 			func() error { return os.Remove(upper) }},
+		{"copy the extended attributes of the root directory",
+			func() error { return copyXattrs(xattrFrom, upper) },
+			func() error { return nil }},
 		{"move the work directory away",
 			func() error { return t.h.rename(work, workTrash) },
 			func() error { return t.h.rename(workTrash, work) }},
@@ -624,6 +747,14 @@ func (t *Tree) trashName() string {
 // It works only between two commands (ErrMounted otherwise) and consists of
 // renames: it takes the same time whatever the layer holds. Everything is
 // checked before anything is renamed: with ErrTooManyLayers nothing changed.
+// The new layer's root directory also has the extended attributes of the old
+// one's, the overlay's own marks left out: its access control lists and
+// security label.
+//
+// Precondition: no process of the command uses the overlay any more. The
+// tree cannot know: the sandbox holds its own copy of the mount, which stays
+// valid after Unmount. The caller ends the command's cgroup leaf and waits
+// until it is empty before it unmounts and before it calls this.
 func (t *Tree) Snapshot() (ids.ID, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -649,7 +780,7 @@ func (t *Tree) Snapshot() (ids.ID, error) {
 		return ids.ID{}, fmt.Errorf("snapshot: %w", err)
 	}
 	workTrash := t.path("rw", "trash", t.trashName())
-	if err := t.run(t.replaceUpper(t.snapDir(id), a, workTrash)); err != nil {
+	if err := t.run(t.replaceUpper(t.snapDir(id), a, t.snapDir(id), workTrash)); err != nil {
 		return ids.ID{}, fmt.Errorf("snapshot: %w", err)
 	}
 	t.parents[id] = t.head
@@ -664,7 +795,8 @@ func (t *Tree) Snapshot() (ids.ID, error) {
 // new writable layer has the owner and the mode that the root directory had
 // in the layer it now sits on.
 //
-// It works only between two commands (ErrMounted otherwise). The switch is
+// It works only between two commands (ErrMounted otherwise), under the same
+// precondition as Snapshot: no process of the command is left. The switch is
 // a rename and takes the same time whatever was written. The discarded
 // layer is then removed in the background, which takes as long as it has
 // files: Close waits for it.
@@ -675,6 +807,7 @@ func (t *Tree) Restore(to sandbox.Base) error {
 		return fmt.Errorf("restore: %w", err)
 	}
 	var target ids.ID
+	xattrFrom := ""
 	a := attrs{uid: int(t.cfg.IDBase), gid: int(t.cfg.IDBase), perm: upperMode}
 	switch to.Kind {
 	case sandbox.BaseImage:
@@ -685,7 +818,7 @@ func (t *Tree) Restore(to sandbox.Base) error {
 		if _, ok := t.parents[to.Snapshot]; !ok || to.Snapshot.IsZero() {
 			return fmt.Errorf("restore: %w", sandbox.ErrUnknownSnapshot)
 		}
-		target = to.Snapshot
+		target, xattrFrom = to.Snapshot, t.snapDir(to.Snapshot)
 		var err error
 		if a, err = statAttrs(t.snapDir(target)); err != nil {
 			return fmt.Errorf("restore: %w", err)
@@ -697,7 +830,7 @@ func (t *Tree) Restore(to sandbox.Base) error {
 		return fmt.Errorf("restore: %w", err)
 	}
 	upperTrash, workTrash := t.path("rw", "trash", t.trashName()), t.path("rw", "trash", t.trashName())
-	if err := t.run(t.replaceUpper(upperTrash, a, workTrash)); err != nil {
+	if err := t.run(t.replaceUpper(upperTrash, a, xattrFrom, workTrash)); err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
 	t.head = target

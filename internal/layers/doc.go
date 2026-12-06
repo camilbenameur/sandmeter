@@ -27,6 +27,13 @@
 // so a session at rest is a directory and nothing else, and what a dead
 // owner leaves is a directory to remove.
 //
+// A namespace of its own is not yet a private one: a clone keeps the peer
+// groups of the host's mounts until they are made slaves, and a mount made
+// on a shared mount is copied to every peer. Mount therefore also reads the
+// mount table and refuses (ErrSharedMounts) when the mount that holds the
+// tree's directory is in a peer group that the host's table has too. The
+// detached copy that OpenRoot hands to a sandbox is made private as well.
+//
 // The one exception is the memory-backed writable layer (Tmpfs), whose
 // filesystem stays mounted on <dir>/rw for the life of the Tree, in the same
 // private namespace. Its content is memory: it dies with the process that
@@ -36,6 +43,21 @@
 // switched off by name (index, metacopy, redirect_dir) whatever the kernel's
 // defaults are, the mount carries nosuid and nodev, and what the kernel then
 // reports for the mount is read back and kept for the record of the command.
+//
+// # Ending a command
+//
+// The tree cannot see the processes of a command: the sandbox works on a
+// copy of the mount that lives in its own namespace, and Unmount of the
+// original succeeds while it is in use. The caller ends the command's cgroup
+// leaf and waits until it holds no process before it unmounts, snapshots or
+// restores; the layers are in use until then, and a snapshot or a restore
+// under a live overlay would let late writes land in a frozen layer. When an
+// unmount has to detach the mount because it stayed busy, the tree refuses
+// everything afterwards: the session is to be removed.
+//
+// The directory of the tree is used by its real path, symbolic links
+// resolved, because that is the path the kernel prints in the mount table
+// and the one the overlay's options carry.
 //
 // # Snapshots
 //

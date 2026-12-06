@@ -47,6 +47,9 @@ type fakeHost struct {
 	// and privateErr that it cannot tell.
 	inHost     bool
 	privateErr error
+	// sharedRoot says that the mounts of the namespace are still shared with
+	// the host's, as after a clone that did not make them slaves.
+	sharedRoot bool
 	page       int
 	// failAt maps an operation ("mount", "unmount", "mountinfo", "openTree",
 	// "mkdir", "chown", "symlink", "rename") to the number of the call that
@@ -57,6 +60,8 @@ type fakeHost struct {
 	// EBUSY, and stuck makes every unmount fail with EPERM.
 	busy  int
 	stuck bool
+	// interrupted is how many unmount calls answer EINTR first.
+	interrupted int
 	// report replaces what the mount table says for an overlay; it gets the
 	// flags and the data the mount was made with.
 	report func(flags uintptr, data string) (mountFlags, super string)
@@ -142,6 +147,10 @@ func (f *fakeHost) unmount(target string, flags int) error {
 	if _, ok := f.mounts[target]; !ok {
 		return unix.EINVAL
 	}
+	if f.interrupted > 0 {
+		f.interrupted--
+		return unix.EINTR
+	}
 	if f.stuck {
 		return unix.EPERM
 	}
@@ -162,7 +171,11 @@ func (f *fakeHost) mountinfo() ([]byte, error) {
 		return nil, err
 	}
 	var b strings.Builder
-	b.WriteString("22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n")
+	propagation := "master:1"
+	if f.sharedRoot {
+		propagation = "shared:1"
+	}
+	b.WriteString("22 1 8:1 / / rw,relatime " + propagation + " - ext4 /dev/sda1 rw\n")
 	var targets []string
 	for target := range f.mounts {
 		targets = append(targets, target)
@@ -183,9 +196,22 @@ func (f *fakeHost) mountinfo() ([]byte, error) {
 				flags, super = f.report(m.flags, m.data)
 			}
 		}
-		fmt.Fprintf(&b, "%d 22 0:%d / %s %s master:1 - %s %s %s\n", 100+i, 50+i, strings.ReplaceAll(target, " ", `\040`), flags, m.fstype, m.fstype, super)
+		// The kernel prints the real path of a mount point.
+		real, err := filepath.EvalSymlinks(target)
+		if err != nil {
+			real = target
+		}
+		fmt.Fprintf(&b, "%d 22 0:%d / %s %s master:1 - %s %s %s\n", 100+i, 50+i, strings.ReplaceAll(real, " ", `\040`), flags, m.fstype, m.fstype, super)
 	}
 	return []byte(b.String()), nil
+}
+
+// hostMountinfo is the table of process 1: the root of the host is shared.
+func (f *fakeHost) hostMountinfo() ([]byte, error) {
+	if err := f.step("hostMountinfo"); err != nil {
+		return nil, err
+	}
+	return []byte("22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"), nil
 }
 
 func mountFlags(flags uintptr) string {

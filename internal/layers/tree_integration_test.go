@@ -3,7 +3,6 @@
 package layers
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -54,6 +53,8 @@ func runHelper(name string) int {
 		return mountInHostNamespaceHelper(os.Getenv(helperDirEnv))
 	case "attach-root":
 		return attachRootHelper(os.Getenv(helperDirEnv))
+	case "mount-in-unshared-clone":
+		return mountInUnsharedCloneHelper(os.Getenv(helperDirEnv))
 	}
 	fmt.Fprintf(os.Stderr, "unknown helper %q\n", name)
 	return 2
@@ -212,6 +213,91 @@ func mountInHostNamespaceHelper(dir string) int {
 	}
 }
 
+// mountInUnsharedCloneHelper runs in a mount namespace that was cloned from
+// the host's without making its mounts slaves, which is what a service gets
+// from CLONE_NEWNS alone. It says "refused" when Mount refuses with
+// ErrSharedMounts, "mounted" when the mount that holds the directory shares
+// no peer group with the host (a host whose mounts are private, where there
+// is nothing to refuse), and fails otherwise.
+func mountInUnsharedCloneHelper(dir string) int {
+	own, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		fmt.Println("read the mount table:", err)
+		return 1
+	}
+	host, err := os.ReadFile("/proc/1/mountinfo")
+	if err != nil {
+		fmt.Println("read the mount table of process 1:", err)
+		return 1
+	}
+	shared := false
+	hostGroups := map[string]bool{}
+	for _, g := range allSharedGroups(string(host)) {
+		hostGroups[g] = true
+	}
+	_, groups, _ := sharedGroups(string(own), dir)
+	for _, g := range groups {
+		shared = shared || hostGroups[g]
+	}
+	image := filepath.Join(dir, "image")
+	tree, err := Create(filepath.Join(dir, "session"), Config{Image: []string{image}, IDBase: idBase})
+	if err != nil {
+		fmt.Println("create:", err)
+		return 1
+	}
+	ctx := context.Background()
+	defer tree.Close(ctx)
+	m, err := tree.Mount(ctx)
+	switch {
+	case errors.Is(err, ErrSharedMounts) && shared:
+		fmt.Println("refused")
+		return 0
+	case err == nil && !shared:
+		if uerr := m.Unmount(ctx); uerr != nil {
+			fmt.Println("unmount:", uerr)
+			return 1
+		}
+		fmt.Println("mounted")
+		return 0
+	case err == nil:
+		fmt.Println("mounted on a mount that shares a peer group with the host, which must not happen")
+		m.Unmount(ctx)
+		return 1
+	default:
+		fmt.Printf("Mount returned %v with shared=%v\n", err, shared)
+		return 1
+	}
+}
+
+// TestRootCloneThatKeptSharedMountsIsRefused: a namespace made by
+// CLONE_NEWNS alone has its own mount table but still shares its mount
+// events with the host. Mount must refuse there, and only there: on a host
+// whose mounts are all private it has nothing to refuse and says so.
+func TestRootCloneThatKeptSharedMountsIsRefused(t *testing.T) {
+	rtRequire(t)
+	nsenter, err := exec.LookPath("nsenter")
+	if err != nil {
+		t.Fatalf("this test needs nsenter (util-linux) to start a process in the mount namespace of the host: %v", err)
+	}
+	unshare, err := exec.LookPath("unshare")
+	if err != nil {
+		t.Fatalf("this test needs unshare (util-linux): %v", err)
+	}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "image"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(nsenter, "--mount=/proc/1/ns/mnt", "--", unshare, "--mount", "--propagation", "unchanged", "--",
+		rtPublicCopyOfTheTestBinary(t), "-test.run=NONE")
+	cmd.Env = append(os.Environ(), helperEnv+"=mount-in-unshared-clone", helperDirEnv+"="+dir)
+	out, err := cmd.CombinedOutput()
+	got := strings.TrimSpace(string(out))
+	if err != nil || (got != "refused" && got != "mounted") {
+		t.Fatalf("the helper in a clone of the host's mount namespace: %v, said %q; want \"refused\" (ErrSharedMounts), or \"mounted\" on a host without shared mounts", err, out)
+	}
+	t.Logf("a clone of the host's namespace with its propagation unchanged: %s", got)
+}
+
 // TestRootMountTableOfTheHost: a mount made by the tree never shows in the
 // mount table of process 1, and a process that is in the mount namespace of
 // the host cannot mount at all.
@@ -226,19 +312,34 @@ func TestRootMountTableOfTheHost(t *testing.T) {
 		}
 		return b
 	}
-	before := read("before the mount")
+	// What counts is that no line of the table of process 1 names the
+	// tree's directory, before, during or after the mount. Any other mount
+	// or unmount that the runner makes in the meantime (a service, an agent)
+	// is none of this test's business, so the tables are not compared whole.
+	mentions := func(table []byte) []string {
+		var out []string
+		for _, l := range strings.Split(string(table), "\n") {
+			if strings.Contains(l, tree.dir) {
+				out = append(out, l)
+			}
+		}
+		return out
+	}
+	if lines := mentions(read("before the mount")); len(lines) != 0 {
+		t.Fatalf("the mount table of process 1 names the tree before it is mounted:\n%s", strings.Join(lines, "\n"))
+	}
 	m := rtMount(t, tree)
-	during := read("during the mount")
+	if lines := mentions(read("during the mount")); len(lines) != 0 {
+		t.Errorf("the mount table of process 1 names the tree while the overlay is mounted:\n%s", strings.Join(lines, "\n"))
+	}
+	// The mount is there, in this process's own table.
+	if own := rtRead(t, "/proc/self/mountinfo"); !strings.Contains(own, tree.path("root")) {
+		t.Errorf("this process's mount table does not show the overlay at %s", tree.path("root"))
+	}
 	rtUnmount(t, m)
-	after := read("after the unmount")
-	if !bytes.Equal(before, during) {
-		t.Errorf("the mount table of process 1 changed while the overlay was mounted:\n%s", diffLines(before, during))
+	if lines := mentions(read("after the unmount")); len(lines) != 0 {
+		t.Errorf("the mount table of process 1 names the tree after the unmount:\n%s", strings.Join(lines, "\n"))
 	}
-	if !bytes.Equal(before, after) {
-		t.Errorf("the mount table of process 1 is not as it was after the unmount:\n%s", diffLines(before, after))
-	}
-	// Whatever else mounts on this host shows up in the comparison above
-	// as well: the runner is expected to be quiet.
 
 	t.Run("a process in the namespace of the host is refused", func(t *testing.T) {
 		nsenter, err := exec.LookPath("nsenter")
@@ -256,26 +357,6 @@ func TestRootMountTableOfTheHost(t *testing.T) {
 			t.Fatalf("the helper in the mount namespace of the host: %v, said %q; want \"refused\" (ErrHostMountNamespace)", err, out)
 		}
 	})
-}
-
-func diffLines(a, b []byte) string {
-	have := map[string]int{}
-	for _, l := range strings.Split(string(a), "\n") {
-		have[l]--
-	}
-	for _, l := range strings.Split(string(b), "\n") {
-		have[l]++
-	}
-	var out []string
-	for l, n := range have {
-		switch {
-		case n > 0:
-			out = append(out, "+ "+l)
-		case n < 0:
-			out = append(out, "- "+l)
-		}
-	}
-	return strings.Join(out, "\n")
 }
 
 // TestRootOverlayOptionsAreThePinnedOnes: what the kernel reports for the
@@ -528,6 +609,13 @@ func attachRootHelper(treeRoot string) int {
 	}
 	if err := unix.MoveMount(3, "", unix.AT_FDCWD, newRoot, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
 		return fail("move_mount of the detached overlay: %v", err)
+	}
+	// The copy shares no mount events with the overlay it came from, or with
+	// anything: no shared or master tag on its line of the table.
+	if table, err := os.ReadFile("/proc/self/mountinfo"); err != nil {
+		return fail("read the mount table: %v", err)
+	} else if point, optional, ok := mountHolding(string(table), newRoot); !ok || point != newRoot || len(optional) != 0 {
+		return fail("the attached copy of the overlay is at %q with propagation fields %v (found: %v), want it private", point, optional, ok)
 	}
 	if err := unix.Chdir(newRoot); err != nil {
 		return fail("enter the new root: %v", err)
