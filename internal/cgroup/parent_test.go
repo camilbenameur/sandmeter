@@ -452,3 +452,57 @@ func TestReclaimRemovesASessionByItsName(t *testing.T) {
 		t.Error("the zero identifier was accepted")
 	}
 }
+
+// TestReclaimFindsTheSessionOfADeadWorker: a session lives under the group
+// of the worker that made it, and the sweep knows it by its identifier
+// alone. The processes of a command that still runs there are ended, and
+// the group of the worker, which is ReclaimGroups' to remove, stays.
+func TestReclaimFindsTheSessionOfADeadWorker(t *testing.T) {
+	f, p := fakeParent(t)
+	noLimits := sandbox.Limits{CPUMillis: sandbox.NoLimit(), MemoryBytes: sandbox.NoLimit(), PIDs: sandbox.NoLimit()}
+	g, err := p.NewGroup("w-" + strings.Repeat("a", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := p.NewGroup("w-" + strings.Repeat("b", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := testID(t, "6")
+	s, err := g.NewSession(id, noLimits, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := s.NewLeaf("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.populate(leaf.Path(), "4242")
+	// A session of the same name nowhere else, and one of a neighbour that
+	// must stay.
+	neighbour, err := other.NewSession(testID(t, "7"), noLimits, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nleaf, err := neighbour.NewLeaf("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.populate(nleaf.Path(), "4343")
+
+	if err := p.Reclaim(withTimeout(t, 5*time.Second), id); err != nil {
+		t.Fatal(err)
+	}
+	if f.exists(f.rel(s.Path())) {
+		t.Errorf("the session group of the dead worker was left: %v", f.groups())
+	}
+	if !slices.Contains(f.killed, f.rel(s.Path())) {
+		t.Errorf("cgroup.kill was not written to the session; killed: %v", f.killed)
+	}
+	if !f.exists(f.rel(g.Path())) {
+		t.Error("the group of the worker was removed by Reclaim: it is ReclaimGroups' to remove")
+	}
+	if f.get(f.rel(nleaf.Path()), "cgroup.procs") != "4343" {
+		t.Error("the session of another worker was touched")
+	}
+}

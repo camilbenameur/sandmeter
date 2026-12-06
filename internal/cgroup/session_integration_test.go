@@ -551,7 +551,17 @@ func TestRootReclaimGroups(t *testing.T) {
 	}
 	worker := startInLeaf(t, liveLeaf, exec.Command("sleep", "300"))
 
-	got, err := p.ReclaimGroups(deadline(t, 20*time.Second))
+	// Both groups were made a moment ago: with the production patience the
+	// kernel's own timestamps say so, and neither is taken for abandoned.
+	if got, err := p.ReclaimGroups(deadline(t, 20*time.Second)); err != nil || len(got) != 0 {
+		t.Fatalf("a group made a moment ago was reclaimed: %v, %v", got, err)
+	}
+	// Without the age rule the dead worker's group goes and the live one
+	// stays.
+	k := *p.k
+	k.young = 0
+	aged := &Parent{path: p.path, k: &k}
+	got, err := aged.ReclaimGroups(deadline(t, 20*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

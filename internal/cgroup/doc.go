@@ -7,6 +7,10 @@
 //	<parent>/<session id>/<leaf>/  a Leaf: one command, or one helper of the session
 //	<parent>/w-<id>/               a group of one worker of the service, itself a Parent
 //	<parent>/w-<id>/worker/        the leaf of that worker
+//	<parent>/w-<id>/<session id>/  a Session of that worker
+//
+// A session is found by its identifier alone in either place: directly
+// under a parent, or under a worker group.
 //
 // The limits sit on the session group, which outlives its commands. Memory
 // that a command leaves behind when its leaf is removed (the page cache of

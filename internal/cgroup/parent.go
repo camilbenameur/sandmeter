@@ -189,16 +189,46 @@ func (p *Parent) NewHelperLeaf(name string, cpu, memory, pids sandbox.Limit) (*L
 	return l, nil
 }
 
-// Reclaim removes the session group of id under p with everything below it,
-// after ending its processes with cgroup.kill. It is for the sweep that
-// collects what a dead owner left: the group is found by its name alone, and
-// a group that does not exist is success. ctx bounds the wait for the
+// Reclaim removes the session group of id with everything below it, after
+// ending its processes with cgroup.kill. It is for the sweep that collects
+// what a dead owner left: the group is found by the identifier alone, and a
+// group that does not exist is success. ctx bounds the wait for the
 // processes to end and for the kernel to let go of the groups.
+//
+// A session group is either directly under p (a sandmeter started as root
+// without a service) or under the worker group of the connection that
+// created it, <p>/w-<id>/<session id>. Both places are looked at, and only
+// those: the worker groups are found by the one name pattern that NewGroup
+// gives them. A session whose worker died is therefore reclaimed whether or
+// not ReclaimGroups has removed the worker's group yet, and the sweep never
+// reports "no process left" for a session whose command still runs.
+//
+// The worker group itself stays: it belongs to ReclaimGroups, which decides
+// by the worker's own leaf.
 func (p *Parent) Reclaim(ctx context.Context, id ids.ID) error {
 	if id.IsZero() {
 		return errors.New("reclaim a session cgroup: the zero identifier names no session")
 	}
-	return p.k.destroy(ctx, filepath.Join(p.path, id.String()))
+	where := []string{filepath.Join(p.path, id.String())}
+	entries, err := os.ReadDir(p.path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return fmt.Errorf("list the cgroups under %s: %w", p.path, err)
+	}
+	for _, e := range entries {
+		// Invariant: only a name of the form NewGroup gives is looked into.
+		if e.IsDir() && groupName.MatchString(e.Name()) {
+			where = append(where, filepath.Join(p.path, e.Name(), id.String()))
+		}
+	}
+	var errs []error
+	for _, dir := range where {
+		if err := p.k.destroy(ctx, dir); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Destroy ends every process below p with cgroup.kill, waits for them to be
@@ -217,10 +247,15 @@ func (p *Parent) Destroy(ctx context.Context) error {
 // removed with it. Groups of any other name are never touched.
 //
 // A group is created before its worker is started in it, and for that
-// moment it looks like a group without an owner. ReclaimGroups therefore
-// looks twice, some hundred milliseconds apart, and removes only what had no
-// owner both times. A group removed in that window all the same costs its
-// connection, which fails to start, and nothing else.
+// moment it looks like a group without an owner. How long that moment lasts
+// depends on the load of the host, so no look can tell it from a death. Two
+// rules together keep it from being taken for one. A group whose directory
+// was stamped less than half a minute ago is never considered: the kernel
+// stamps the directory of a group when it is created and again when a group
+// is made below it, and the worker's own leaf is made right after the group,
+// so the stamp is the time the worker was last being set up. And
+// ReclaimGroups looks twice, some hundred milliseconds apart, and removes
+// only what had no owner both times.
 func (p *Parent) ReclaimGroups(ctx context.Context) (reclaimed []string, err error) {
 	first, err := p.ownerless()
 	if err != nil || len(first) == 0 {
@@ -267,6 +302,18 @@ func (p *Parent) ownerless() ([]string, error) {
 		// directory reclaims by its lock.
 		if !e.IsDir() || !groupName.MatchString(e.Name()) {
 			continue
+		}
+		if p.k.young > 0 {
+			fi, err := os.Stat(filepath.Join(p.path, e.Name()))
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("examine the cgroup %s: %w", filepath.Join(p.path, e.Name()), err)
+			}
+			if time.Since(fi.ModTime()) < p.k.young {
+				continue
+			}
 		}
 		pids, err := procs(filepath.Join(p.path, e.Name(), workerLeaf))
 		switch {

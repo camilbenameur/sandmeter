@@ -83,6 +83,10 @@ type kernel struct {
 	// busy, and grace how long a worker group must stay without an owner
 	// before ReclaimGroups removes it.
 	poll, retry, grace time.Duration
+	// young is how old a worker group must be before ReclaimGroups may take
+	// it for abandoned: a group that is being set up has no process in its
+	// worker leaf yet, however long the host takes to start the worker.
+	young time.Duration
 }
 
 var linux = &kernel{
@@ -99,6 +103,7 @@ var linux = &kernel{
 	poll:  5 * time.Millisecond,
 	retry: 10 * time.Millisecond,
 	grace: 200 * time.Millisecond,
+	young: 30 * time.Second,
 }
 
 // enable makes the group dir hand the needed controllers down to its
