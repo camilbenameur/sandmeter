@@ -80,7 +80,8 @@ type guard struct {
 }
 
 // check returns nil when addr may be connected to, and a *forbiddenError
-// otherwise.
+// otherwise. The last step reads the addresses of the host's interfaces,
+// which needs a netlink socket (see systemHostAddrs).
 func (g *guard) check(addr netip.Addr) error {
 	addr = addr.Unmap()
 	if !addr.Is4() {
@@ -132,6 +133,16 @@ func (g *guard) control(network, address string, _ syscall.RawConn) error {
 
 // systemHostAddrs returns the addresses assigned to the interfaces of the
 // host, loopback included, as the kernel lists them now.
+//
+// It is called before every connection, in the confined process. The
+// standard library reads the list over a netlink route socket
+// (socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), then sendto and recvmsg on
+// it), so the syscall filter that confines the proxy must allow those. A
+// filter that forbids netlink sockets makes every connection fail closed
+// with "the addresses of this host could not be read", and the proxy then
+// serves nothing but refusals. The same filter must allow what resolving
+// a name needs: UDP and TCP sockets, and reading /etc/resolv.conf,
+// /etc/hosts and /etc/nsswitch.conf.
 func systemHostAddrs() ([]netip.Addr, error) {
 	list, err := net.InterfaceAddrs()
 	if err != nil {

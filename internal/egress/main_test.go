@@ -37,6 +37,7 @@ type child struct {
 	t       *testing.T
 	cmd     *exec.Cmd
 	control *os.File // the parent's end of the control channel
+	flowR   *os.File // the parent's end of the account stream
 	stderr  *bytes.Buffer
 	exited  chan struct{}
 	err     error // of Wait, once exited is closed
@@ -69,7 +70,7 @@ func startChild(t *testing.T, listener *os.File, change ...func(*exec.Cmd)) *chi
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &child{t: t, control: controlW, stderr: &bytes.Buffer{}, exited: make(chan struct{}), read: make(chan struct{})}
+	c := &child{t: t, control: controlW, flowR: flowR, stderr: &bytes.Buffer{}, exited: make(chan struct{}), read: make(chan struct{})}
 	// The running binary, by the link the kernel keeps to it: the way the
 	// root side starts its own entry points. It needs no path that the id
 	// of the new process could walk.
@@ -184,13 +185,45 @@ func socketFile(t *testing.T, s interface{ File() (*os.File, error) }) *os.File 
 	return f
 }
 
+// lockProxyPort serializes the tests that need the fixed port of the proxy
+// process, across the test binaries that run at once on this machine (the
+// packages of one "go test ./..." and the sessions that share a host). The
+// lock is advisory, on a file of the temporary directory, and the kernel
+// drops it when the binary dies.
+func lockProxyPort(t *testing.T) {
+	t.Helper()
+	path := filepath.Join(os.TempDir(), "sandmeter-egress-port-"+strconv.Itoa(os.Getuid())+".lock")
+	// O_NOFOLLOW: the name is predictable, in a directory everybody writes to.
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		t.Fatalf("open the lock of the proxy port: %v", err)
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if err != syscall.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		f.Close()
+		t.Fatalf("lock %s: %v", path, err)
+	}
+	t.Cleanup(func() { f.Close() })
+}
+
 // proxyListener listens where the proxy process insists its listener is.
-// That is a fixed port of this machine's loopback: a test that needs it is
-// skipped when something else holds it.
+// That is a fixed port of this machine's loopback: a test that needs it
+// waits for the other test binaries that use it, and is skipped when
+// something that is not a test holds it, unless the environment says the
+// test must run.
 func proxyListener(t *testing.T) *net.TCPListener {
 	t.Helper()
+	lockProxyPort(t)
 	ln, err := net.Listen("tcp4", ListenAddr)
 	if errors.Is(err, syscall.EADDRINUSE) {
+		if os.Getenv(testhost.EnvRequire) != "" {
+			t.Fatalf("%s is in use on this machine, and the proxy process accepts no other listener: %v", ListenAddr, err)
+		}
 		t.Skipf("%s is in use on this machine, and the proxy process accepts no other listener: %v", ListenAddr, err)
 	}
 	if err != nil {
@@ -489,10 +522,14 @@ func TestTheProcessDoesNotServeWithoutAFilter(t *testing.T) {
 }
 
 func TestCheckUnprivileged(t *testing.T) {
-	const clean = "Name:\tsandmeterd\nUid:\t1879113729\t1879113729\t1879113729\t1879113729\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\n"
+	const clean = "Name:\tsandmeterd\nUid:\t1879113729\t1879113729\t1879113729\t1879113729\nGid:\t1879113729\t1879113729\t1879113729\t1879113729\nGroups:\t\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\n"
 	user := [3]int{1879113729, 1879113729, 1879113729}
 	if err := checkUnprivileged(user, clean); err != nil {
 		t.Errorf("an unprivileged process is refused: %v", err)
+	}
+	// Groups of its own are not a privilege; only the group of root is.
+	if err := checkUnprivileged(user, strings.Replace(clean, "Groups:\t", "Groups:\t27 100", 1)); err != nil {
+		t.Errorf("a process in other groups is refused: %v", err)
 	}
 	for _, tc := range []struct {
 		name   string
@@ -510,7 +547,15 @@ func TestCheckUnprivileged(t *testing.T) {
 		{"no CapEff line", user, strings.Replace(clean, "CapEff:\t0000000000000000\n", "", 1), "no CapEff line"},
 		{"no CapPrm line", user, strings.Replace(clean, "CapPrm:\t0000000000000000\n", "", 1), "no CapPrm line"},
 		{"an empty value", user, strings.Replace(clean, "CapEff:\t0000000000000000", "CapEff:\t", 1), "refuses to run with capabilities"},
-		{"an empty status", user, "", "no CapEff line"},
+		{"an empty status", user, "", "no Gid line"},
+		{"root as real group", user, strings.Replace(clean, "Gid:\t1879113729", "Gid:\t0", 1), "group of root"},
+		{"root as effective group", user, strings.Replace(clean, "Gid:\t1879113729\t1879113729", "Gid:\t1879113729\t0", 1), "group of root"},
+		{"root as saved group", user, strings.Replace(clean, "1879113729\t1879113729\t1879113729\t1879113729\nGroups", "1879113729\t1879113729\t0\t1879113729\nGroups", 1), "group of root"},
+		{"root as file system group", user, strings.Replace(clean, "1879113729\t1879113729\t1879113729\t1879113729\nGroups", "1879113729\t1879113729\t1879113729\t0\nGroups", 1), "group of root"},
+		{"root among the supplementary groups", user, strings.Replace(clean, "Groups:\t", "Groups:\t27 0 100", 1), "group of root"},
+		{"a group that is not a number", user, strings.Replace(clean, "Groups:\t", "Groups:\t27 x", 1), "group of root or in a group it cannot read"},
+		{"no Gid line", user, strings.Replace(clean, "Gid:\t1879113729\t1879113729\t1879113729\t1879113729\n", "", 1), "no Gid line"},
+		{"no Groups line", user, strings.Replace(clean, "Groups:\t\n", "", 1), "no Groups line"},
 	} {
 		err := checkUnprivileged(tc.uids, tc.status)
 		if err == nil || !strings.Contains(err.Error(), tc.why) {

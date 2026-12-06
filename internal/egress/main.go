@@ -12,7 +12,9 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 	"unsafe"
@@ -242,6 +244,10 @@ func run(control *os.File) int {
 		return refuse(err)
 	}
 
+	if err := checkDescriptors("/proc/self/fd"); err != nil {
+		return refuse(err)
+	}
+
 	line, err := readConfig(int(control.Fd()), entry.Timeout)
 	if err != nil {
 		return refuse(err)
@@ -340,11 +346,29 @@ func logger(level string) *slog.Logger {
 }
 
 // checkUnprivileged reports whether a process with these real, effective
-// and saved user ids, and this /proc/self/status, holds no privilege.
+// and saved user ids, and this /proc/self/status, holds no privilege: no
+// user id 0, no group id 0 (the group of root owns files that an id of its
+// own does not), and no capability.
 func checkUnprivileged(uids [3]int, status string) error {
 	for _, uid := range uids {
 		if uid == 0 {
 			return fmt.Errorf("refuses to run as root (real, effective and saved user ids %d, %d, %d): it reads what a sandbox sends, and is started under an id of its own, without privilege", uids[0], uids[1], uids[2])
+		}
+	}
+	// Invariant: no group of the process is the group of root. A supervisor
+	// that starts the proxy under a new user id and keeps its own groups
+	// would hand it the files of those groups.
+	gids, ok := statusField(status, "Gid")
+	if !ok {
+		return errors.New("cannot tell its groups: /proc/self/status has no Gid line")
+	}
+	groups, ok := statusField(status, "Groups")
+	if !ok {
+		return errors.New("cannot tell its groups: /proc/self/status has no Groups line")
+	}
+	for _, g := range append(strings.Fields(gids), strings.Fields(groups)...) {
+		if n, err := strconv.Atoi(g); err != nil || n == 0 {
+			return fmt.Errorf("refuses to run in the group of root or in a group it cannot read (Gid %q, Groups %q): it is started under a group id of its own and in no other", gids, groups)
 		}
 	}
 	for _, set := range []string{"CapEff", "CapPrm"} {
@@ -367,6 +391,43 @@ func statusField(status, name string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// checkDescriptors reports whether the process holds no open descriptor
+// beyond the standard streams, ControlFD, ListenerFD and FlowFD, and those
+// of the Go runtime itself. dir is the directory of descriptors of the
+// process.
+//
+// Invariant: the process that parses what a sandbox sends holds nothing
+// its parent did not mean it to. A directory descriptor left open, or the
+// supervisor's end of a socket, would stay reachable from the process the
+// sandbox talks to. The refusal names the descriptor and what it is.
+//
+// The runtime's own descriptors are recognised by what they are: its
+// event poller and wake-up are anonymous inodes, and the file with the
+// processor quota of the control group, which it reads at start-up, is
+// called cpu.max.
+func checkDescriptors(dir string) error {
+	names, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("cannot list its descriptors: %w", err)
+	}
+	for _, n := range names {
+		fd, err := strconv.Atoi(n.Name())
+		if err != nil || fd <= FlowFD {
+			continue
+		}
+		target, err := os.Readlink(filepath.Join(dir, n.Name()))
+		if err != nil {
+			// The descriptor of the listing itself, closed by now.
+			continue
+		}
+		if strings.HasPrefix(target, "anon_inode:") || filepath.Base(target) == "cpu.max" {
+			continue
+		}
+		return fmt.Errorf("descriptor %d is open (%s), and its parent gives it only the standard streams and descriptors %d, %d and %d: close it before starting the proxy", fd, target, ControlFD, ListenerFD, FlowFD)
+	}
+	return nil
 }
 
 // checkListener reports whether descriptor fd is the listener the proxy
@@ -399,6 +460,14 @@ func checkListener(fd int) error {
 			return bad("it is not %s", opt.what)
 		}
 	}
+	// Invariant: the listener is the only one on its address. With
+	// SO_REUSEPORT another socket, of another process, could be bound to
+	// the same address and be given part of the connections.
+	if reuse, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT); err != nil {
+		return bad("%v", err)
+	} else if reuse != 0 {
+		return bad("SO_REUSEPORT is set, so that another socket could share its address")
+	}
 	sa, err := unix.Getsockname(fd)
 	if err != nil {
 		return bad("%v", err)
@@ -422,6 +491,20 @@ func checkListener(fd int) error {
 // its threads. No program, an empty one or one the kernel refuses ends the
 // process.
 func confine(filter []unix.SockFilter) error {
+	return confineWith(filter, nil)
+}
+
+// confineWith is confine, with a function that tests give to be called
+// between the two steps that must run on one thread: setting no_new_privs
+// and installing the filter.
+func confineWith(filter []unix.SockFilter, between func()) error {
+	// no_new_privs belongs to one thread, and the install of the filter on
+	// all threads (TSYNC) copies it from the thread that makes the call,
+	// refusing an unprivileged caller whose thread does not have it. The
+	// two calls therefore have to be made by the same thread, which the Go
+	// scheduler does not promise for two calls in a row.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if len(filter) == 0 || len(filter) > maxFilterInsns {
 		return fmt.Errorf("the syscall filter has %d instructions, and the proxy does not serve without a filter of 1 to %d", len(filter), maxFilterInsns)
 	}
@@ -460,6 +543,9 @@ func confine(filter []unix.SockFilter) error {
 	}
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return fmt.Errorf("set no_new_privs: %w", err)
+	}
+	if between != nil {
+		between()
 	}
 	// The install is written out here, and not taken from the seccomp
 	// package, so that the proxy depends on nothing of the package whose

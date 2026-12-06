@@ -27,6 +27,9 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == entry.Egress {
 		Main()
 	}
+	if len(os.Args) > 1 && os.Args[1] == "confine-after-a-move" {
+		os.Exit(confineAfterAMove())
+	}
 	os.Exit(testhost.Main(m))
 }
 
