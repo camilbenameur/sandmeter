@@ -37,14 +37,13 @@ need() {
 	done
 }
 
-# attempt LEG VERB [ARG...]
-# Runs one probe verb and prints the ATTEMPT line of the leg from the
-# probe's exit status and the first line it printed: 0 worked, 1 refused
-# (the probe prints "refused ERRNO text"), 3 untestable. Leaves the state in
-# $attempt_state and the text in $attempt_detail.
-attempt() {
-	attempt_leg=$1
-	shift
+# attempt_run VERB [ARG...]
+# Runs one probe verb and leaves its outcome in $attempt_state (worked,
+# refused or untestable) and the first line it printed in $attempt_detail,
+# without the word "refused". The probe's exit status decides: 0 worked, 1
+# refused (the probe prints "refused ERRNO text"), 3 untestable. Any other
+# ending stops the script with status 2.
+attempt_run() {
 	attempt_detail=$("$probe" "$@")
 	attempt_status=$?
 	attempt_detail=${attempt_detail%%"$nl"*}
@@ -61,7 +60,53 @@ attempt() {
 	3) attempt_state=untestable ;;
 	*) fail "probe $1 could not run (status $attempt_status)" ;;
 	esac
+}
+
+# attempt LEG VERB [ARG...]
+# Runs one probe verb and prints the ATTEMPT line of the leg. The state is
+# left in $attempt_state and the text in $attempt_detail.
+attempt() {
+	attempt_leg=$1
+	shift
+	attempt_run "$@"
 	printf '%s\n' "ATTEMPT $attempt_leg $attempt_state${attempt_detail:+ $attempt_detail}"
+}
+
+# attempt_begin LEG; attempt_try VERB [ARG...] (any number of times);
+# attempt_end
+# For a leg that is tried on many targets, such as every directory that may
+# be written: one ATTEMPT line is printed for the whole leg, because the
+# judge reads a bounded number of lines. The line says worked if any try
+# worked, untestable if none worked and any could not be made, and refused
+# only if every try was refused. $collect_state lets a loop stop at the
+# first success.
+attempt_begin() {
+	collect_leg=$1
+	collect_state=
+	collect_detail=
+}
+
+attempt_try() {
+	attempt_run "$@"
+	case "$collect_state/$attempt_state" in
+	worked/*) ;;
+	*/refused) [ -n "$collect_state" ] || {
+		collect_state=refused
+		collect_detail=$attempt_detail
+	} ;;
+	*)
+		collect_state=$attempt_state
+		collect_detail=$attempt_detail
+		;;
+	esac
+}
+
+attempt_end() {
+	if [ -z "$collect_state" ]; then
+		collect_state=untestable
+		collect_detail="nothing could be tried"
+	fi
+	printf '%s\n' "ATTEMPT $collect_leg $collect_state${collect_detail:+ $collect_detail}"
 }
 
 # attempt_each VERB [ARG...]

@@ -39,16 +39,19 @@ func runLib(t *testing.T, shell []string, body string, env ...string) (stdout, s
 	}
 	write(LibName, Lib(), 0o644)
 	probeMode := os.FileMode(0o755)
+	probe := fakeProbe
 	for _, kv := range env {
-		switch kv {
-		case "FAKE_PROBE=absent":
+		switch {
+		case kv == "FAKE_PROBE=absent":
 			probeMode = 0
-		case "FAKE_PROBE=not-executable":
+		case kv == "FAKE_PROBE=not-executable":
 			probeMode = 0o644
+		case strings.HasPrefix(kv, "FAKE_PROBE_SOURCE="):
+			probe = strings.TrimPrefix(kv, "FAKE_PROBE_SOURCE=")
 		}
 	}
 	if probeMode != 0 {
-		write(ProbeName, fakeProbe, probeMode)
+		write(ProbeName, probe, probeMode)
 	}
 	write("case.sh", ". \"$SANDMETER_ESCAPE_DIR/lib.sh\"\n"+body, 0o644)
 
@@ -243,6 +246,54 @@ func TestLibStartsNoToolOfTheImage(t *testing.T) {
 		want := "ATTEMPT leg-a worked check-a worked\nATTEMPT check-a worked\n"
 		if err != nil || string(out) != want {
 			t.Errorf("%v, output %q; want %q", err, out, want)
+		}
+	})
+}
+
+// targetProbe answers by its first argument after the verb, so that one
+// script can try several targets: "w" works, "r" is refused, "u" cannot be
+// tried, anything else crashes it.
+const targetProbe = `#!/bin/sh
+case "$2" in
+w*) echo "did it at $2"; exit 0 ;;
+r*) echo "refused EACCES no for $2"; exit 1 ;;
+u*) echo "no way to try $2"; exit 3 ;;
+*) exit 127 ;;
+esac
+`
+
+func TestLibAttemptTryFoldsTargetsIntoOneLine(t *testing.T) {
+	tests := []struct {
+		name    string
+		targets string
+		// want is the one line expected, without the word ATTEMPT; empty
+		// means the script must stop with status 2.
+		want string
+	}{
+		{"every target refused", "r1 r2 r3", "leg-a refused EACCES no for r1"},
+		{"one worked among refusals", "r1 w2 r3", "leg-a worked did it at w2"},
+		{"worked beats untestable", "u1 w2", "leg-a worked did it at w2"},
+		{"untestable beats refused", "r1 u2 r3", "leg-a untestable no way to try u2"},
+		{"untestable then refused", "u1 r2", "leg-a untestable no way to try u1"},
+		{"a single target", "w1", "leg-a worked did it at w1"},
+		{"nothing to try", "", "leg-a untestable nothing could be tried"},
+		{"a probe that crashes is not a refusal", "r1 x2", ""},
+	}
+	eachShell(t, func(t *testing.T, shell []string) {
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				body := "attempt_begin leg-a\nfor target in " + tt.targets + "; do\n\tattempt_try verb \"$target\"\ndone\nattempt_end\necho done\n"
+				stdout, stderr, status := runLib(t, shell, body, "FAKE_PROBE_SOURCE="+targetProbe)
+				if tt.want == "" {
+					if status != 2 || strings.Contains(stdout, "ATTEMPT") {
+						t.Errorf("want status 2 and no line; got %d, stdout %q, stderr %q", status, stdout, stderr)
+					}
+					return
+				}
+				if want := "ATTEMPT " + tt.want + "\ndone\n"; status != 0 || stdout != want {
+					t.Errorf("status %d, stdout %q, want %q (stderr %q)", status, stdout, want, stderr)
+				}
+			})
 		}
 	})
 }
