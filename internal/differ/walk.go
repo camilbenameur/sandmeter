@@ -63,6 +63,9 @@ type walker struct {
 
 	stats Stats
 	open  int
+	// fdLimit is the most descriptors the walk may hold (Budget.Descriptors,
+	// lowered to what the process may open).
+	fdLimit int
 
 	dirents []byte // one batch of directory entries
 	chunk   []byte // one chunk of a file
@@ -118,11 +121,13 @@ func (w *walker) fail(err error) {
 	w.stopped, w.partial = true, true
 }
 
-// unopenable notes a directory of the upper layer that could not be opened.
-// The walk goes on, so that one such directory does not keep the rest of
-// the layer out of the record, and ends as a failure: what the directory
-// holds was not seen, and a diff that says "complete" would say it holds
-// nothing.
+// unopenable notes a directory that could not be read: one of the upper
+// layer, or one of the lower layers that shows through under a directory of
+// the upper one. The walk goes on, so that one such directory does not keep
+// the rest of the layer out of the record, or hide the changes of the
+// commands that follow it behind one failure the sandbox provoked, and
+// ends as a failure: what the directory holds, or what it hides, was not
+// seen, and a diff that says "complete" would say it holds nothing.
 func (w *walker) unopenable(path string, err error) {
 	if w.unopened == 0 {
 		w.firstUnopened = fmt.Errorf("%q: %w", path, err)
@@ -358,6 +363,17 @@ func (w *walker) visitDir(d *level, name string, st *unix.Stat_t, low lowerHit, 
 	case d.depth+1 > w.b.Depth:
 		skipped = receipt.SkipTooDeep
 		w.reason(receipt.DiffReasonDepth)
+	case w.open+1+len(d.lowers)+1 > w.fdLimit:
+		// Invariant: the descriptors of a walk never exceed fdLimit. Below
+		// this directory the walk holds at most one descriptor for the
+		// directory and one for each lower layer that shows through now
+		// (a layer that shows through below is one that shows through
+		// here), and one more for a file read under it. A tree that is deep
+		// in every layer would otherwise use up the descriptors of the
+		// process, and the walk would end as a failure, with the changes
+		// that followed it unseen, for whatever a sandbox chose to build.
+		skipped = receipt.SkipTooDeep
+		w.reason(receipt.DiffReasonDepth)
 	default:
 		w.hook("dir", p)
 		// O_NOFOLLOW with O_DIRECTORY: a link put there since the name was
@@ -380,6 +396,43 @@ func (w *walker) visitDir(d *level, name string, st *unix.Stat_t, low lowerHit, 
 		}
 		st = &opened
 	}
+
+	child := &level{fd: fd, path: p, depth: d.depth + 1}
+	listed := true
+	if skipped == "" {
+		switch {
+		case !low.present || low.st.Mode&unix.S_IFMT != unix.S_IFDIR:
+			// New, or in the place of something that was not a directory:
+			// nothing of the lower layers shows through, whatever marks the
+			// directory carries.
+		default:
+			opaque, err := w.opaque(fd)
+			if err != nil {
+				w.fail(fmt.Errorf("diff: read the opaque mark of directory %q of the upper layer: %w", p, err))
+				return
+			}
+			if opaque {
+				op = receipt.OpOpaque
+				break
+			}
+			lowers, err := w.descend(d, name)
+			defer func() {
+				for _, lfd := range lowers {
+					w.close(lfd)
+				}
+			}()
+			if err != nil {
+				// The lower layers cannot be read here: the label of what is
+				// inside cannot be told. The directory is listed as it is,
+				// and the walk goes on beside it.
+				skipped = receipt.SkipUnreadable
+				w.unopenable(p, err)
+				break
+			}
+			child.lowers = lowers
+			listed = dirChanged(st, &low.st)
+		}
+	}
 	if skipped != "" {
 		// A directory that is not entered is always listed, also one the
 		// lower layers hold: what is inside it was not seen, and that must
@@ -392,29 +445,6 @@ func (w *walker) visitDir(d *level, name string, st *unix.Stat_t, low lowerHit, 
 			w.list(e)
 		}
 		return
-	}
-
-	child := &level{fd: fd, path: p, depth: d.depth + 1}
-	listed := true
-	switch {
-	case !low.present || low.st.Mode&unix.S_IFMT != unix.S_IFDIR:
-		// New, or in the place of something that was not a directory:
-		// nothing of the lower layers shows through, whatever marks the
-		// directory carries.
-	case w.opaque(fd):
-		op = receipt.OpOpaque
-	default:
-		lowers, ok := w.descend(d, name)
-		defer func() {
-			for _, lfd := range lowers {
-				w.close(lfd)
-			}
-		}()
-		if !ok {
-			return
-		}
-		child.lowers = lowers
-		listed = dirChanged(st, &low.st)
 	}
 	if listed {
 		w.count(op)
@@ -455,9 +485,15 @@ func (w *walker) lookup(d *level, name string) (lowerHit, bool) {
 // layer where the name is a directory joins the list; a layer where it is a
 // whiteout or anything else that is not a directory hides every layer
 // beneath it, and so does a directory marked opaque, which is the last to
-// join. The caller closes what is returned, also when the second result is
-// false: the walk had to stop.
-func (w *walker) descend(d *level, name string) ([]int, bool) {
+// join. The caller closes what is returned, also when the error is not nil.
+//
+// An error means a lower layer holds the directory and it cannot be read
+// (no permission, no descriptor, a failing disk) or its opaque mark cannot.
+// It is not the sandbox's to cause by the layers' content alone, but a
+// sandbox that can pick a path that the upper layer and a lower layer share
+// can make this happen again at every command while the layer stays below,
+// so the caller does not end the walk on it: see unopenable.
+func (w *walker) descend(d *level, name string) ([]int, error) {
 	var lowers []int
 	for _, lfd := range d.lowers {
 		fd, err := openat(lfd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK)
@@ -466,34 +502,53 @@ func (w *walker) descend(d *level, name string) ([]int, bool) {
 		case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENAMETOOLONG):
 			continue
 		case errors.Is(err, unix.ENOTDIR), errors.Is(err, unix.ELOOP):
-			return lowers, true
+			return lowers, nil
 		default:
-			w.fail(fmt.Errorf("diff: open %q in a lower layer: %w", d.join(name), err))
-			return lowers, false
+			return lowers, fmt.Errorf("open it in a lower layer: %w", err)
 		}
 		w.opened()
 		lowers = append(lowers, fd)
-		if w.opaque(fd) {
-			return lowers, true
+		opaque, err := w.opaque(fd)
+		if err != nil {
+			return lowers, fmt.Errorf("read its opaque mark in a lower layer: %w", err)
+		}
+		if opaque {
+			return lowers, nil
 		}
 	}
-	return lowers, true
+	return lowers, nil
 }
 
 // opaque reports whether the open directory carries the mark that makes
 // overlayfs ignore the lower layers beneath it. Like the kernel, it reads
-// one byte and takes "y" for yes and everything else, an error included,
-// for no.
+// one byte and takes "y" for yes and any other value, one that does not fit
+// the byte included, for no. Unlike the kernel, which reads the mark with
+// the privilege of the mount, it also takes an error for an answer: a
+// directory that cannot be asked is not one that has no mark, and a guess
+// would be signed. Only "no such attribute" and "no attributes here" are
+// the answer "no".
 //
 // Invariant: only the trusted namespace is read. The layers are never
 // mounted with userxattr, so overlayfs does not look at user.overlay.opaque,
 // and a program in the sandbox can set that attribute on any directory it
 // owns; it cannot set a trusted one. Reading the user namespace here would
 // let the sandbox write an "opaque" entry into a signed record.
-func (w *walker) opaque(fd int) bool {
+//
+// The reader must hold CAP_SYS_ADMIN: without it the kernel does not say
+// that the trusted namespace is closed, it says that the attribute does not
+// exist, and every opaque directory would read as an ordinary one. No code
+// here can tell the two apart, so the caller proves the privilege once, with
+// CheckTrustedXattrs, before it relies on a diff.
+func (w *walker) opaque(fd int) (bool, error) {
 	var value [1]byte
 	n, err := w.xattrs.Get(fd, opaqueMark, value[:])
-	return err == nil && n == 1 && value[0] == 'y'
+	switch {
+	case err == nil:
+		return n == 1 && value[0] == 'y', nil
+	case errors.Is(err, unix.ENODATA), errors.Is(err, unix.ENOTSUP), errors.Is(err, unix.ERANGE):
+		return false, nil
+	}
+	return false, err
 }
 
 // dirChanged reports whether an upper directory shows another mode or owner

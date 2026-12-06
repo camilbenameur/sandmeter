@@ -19,7 +19,9 @@ type Input struct {
 	Upper string
 	// Lowers are the lower directories, topmost first: the order of the
 	// kernel's lowerdir= option. Each is a real directory, not a link to
-	// one. The list may be empty.
+	// one. The list may be empty and holds at most MaxLowers directories,
+	// the most overlayfs stacks; the walk holds a descriptor for each
+	// (see Budget.Descriptors).
 	Lowers []string
 	// IDBase is the host id that user and group 0 of the sandbox map to.
 	// Owners are recorded as the sandbox sees them: the host id minus this,
@@ -33,6 +35,11 @@ type Input struct {
 	// Xattrs reads extended attributes. Nil means the kernel's own calls;
 	// tests replace it, because writing a trusted attribute needs privilege.
 	Xattrs XattrReader
+
+	// openFiles, when set, replaces the query of the process's limit on open
+	// descriptors (the soft RLIMIT_NOFILE), so that a test can walk under a
+	// small limit without lowering it for the whole test process.
+	openFiles func() (uint64, error)
 
 	// hook, when set, is called before a regular file ("file") or a
 	// directory ("dir") of the upper layer is opened, with the path the
@@ -54,12 +61,29 @@ type Budget struct {
 	Bytes int64
 	// Depth is the deepest directory level that is entered: the root is
 	// level 0 and a directory at level Depth+1 is listed, not entered. It
-	// also bounds the descriptors of a walk: one per layer for each level
-	// from 0 to Depth, and one for the file being read.
+	// does not bound the descriptors of a walk by itself: they are one for
+	// the upper layer and one for each lower layer that shows through, at
+	// each level from 0 to Depth, and one for the file being read, that is
+	// at most (Depth+1) x (1 + the number of lower layers) + 1. That is 129
+	// x 51 + 1 for the default depth and 50 layers, which is why
+	// Descriptors exists.
 	Depth int
+	// Descriptors is the most descriptors one walk keeps open at a time,
+	// the one for the file being read included. A directory whose descent
+	// would take the walk over it is listed as too deep and is not entered,
+	// with the reason "depth": what is inside it was not seen. The walk
+	// holds the descriptors of the layers all along a path, so a tree that
+	// is deep in every layer reaches this limit long before Depth. It is
+	// lowered, never raised, to the process's own limit on open descriptors
+	// less a reserve (see Diff). A budget too small for the root and the
+	// lower layers is refused.
+	Descriptors int
 	// PathBytes is the longest path, in bytes, whose entry is described in
-	// full. An entry with a longer path keeps its type and operation only,
-	// and a directory is not entered.
+	// full. An entry with a longer path keeps its full path text, its mode,
+	// owner and link count, and carries the skip reason "path_too_long";
+	// only its content (size, hash, link target, attribute names) is left out,
+	// and a directory is not entered. Such an entry is as large as its
+	// path, and only Bytes bounds that.
 	PathBytes int
 	// FileBytes is the largest file that is hashed. A larger one is listed
 	// with its size and without a hash.
@@ -76,13 +100,16 @@ type Budget struct {
 // DefaultBudget returns the budget of a session whose operator set none.
 func DefaultBudget() Budget {
 	return Budget{
-		Entries:   100_000,
-		Bytes:     16 << 20,
-		Depth:     128,
-		PathBytes: 4096,
-		FileBytes: 1 << 30,
-		HashBytes: 8 << 30,
-		Scan:      1_000_000,
+		Entries: 100_000,
+		Bytes:   16 << 20,
+		Depth:   128,
+		// Room for 128 levels over about 30 lower layers; deeper stacks
+		// walk to a shallower depth, as Budget.Descriptors says.
+		Descriptors: 4096,
+		PathBytes:   4096,
+		FileBytes:   1 << 30,
+		HashBytes:   8 << 30,
+		Scan:        1_000_000,
 	}
 }
 
@@ -91,7 +118,7 @@ func (b Budget) validate() error {
 		name  string
 		value int64
 	}{
-		{"entries", b.Entries}, {"bytes", b.Bytes}, {"depth", int64(b.Depth)}, {"path bytes", int64(b.PathBytes)},
+		{"entries", b.Entries}, {"bytes", b.Bytes}, {"depth", int64(b.Depth)}, {"descriptors", int64(b.Descriptors)}, {"path bytes", int64(b.PathBytes)},
 		{"file bytes", b.FileBytes}, {"hash bytes", b.HashBytes}, {"scan", b.Scan},
 	} {
 		if f.value < 0 {
@@ -113,6 +140,16 @@ type Result struct {
 	// is false when some part of the layer was not walked: the walk stopped
 	// (scan budget, cancellation, failure) or a directory was not entered
 	// (too deep, path too long, impossible to open).
+	//
+	// When the walk is truncated the list of entries is an arbitrary
+	// subset of the changes, and the counts are the only complete figure
+	// (Counts.Exact says whether they are). The walk lists the first
+	// entries it meets in a depth-first order; the kernel hands out the
+	// names of a directory in an order of its own, and this package sorts
+	// them only within one batch of at most 1,024 names, so the subset is
+	// not a prefix of the sorted list, and two walks of trees that differ
+	// by a few names may keep different entries. Nothing that needs a
+	// stable subset may rely on it.
 	Diff receipt.DiffV2
 	// Stats says what the walk cost. It is not part of any record.
 	Stats Stats
@@ -142,6 +179,15 @@ const idCount = 65536
 // as: the id the kernel shows a user namespace for an id it does not map.
 const overflowID = 65534
 
+// MaxLowers is the most lower directories Input.Lowers may hold: the most
+// that overlayfs stacks.
+const MaxLowers = 500
+
+// descriptorReserve is how many descriptors of the process's own limit the
+// walk leaves to the rest of the process: its connections, its log and the
+// descriptors of whatever else runs in it.
+const descriptorReserve = 256
+
 // Diff walks the upper directory of in and returns what it changes over the
 // lower directories, labelled as overlayfs merges them, within budget. The
 // package comment states the rules.
@@ -151,6 +197,11 @@ const overflowID = 65534
 // be safe: it follows no link and blocks on nothing, whatever changes under
 // it. The result does, to describe one state of the tree, and so does a
 // HashCache, to be sound.
+//
+// The walk holds at most Budget.Descriptors descriptors, and never more
+// than the process's soft limit on open descriptors (RLIMIT_NOFILE) less
+// a reserve of 256 for the rest of the process. A walk that cannot hold
+// the root and every lower layer within that is refused with an error.
 //
 // The Result is always usable. When the walk fails, Diff returns it with
 // status "error", the entries and counts gathered so far, and the error. A
@@ -170,12 +221,57 @@ func Diff(ctx context.Context, in Input, b Budget) (Result, error) {
 		w.fail(err)
 		return w.result()
 	}
+	if len(in.Lowers) > MaxLowers {
+		w.fail(fmt.Errorf("diff: %d lower directories; overlayfs stacks at most %d, so the layers given cannot be one mount", len(in.Lowers), MaxLowers))
+		return w.result()
+	}
+	if err := w.limitDescriptors(); err != nil {
+		w.fail(err)
+		return w.result()
+	}
 	if uint64(in.IDBase)+idCount-1 > math.MaxUint32 {
 		w.fail(fmt.Errorf("diff: id base %d: the %d ids of a sandbox do not fit under the largest id", in.IDBase, idCount))
 		return w.result()
 	}
 	w.run()
 	return w.result()
+}
+
+// limitDescriptors sets how many descriptors the walk may hold: the budget,
+// lowered to what the process may open less a reserve. It fails when that
+// cannot hold the root, the lower layers and one file.
+func (w *walker) limitDescriptors() error {
+	limit := int64(w.b.Descriptors)
+	byProcess := ""
+	soft := w.in.openFiles
+	if soft == nil {
+		soft = softOpenFiles
+	}
+	if cur, err := soft(); err == nil && cur != unix.RLIM_INFINITY {
+		room := int64(0)
+		if cur > descriptorReserve {
+			room = int64(min(cur-descriptorReserve, math.MaxInt32))
+		}
+		if room < limit {
+			limit = room
+			byProcess = fmt.Sprintf(", lowered to %d by the process's limit of %d open files less a reserve of %d", room, cur, descriptorReserve)
+		}
+	}
+	if need := int64(len(w.in.Lowers)) + 3; limit < need {
+		return fmt.Errorf("diff: %d descriptors are allowed (a budget of %d%s) and the walk needs %d at least, for the upper layer, its %d lower layers and one file; raise the budget or the limit on open files, or give fewer layers",
+			limit, w.b.Descriptors, byProcess, need, len(w.in.Lowers))
+	}
+	w.fdLimit = int(limit)
+	return nil
+}
+
+// softOpenFiles is the process's soft limit on open descriptors.
+func softOpenFiles() (uint64, error) {
+	var rl unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &rl); err != nil {
+		return 0, err
+	}
+	return rl.Cur, nil
 }
 
 // result builds the block from what the walker gathered.
@@ -188,7 +284,7 @@ func (w *walker) result() (Result, error) {
 		return receipt.NameLess(entries[i].Path, entries[i].PathEscaped, entries[j].Path, entries[j].PathEscaped)
 	})
 	if w.err == nil && w.unopened > 0 {
-		w.err = fmt.Errorf("diff: %d of the directories of the upper layer could not be opened and are listed as unreadable; the first is %w", w.unopened, w.firstUnopened)
+		w.err = fmt.Errorf("diff: %d of the directories of the upper layer, or of the lower layers beneath it, could not be read and are listed as unreadable; the first is %w", w.unopened, w.firstUnopened)
 	}
 	w.counts.Exact = !w.partial
 	res := Result{

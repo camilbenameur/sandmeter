@@ -763,7 +763,7 @@ func TestFailuresOfTheHostAreErrors(t *testing.T) {
 		}
 	}
 
-	for _, b := range []Budget{{Entries: -1}, {Bytes: -1}, {Depth: -1}, {PathBytes: -1}, {FileBytes: -1}, {HashBytes: -1}, {Scan: -1}} {
+	for _, b := range []Budget{{Entries: -1}, {Bytes: -1}, {Depth: -1}, {Descriptors: -1}, {PathBytes: -1}, {FileBytes: -1}, {HashBytes: -1}, {Scan: -1}} {
 		res, err := Diff(context.Background(), Input{Upper: upper}, b)
 		if err == nil || res.Diff.Status != receipt.DiffError {
 			t.Errorf("budget %+v: status %q, error %v; want a refusal: a negative budget must not read as no limit", b, res.Diff.Status, err)
@@ -771,27 +771,104 @@ func TestFailuresOfTheHostAreErrors(t *testing.T) {
 	}
 }
 
-// A lower layer that cannot be read is a failure of the host: the label of
-// a name cannot be told, and a guess would be signed.
-func TestUnreadableLowerLayerIsAnError(t *testing.T) {
+// A lower directory that cannot be read is a failure of the host: the label
+// of what is inside the upper directory above it cannot be told, and a guess
+// would be signed. It does not end the walk, though: a sandbox that can pick
+// a path that the upper layer and a lower layer share would otherwise turn
+// every later diff into a failure and hide what the commands after it
+// changed. The directory is listed as unreadable, like one of the upper
+// layer, and the names after it are walked.
+func TestUnreadableLowerDirectoryIsListedAndTheWalkGoesOn(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads whatever the mode")
 	}
-	lower := layer(t, nil, "f d/x=old")
+	lower := layer(t, nil, "f d/x=old", "f e/y=old")
 	locked := filepath.Join(lower, "d")
 	check(t, os.Chmod(locked, 0))
 	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
-	upper := layer(t, nil, "f a=1", "f d/x=new")
+	upper := layer(t, nil, "f a=1", "f d/x=new", "f e/y=new", "f z=1")
 
 	res, err := Diff(context.Background(), Input{Upper: upper, Lowers: []string{lower}}, DefaultBudget())
-	if !errors.Is(err, unix.EACCES) || res.Diff.Status != receipt.DiffError {
-		t.Fatalf("status %q, error %v; want an error that wraps EACCES", res.Diff.Status, err)
+	wellFormed(t, res)
+	if !errors.Is(err, unix.EACCES) || res.Diff.Status != receipt.DiffError || res.Diff.Counts.Exact {
+		t.Fatalf("status %q, exact %v, error %v; want an error that wraps EACCES, and counts that are lower bounds", res.Diff.Status, res.Diff.Counts.Exact, err)
 	}
-	// What was seen before is kept, as a lower bound.
-	if labels(res)["a"] != "add file" || res.Diff.Counts.Exact {
-		t.Errorf("entries %v, counts %+v", labels(res), res.Diff.Counts)
+	// The directory is there, unread; what comes before and after it is
+	// walked.
+	got := labels(res)
+	for name, want := range map[string]string{"a": "add file", "d": "modify dir unreadable", "z": "add file", "e/y": "modify file"} {
+		if got[name] != want {
+			t.Errorf("%s: %q, want %q (entries %v)", name, got[name], want, got)
+		}
+	}
+	if _, ok := got["d/x"]; ok {
+		t.Errorf("d/x is listed although the directory was not read: %v", got)
 	}
 }
+
+// A mark that cannot be read is not the absence of a mark. Without it the
+// label of the names below would be a guess, and the guess is "modify".
+func TestUnreadableOpaqueMarkIsAnError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		fail bool
+	}{
+		{"no such attribute", unix.ENODATA, false},
+		{"no attributes on this filesystem", unix.ENOTSUP, false},
+		{"a value that does not fit one byte", unix.ERANGE, false},
+		{"a failing disk", unix.EIO, true},
+		{"a refusal", unix.EPERM, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lower := layer(t, nil, "f d/x=old")
+			upper := layer(t, nil, "f a=1", "f d/x=new", "f z=1")
+
+			// In the upper layer.
+			res, err := Diff(context.Background(), Input{Upper: upper, Lowers: []string{lower}, Xattrs: refusingMarks{inode: inodeOf(t, filepath.Join(upper, "d")), err: tc.err}}, DefaultBudget())
+			wellFormed(t, res)
+			if tc.fail {
+				if !errors.Is(err, tc.err) || res.Diff.Status != receipt.DiffError || res.Diff.Counts.Exact {
+					t.Errorf("upper: status %q, exact %v, error %v; want an error that wraps %v", res.Diff.Status, res.Diff.Counts.Exact, err, tc.err)
+				}
+			} else if err != nil || labels(res)["d/x"] != "modify file" {
+				t.Errorf("upper: error %v, entries %v; want the answer \"no mark\"", err, labels(res))
+			}
+
+			// In a lower layer: the directory is listed as unreadable and the
+			// walk goes on.
+			res, err = Diff(context.Background(), Input{Upper: upper, Lowers: []string{lower}, Xattrs: refusingMarks{inode: inodeOf(t, filepath.Join(lower, "d")), err: tc.err}}, DefaultBudget())
+			wellFormed(t, res)
+			if tc.fail {
+				if !errors.Is(err, tc.err) || res.Diff.Status != receipt.DiffError || labels(res)["d"] != "modify dir unreadable" || labels(res)["z"] != "add file" {
+					t.Errorf("lower: status %q, error %v, entries %v; want an error that wraps %v, d unreadable and z walked", res.Diff.Status, err, labels(res), tc.err)
+				}
+			} else if err != nil || labels(res)["d/x"] != "modify file" {
+				t.Errorf("lower: error %v, entries %v; want the answer \"no mark\"", err, labels(res))
+			}
+		})
+	}
+}
+
+// refusingMarks answers every question about the opaque mark of one
+// directory with an error, and says no mark for every other.
+type refusingMarks struct {
+	inode inode
+	err   error
+}
+
+func (r refusingMarks) Get(fd int, name string, buf []byte) (int, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return 0, err
+	}
+	if (inode{uint64(st.Dev), uint64(st.Ino)}) == r.inode {
+		return 0, r.err
+	}
+	return 0, unix.ENODATA
+}
+
+func (refusingMarks) List(int, []byte) (int, error) { return 0, unix.ENODATA }
 
 // Every system call of the walk takes one name relative to the descriptor
 // of its directory. A name that is more than one path component would lead
@@ -833,7 +910,7 @@ func TestDescriptorsAreBoundedByDepthAndLayers(t *testing.T) {
 	}
 
 	before := openDescriptors(t)
-	walk(t, Input{Upper: upper, Lowers: lowers}, Budget{Entries: 3, Bytes: 1 << 20, Depth: 5, PathBytes: 4096, FileBytes: 1, HashBytes: 1, Scan: 30})
+	walk(t, Input{Upper: upper, Lowers: lowers}, Budget{Entries: 3, Bytes: 1 << 20, Depth: 5, Descriptors: 100, PathBytes: 4096, FileBytes: 1, HashBytes: 1, Scan: 30})
 	if after := openDescriptors(t); after != before {
 		t.Errorf("%d descriptors open before the walk, %d after", before, after)
 	}

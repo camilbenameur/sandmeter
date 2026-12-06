@@ -22,7 +22,7 @@ import (
 // roomy is a budget none of whose bounds a test tree reaches; a test lowers
 // the one it is about.
 func roomy() Budget {
-	return Budget{Entries: 1 << 20, Bytes: 1 << 30, Depth: 1 << 10, PathBytes: 1 << 20, FileBytes: 1 << 30, HashBytes: 1 << 40, Scan: 1 << 30}
+	return Budget{Entries: 1 << 20, Bytes: 1 << 30, Depth: 1 << 10, Descriptors: 1 << 20, PathBytes: 1 << 20, FileBytes: 1 << 30, HashBytes: 1 << 40, Scan: 1 << 30}
 }
 
 func hasReason(res Result, reason string) bool {
@@ -108,7 +108,11 @@ func TestNestedDirectories(t *testing.T) {
 		check(t, err)
 		t.Logf("1,000 nested directories with 250-byte names: %v, %.2f MiB allocated, %d entries listed, %d bytes encoded, at most %d descriptors, reasons %v",
 			took, float64(allocated)/(1<<20), len(res.Diff.Entries), len(encoded), res.Stats.PeakDescriptors, res.Diff.Reasons)
-		if took > time.Second {
+		// The memory and the descriptors are the bounds that hold on any
+		// machine. The time is bounded only where it can be measured: the
+		// race detector slows the walk several times over, and a loaded
+		// two-core runner more.
+		if took > time.Second && !raceEnabled {
 			t.Errorf("the walk took %v, over one second", took)
 		}
 		if allocated > 64<<20 {
@@ -156,6 +160,112 @@ func TestNestedDirectories(t *testing.T) {
 		if res.Stats.PeakDescriptors > 130 {
 			t.Errorf("at most %d descriptors were open, want no more than one per level walked", res.Stats.PeakDescriptors)
 		}
+	})
+}
+
+// A sandbox that snapshots a deep tree gives every layer beneath the upper
+// one the same deep directory, and the walk holds a descriptor for each
+// layer at each level. The depth budget alone does not bound that product:
+// the descriptor budget does, by not entering a directory whose descent
+// would pass it, and the walk is not a failure for it.
+func TestDescriptorBudget(t *testing.T) {
+	chain := func(t *testing.T, layers, depth int) (upper string, lowers []string) {
+		t.Helper()
+		upper = t.TempDir()
+		nest(t, upper, "d", depth)
+		for range layers {
+			lower := t.TempDir()
+			nest(t, lower, "d", depth)
+			lowers = append(lowers, lower)
+		}
+		return upper, lowers
+	}
+	// check walks the chain and reports what must hold of every walk that
+	// the descriptor budget cut.
+	check := func(t *testing.T, in Input, b Budget, limit int) Result {
+		t.Helper()
+		res, err := Diff(context.Background(), in, b)
+		if err != nil {
+			t.Fatalf("Diff: %v; the budget must end the descent, not the walk", err)
+		}
+		wellFormed(t, res)
+		onlyReason(t, res, receipt.DiffReasonDepth)
+		if res.Stats.PeakDescriptors > limit {
+			t.Errorf("%d descriptors were open at once, want no more than %d", res.Stats.PeakDescriptors, limit)
+		}
+		if res.Diff.Counts.Exact {
+			t.Error("the counts are said to be exact although the chain was not entered to its end")
+		}
+		entries := res.Diff.Entries
+		if last := entries[len(entries)-1]; last.Skipped != receipt.SkipTooDeep || last.Type != receipt.TypeDir || last.Op != receipt.OpModify {
+			t.Errorf("deepest entry: %s %s %q, want a directory of the lower layers listed as too deep", last.Op, last.Type, last.Skipped)
+		}
+		return res
+	}
+
+	t.Run("20 layers 100 levels deep", func(t *testing.T) {
+		upper, lowers := chain(t, 20, 100)
+		in := Input{Upper: upper, Lowers: lowers}
+		b := roomy()
+		// Without a descriptor budget the walk holds 21 per level: 2,121.
+		unbounded := walk(t, in, b)
+		if unbounded.Stats.PeakDescriptors < 2000 || unbounded.Diff.Status != receipt.DiffComplete {
+			t.Fatalf("status %q with %d descriptors at most; the tree is meant to need over 2,000", unbounded.Diff.Status, unbounded.Stats.PeakDescriptors)
+		}
+		b.Descriptors = 600
+		res := check(t, in, b, 600)
+		// 21 for the root and its layers, 21 more for each level entered, and
+		// room for a file: the 28th level is the first not entered. The
+		// directories entered are unchanged and have no entry.
+		if n := len(res.Diff.Entries); n != 1 {
+			t.Fatalf("%d entries, want the one directory that was not entered", n)
+		}
+		if p := res.Diff.Entries[0].Path; len(p) != 28*2-1 {
+			t.Errorf("the directory that was not entered is %q, want level 28", p)
+		}
+	})
+
+	t.Run("60 layers 128 levels deep under the default budget", func(t *testing.T) {
+		upper, lowers := chain(t, 60, 128)
+		check(t, Input{Upper: upper, Lowers: lowers}, DefaultBudget(), DefaultBudget().Descriptors)
+	})
+
+	t.Run("under the limit of the process", func(t *testing.T) {
+		upper, lowers := chain(t, 20, 100)
+		// A process that may open 300 files leaves 44 to the walk.
+		in := Input{Upper: upper, Lowers: lowers, openFiles: func() (uint64, error) { return 300, nil }}
+		check(t, in, roomy(), 300-descriptorReserve)
+
+		// An unlimited process is left to the budget.
+		in.openFiles = func() (uint64, error) { return unix.RLIM_INFINITY, nil }
+		res := walk(t, in, roomy())
+		if res.Diff.Status != receipt.DiffComplete {
+			t.Errorf("status %q under an unlimited process", res.Diff.Status)
+		}
+	})
+
+	t.Run("refusals", func(t *testing.T) {
+		upper, lowers := chain(t, 20, 3)
+		// The root, 20 layers and a file: 22.
+		for name, tc := range map[string]struct {
+			in   Input
+			b    Budget
+			want string
+		}{
+			"a budget below the layers": {Input{Upper: upper, Lowers: lowers}, func() Budget { b := roomy(); b.Descriptors = 22; return b }(), "raise the budget"},
+			"a limit below the layers":  {Input{Upper: upper, Lowers: lowers, openFiles: func() (uint64, error) { return 270, nil }}, roomy(), "limit of 270 open files"},
+			"a limit below the reserve": {Input{Upper: upper, openFiles: func() (uint64, error) { return 100, nil }}, roomy(), "limit of 100 open files"},
+			"too many layers":           {Input{Upper: upper, Lowers: make([]string, MaxLowers+1)}, roomy(), "at most 500"},
+		} {
+			res, err := Diff(context.Background(), tc.in, tc.b)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || res.Diff.Status != receipt.DiffError {
+				t.Errorf("%s: status %q, error %v; want an error that says %q", name, res.Diff.Status, err, tc.want)
+			}
+		}
+		// The same layers with room for exactly that much are walked.
+		b := roomy()
+		b.Descriptors = 23
+		walk(t, Input{Upper: upper, Lowers: lowers}, b)
 	})
 }
 
@@ -296,6 +406,11 @@ func TestPathBudget(t *testing.T) {
 	m := byPathV2(res)
 	if e := m[long+"-file"]; e.SHA256 != "" || e.Size != 0 || len(e.Xattrs) != 0 {
 		t.Errorf("a file whose path is over the budget was read: %+v", e)
+	}
+	// The entry is not a small one: it keeps the full path and what stat
+	// says, which is what Budget.PathBytes documents; only Bytes bounds it.
+	if e := m[long+"-file"]; e.Path != long+"-file" || e.Mode != 0o644 || e.Nlink != 1 {
+		t.Errorf("a file whose path is over the budget: path %q, mode %o, %d links; want the full path and its attributes", e.Path, e.Mode, e.Nlink)
 	}
 	if e := m[long+"-link"]; e.Target != "" {
 		t.Errorf("a link whose path is over the budget was read: %+v", e)
@@ -546,13 +661,28 @@ func TestCancellation(t *testing.T) {
 		size := sparse(t, filepath.Join(upper, "big"), 1<<30)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		// The names of a directory are walked in order, so "a" is listed
+		// before "big" is opened. The cancellation comes from the walk
+		// itself, once it is about to read "big": a timer started before
+		// the walk could fire before "a" was met on a loaded machine.
+		// Hashing a gibibyte takes far longer than the 20 ms left, whatever
+		// the machine.
 		var cancelled time.Time
-		timer := time.AfterFunc(20*time.Millisecond, func() {
-			cancelled = time.Now()
-			cancel()
-		})
-		defer timer.Stop()
-		res, err := Diff(ctx, Input{Upper: upper}, DefaultBudget())
+		var timer *time.Timer
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
+		in := Input{Upper: upper, hook: func(what, path string) {
+			if what == "file" && path == "big" {
+				timer = time.AfterFunc(20*time.Millisecond, func() {
+					cancelled = time.Now()
+					cancel()
+				})
+			}
+		}}
+		res, err := Diff(ctx, in, DefaultBudget())
 		returned := time.Now()
 		wellFormed(t, res)
 		if !errors.Is(err, context.Canceled) {
@@ -597,7 +727,7 @@ func TestReasonsAreListedInDeclaredOrder(t *testing.T) {
 	for i := range 10 {
 		mkfile(t, upper, fmt.Sprintf("more%d", i), "x")
 	}
-	res := walk(t, Input{Upper: upper}, Budget{Entries: 3, Bytes: 1 << 20, Depth: 1, PathBytes: 30, FileBytes: 5, HashBytes: 100, Scan: 12})
+	res := walk(t, Input{Upper: upper}, Budget{Entries: 3, Bytes: 1 << 20, Depth: 1, Descriptors: 100, PathBytes: 30, FileBytes: 5, HashBytes: 100, Scan: 12})
 	want := []string{receipt.DiffReasonEntries, receipt.DiffReasonDepth, receipt.DiffReasonPath, receipt.DiffReasonHashBudget, receipt.DiffReasonScan}
 	if !reflect.DeepEqual(res.Diff.Reasons, want) {
 		t.Errorf("reasons = %v, want %v", res.Diff.Reasons, want)

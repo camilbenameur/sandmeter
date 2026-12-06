@@ -16,7 +16,12 @@ import (
 // list: pass nil, and every entry gets seq.
 //
 // The answer is as good as the two lists: an entry that a budget kept out
-// of previous and that current lists reads as new.
+// of previous and that current lists reads as new. A truncated list is an
+// arbitrary subset of the changes (see Result), not a prefix of the sorted
+// order, so an entry that one walk kept and the next one dropped, or the
+// other way round, is stamped as new even though it did not change; across
+// walks that are truncated, a sequence number says "since the last time this
+// entry was listed", and nothing more.
 func Stamp(previous, current []receipt.DiffEntryV2, seq uint64) []receipt.DiffEntryV2 {
 	type name struct {
 		path    string

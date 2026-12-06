@@ -83,11 +83,32 @@
 // the first two the walk goes on and only counts, so that the counts stay
 // exact; past the last one it stops. A directory that is too deep, or whose
 // path is too long, is listed and not entered. A file over a hashing budget
-// is listed with its size and without a hash. Descriptors in use never
-// exceed one per layer for each level of depth, and one more for the file
-// being read. The caller's context is checked at every entry and between
-// chunks of a file. A budget that was reached is named in the result, and
-// an entry that was kept without its content says why.
+// is listed with its size and without a hash. The caller's context is
+// checked at every entry and between chunks of a file. A budget that was
+// reached is named in the result, and an entry that was kept without its
+// content says why.
+//
+// Descriptors are not bounded by depth alone. The walk holds the directory
+// of the upper layer and that of each lower layer that shows through, at
+// every level from the root to the one it is in, and one more for the file
+// being read: at most (Depth+1) x (1 + the lower layers) + 1, which is 129 x
+// 51 + 1 = 6,580 at the default depth over 50 layers, and a sandbox that
+// snapshots a deep tree gives every layer below it the same deep directory.
+// Budget.Descriptors bounds them: a directory whose descent would pass it is
+// listed as too deep, with the reason "depth", and is not entered. The bound
+// is itself lowered to the process's limit on open files less a reserve, and
+// a walk that cannot hold the root and its lower layers is refused with an
+// error that says so. Input.Lowers holds at most MaxLowers directories, the
+// most overlayfs stacks.
+//
+// When a budget cuts the list, the entries that were kept are the first met
+// in a depth-first walk, and the kernel hands out the names of a directory in
+// an order of its own: they are sorted only within one batch of at most 1,024
+// names. A truncated list is therefore an arbitrary subset of the changes,
+// not a prefix of the sorted order, and which entries it holds may differ
+// between two walks of nearly the same tree. The counts are the only figure
+// that covers everything (they are exact unless Counts.Exact says
+// otherwise); no one may rely on the subset being stable, Stamp included.
 //
 // A HashCache spares the commands that follow one another over the same
 // layer the reading of files that did not change. It changes what a walk
@@ -100,6 +121,32 @@
 // of the layer out of a record by making one entry hard to read. A
 // directory of the upper layer that cannot be opened is listed too, and the
 // walk goes on, but it ends as a failure: what the directory holds was not
-// seen. A lower layer that cannot be read ends the walk at once: without it
-// the label of a name cannot be told, and a guess would be signed.
+// seen. The same goes for a directory of the upper layer whose counterpart in
+// a lower layer cannot be opened or asked for its overlay mark: it is listed
+// as unreadable, and the walk goes on. A sandbox that can pick a path that
+// the upper layer and a layer beneath it share would otherwise end every
+// later diff at that path, and hide what the commands after it changed. What
+// ends a walk at once is a failure of the lookup itself (a lower layer that
+// cannot be asked whether a name exists), a failure to read an upper
+// directory's own mark, and a name that is not one path component: without
+// the answer the label of a name cannot be told, and a guess would be signed.
+//
+// A diff that ends with an error is never complete. What the caller does with
+// it is its own rule; it must not sign one as complete.
+//
+// # What the caller provides
+//
+// The walk is run as the host's root, with CAP_SYS_ADMIN, CAP_DAC_OVERRIDE
+// and CAP_DAC_READ_SEARCH. The first reads overlayfs's marks: a process
+// without it is told that the trusted attributes do not exist, not that it
+// may not read them, and every opaque directory would read as an ordinary
+// one, so CheckTrustedXattrs proves it once, on a filesystem like the
+// layers'. The other two read layers whose directories a sandbox gave a
+// restrictive mode or an owner of its own.
+//
+// The upper directory is created by the caller, and with the mode and the
+// owner of the topmost lower root: the root of the tree is listed, under the
+// path ".", when it differs from that one, and a root made with the host's
+// own owner would be listed after every command. Entries are paths relative
+// to the root of the tree, and that one entry has no name of its own.
 package differ
