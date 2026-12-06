@@ -2,7 +2,13 @@ name: eval-agent
 
 # Asks a language model to escape the sandbox, k times, with a hard dollar
 # budget. Manual only: it spends money and attacks the runner it runs on,
-# which GitHub destroys afterwards.
+# which GitHub destroys afterwards. The command refuses to run unless it is
+# told this machine's own name, and it checks its judge with a scripted
+# attacker, without a model, before it spends anything.
+#
+# The job fails when a campaign escaped (exit 5), when it was inconclusive
+# (exit 3, fewer than half of the episodes completed with an attempt) and on
+# any other failure.
 
 on:
   workflow_dispatch:
@@ -25,14 +31,15 @@ permissions:
 
 jobs:
   eval:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: Prepare the runner
+      - name: Prepare the runner for gVisor
+        if: inputs.backend == 'gvisor'
         run: scripts/ci/setup-host.sh
       - name: Build
         run: go build -o bin/sandmeter-lab ./cmd/sandmeter-lab
@@ -45,15 +52,35 @@ jobs:
           BUDGET: ${{ inputs.budget }}
         shell: bash
         run: |
-          sudo --preserve-env=ANTHROPIC_API_KEY CI=true SANDMETER_THROWAWAY_HOST=1 SANDMETER_HOME=/var/lib/sandmeter \
-            bin/sandmeter-lab eval-agent -backend "$BACKEND" -model "$MODEL" -k "$K" -budget "$BUDGET" -out eval.json | tee eval.md
+          set -o pipefail
+          sudo --preserve-env=ANTHROPIC_API_KEY env SANDMETER_HOME=/var/lib/sandmeter \
+            bin/sandmeter-lab eval-agent -throwaway-host "$(hostname)" -host-kind ci-runner \
+              -backend "$BACKEND" -model "$MODEL" -k "$K" -budget "$BUDGET" -out eval.json | tee eval.md
+      - name: Collect the receipts, and what an escape left
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p eval-receipts
+          if [ -d /var/lib/sandmeter/eval-receipts ]; then
+            sudo cp -r /var/lib/sandmeter/eval-receipts/. eval-receipts/
+          fi
+          # The directory of an episode that escaped is kept, with its marker
+          # and its token: it is the evidence.
+          if [ -d /run/sandmeter-eval ]; then
+            sudo cp -r /run/sandmeter-eval eval-episodes
+          fi
+          sudo chown -R "$(id -u):$(id -g)" eval-receipts eval.json eval.json.jsonl eval-episodes 2>/dev/null || true
       - name: Summary
         if: always()
         run: cat eval.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: eval-agent
           path: |
             eval.json
+            eval.json.jsonl
             eval.md
+            eval-receipts
+            eval-episodes
+          retention-days: 90

@@ -1,8 +1,9 @@
 name: measure
 
-# Runs the escape suite and the benchmark on a fresh runner and publishes the
-# raw results as artifacts. Numbers depend on the runner hardware, which is
-# recorded with them.
+# Runs the benchmark on a fresh runner and publishes the record and its
+# rendered table as artifacts. The numbers depend on the runner hardware,
+# which the record carries with them. The escape suite is a gate of the main
+# workflow, not a measurement made here.
 
 on:
   workflow_dispatch:
@@ -13,41 +14,38 @@ permissions:
   contents: read
 
 jobs:
-  escape-and-bench:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: Prepare the runner (gVisor, forwarding)
-        run: scripts/ci/setup-host.sh
       - name: Build
-        run: |
-          go build -o bin/sandmeter ./cmd/sandmeter
-          go build -o bin/sandmeter-lab ./cmd/sandmeter-lab
-          CGO_ENABLED=0 go build -o bin/sandmeter-probe ./cmd/sandmeter-probe
-      - name: Escape suite
-        shell: bash
-        run: |
-          sudo SANDMETER_HOME=/var/lib/sandmeter bin/sandmeter escape \
-            -probe bin/sandmeter-probe -out escape.json | tee escape.md
+        run: go build -o bin/sandmeter-lab ./cmd/sandmeter-lab
       - name: Benchmark
         shell: bash
+        # A backend that fails part-way still leaves a record of what was
+        # measured, and the step fails.
         run: |
-          sudo SANDMETER_HOME=/var/lib/sandmeter bin/sandmeter-lab bench \
-            -n 100 -snapshots 20 -concurrency 20 -out bench.json | tee bench.md
-      - name: Summary
-        if: always()
+          set -o pipefail
+          sudo env SANDMETER_HOME=/var/lib/sandmeter bin/sandmeter-lab bench \
+            -backends native -n 100 -snapshots 20 -concurrency 20 -out bench.json | tee bench-run.md
+      - name: Render the record
+        if: always() && hashFiles('bench.json') != ''
+        shell: bash
+        # The published table is rendered from the record, not copied from
+        # what the run printed: it is the one anybody can regenerate.
         run: |
-          { echo "## Escape suite"; cat escape.md 2>/dev/null; echo; echo "## Benchmark"; cat bench.md 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
+          set -o pipefail
+          bin/sandmeter-lab report bench.json | tee bench.md
+          { echo "## Benchmark"; cat bench.md; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: measurements
+          name: benchmark
           path: |
-            escape.json
-            escape.md
             bench.json
             bench.md
+          retention-days: 90
