@@ -37,21 +37,19 @@
 // finds anything else in its environment refuses to run, so a parent that
 // forgot is found by its first test and not by an operator.
 //
-// What an operator has to tell a child does not travel in the environment
-// either: the proxy a host reaches its registries through, a certificate
-// bundle, anything of that kind. Such a setting is a key of the operator
-// file, which only root can write. The worker reads the file and hands the
-// value to the child on the child's control channel, after the handshake,
-// as part of what the child is asked to do. HTTPS_PROXY, NO_PROXY,
-// SSL_CERT_FILE and their like are therefore refused here on purpose, like
-// every other variable, and the list of Environ does not grow with them when
-// the operator file gains such a key.
-//
-// The operator file has no such key yet. Until it has, a child does without:
-// the image fetcher connects to registries directly and trusts the
-// certificate store of the system, so a host that reaches registries only
-// through a proxy, or behind a private certificate authority, cannot fetch
-// images with this release.
+// What an operator might have to tell a child (the proxy a host reaches its
+// registries through, a certificate bundle) does not travel in the
+// environment either. HTTPS_PROXY, NO_PROXY, SSL_CERT_FILE and their like are
+// refused here on purpose, like every other variable. Nothing carries such a
+// setting to a child in this release: the operator file has no key for one,
+// and neither the control protocol nor the request to the fetch entry point
+// has a field for it. The image fetcher therefore connects to registries
+// directly and trusts the certificate store of the system, so a host that
+// reaches registries only through a proxy, or behind a private certificate
+// authority, cannot fetch images with this release. A later release that
+// supports it will need a key in the operator file, which only root can
+// write, and a field in what the child is asked to do; it will not widen
+// Environ.
 //
 // This package is a leaf, on purpose: the packages that own an entry point
 // import it for the handshake, and the table of entry points (package
