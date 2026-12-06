@@ -75,6 +75,9 @@ func EncodeV2(rec RecordV2) ([]byte, error) {
 	if err := normalize(&rec); err != nil {
 		return nil, err
 	}
+	if err := checkPolicyForm(rec.Command); err != nil {
+		return nil, fmt.Errorf("encode record: %w", err)
+	}
 	payload, err := json.Marshal(rec)
 	if err != nil {
 		return nil, fmt.Errorf("encode record: %w", err)
@@ -86,6 +89,29 @@ func EncodeV2(rec RecordV2) ([]byte, error) {
 		return nil, fmt.Errorf("encode record: %w", err)
 	}
 	return payload, nil
+}
+
+// checkPolicyForm refuses a command record whose policy bytes are not the
+// bytes the payload will carry. The encoder writes an embedded policy in the
+// compact form of encoding/json, with <, > and & escaped; a policy in any
+// other form (indented, say) would go into the payload changed, and the hash
+// the caller computed on it would not be the hash of what is signed. The
+// refusal says so, because the error that follows from it otherwise reads as
+// a wrong hash.
+func checkPolicyForm(c *CommandV2) error {
+	if c == nil || len(c.Policy) == 0 {
+		return nil
+	}
+	carried, err := json.Marshal(c.Policy)
+	if err != nil || bytes.Equal(carried, c.Policy) {
+		return nil
+	}
+	return fmt.Errorf("command.policy: the policy must already be in the compact form of encoding/json, with <, > and & escaped, because the payload carries it in that form and policy_sha256 is the hash of the bytes carried; the policy given hashes to %s and the compact form to %s", sha256Hex(c.Policy), sha256Hex(carried))
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 // VerifyRecord checks an envelope against pub and decodes its payload.

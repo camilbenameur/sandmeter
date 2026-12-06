@@ -163,13 +163,21 @@ package gives that a name, the *origin* of a key:
 | Origin | Meaning |
 |---|---|
 | `pinned` | The key was in the verifier's own trust directory, put there by an earlier, deliberate step. |
-| `explicit` | The person or job running the verifier named the key file. |
+| `explicit` | The person or job running the verifier named the key file. See the warning below: this is a statement about who chose the file, not about where it came from. |
 | `unpinned` | Anything else: a key found beside the receipts, or fetched from the service being judged. |
 
 A check that gates something ("the command exited 0", "no request was refused") must fail under an `unpinned`
 key unless the caller explicitly allows it. A key that arrived with the records proves that the files were not
 changed after someone signed them, and nothing about who that was: whoever wrote the records could have written
 the key. An origin that was never stated counts as `unpinned`.
+
+**`explicit` is only as good as the file it names.** A key file that was written by the tree or the job being
+judged, or that is shipped in it (a CI step that writes its own key and its own receipts, and a gate that
+verifies them with `--pub receipts/pub.pem`), is named explicitly by construction, and the gate then passes
+under the key of the very job it judges. An explicit key counts only if its file does not come from the tree or
+the job under judgement: a file in the verifier's own configuration, or one fetched from a place the judged job
+cannot write. The command line that applies the gate should print where the key file is, so that a reader can
+see which of the two it was; the package cannot tell.
 
 A trust directory is a directory of `<label>.pem` files owned by the user and not writable by anyone else. A
 label is given to a key only if the label is free; presenting another key under a label that is taken is the
@@ -213,7 +221,10 @@ sandmeter's verifier refuses a validly signed payload that is not in it.
 - `true`, `false` and `null` are written in lower case. `null` appears only where a table says a member can be
   null. **A list is never null**: an empty list is `[]`.
 - The `policy` member holds the bytes of the policy as they were signed, in the same encoding (no white space
-  between tokens, the escapes above). Its keys are not part of this format.
+  between tokens, the escapes above). Its keys are not part of this format. A writer that signs a policy it
+  holds as other bytes (indented, or with `<` written raw, for instance) must put it in this form first and
+  hash those bytes: the hash is of the bytes in the payload, and a signer that hashed the others finds its record
+  refused with "the policy in the record hashes to X".
 
 This is the output of Go's `encoding/json` for the structs in `receipt/v2types.go`. The strictness has a
 purpose: with one encoding there is no payload that two verifiers read differently (a repeated key, a key in
@@ -288,7 +299,7 @@ The six kinds:
 | Member | Type | Source | Meaning |
 |---|---|---|---|
 | `argv` | list of strings | client | The command, verbatim. |
-| `env_names` | list of strings | client, policy | Names of the environment variables the command was given, sorted. Values are never recorded. |
+| `env_names` | list of strings | client, policy | Names of the environment variables the command was given, sorted. Values passed through from the caller are never recorded; literal values set by the policy are, inside `policy` (see [what a receipt discloses](#what-a-receipt-discloses)). |
 | `workdir` | string | client, policy | Working directory of the command inside the sandbox. |
 | `policy` | object | policy | The policy in force, as the bytes of its resolved form. Not read by a verifier. |
 | `policy_sha256` | string | service | SHA-256 of the bytes of `policy` as they stand in the payload: 64 lower-case hexadecimal digits. |
@@ -473,7 +484,7 @@ Nothing in `observed` is what the service intended: a value appears only if the 
 | `manifest_sha256` | string | service | Hash of the import manifest the service computed from what it extracted: the project exactly as this command saw it. |
 | `entries` | integer | service | Number of entries of the import. |
 | `bytes` | integer | service | Size of the import, in bytes. |
-| `superseded` | list of objects | service | What the session had written at a path that then changed on the host, and that was dropped before this command so that the host's version is the one it saw. Sorted as diff entries are. At most 10,000 entries. |
+| `superseded` | list of objects | service | What the session had written at a path that then changed on the host, and that was dropped before this command so that the host's version is the one it saw. Sorted by `path` as the entries of a diff are, then by `layer`, strictly ascending: the same path of the same layer is listed once. At most 10,000 entries, and at most 4 MiB (4,194,304 bytes) once encoded, counting the list from its opening bracket to its closing one. |
 | `superseded_total` | integer | service | Number of entries that were dropped, whatever the list holds. It is exact. |
 | `superseded_truncated` | boolean | service | True exactly when the list holds fewer entries than `superseded_total`. Every entry was dropped all the same. |
 
@@ -632,7 +643,9 @@ The JSON Schema states the shape. A verifier also checks, and refuses a record t
   bytes than were written;
 - `flows` is empty when `recorded` is false; `incomplete` is empty when `complete` is true;
 - `superseded_total` is at least the length of `superseded`, and `superseded_truncated` is true exactly when it
-  is greater; `superseded` is sorted;
+  is greater; `superseded` has at most 10,000 entries and is at most 4 MiB once encoded; it is sorted by `path`
+  (unescaped names first, then escaped ones, each compared as bytes), then by `layer` compared as bytes, and
+  strictly ascending: an entry that sorts before its predecessor, or equal to it, is refused;
 - a diff or export names budgets exactly when its status is `truncated`, each once and in order; a diff has an
   `error` exactly when its status is `error`; `counts.exact` is false when the walk stopped early; a complete
   export has `omitted` 0;
@@ -641,6 +654,13 @@ The JSON Schema states the shape. A verifier also checks, and refuses a record t
 - every escaped name is in its one form, and `xattrs_escaped` matches the list;
 - every member that holds a SHA-256 is 64 lower-case hexadecimal digits (or empty where the tables allow it);
 - every member with a list of allowed values holds one of them.
+
+A verifier also bounds the *shape* of a payload before it builds anything from it, so that what it spends
+depends on the size of the payload and not on what the payload claims (three bytes, `{}`, can stand for a
+structure of hundreds). sandmeter's verifier refuses a payload, of either schema, with lists or objects nested
+more than 32 deep, with a list or object of more than 200,000 elements, or with more than 4,000,000 elements and
+members in all. These limits are far above what a record the service writes comes to, and a verifier written
+from this page may use the same figures.
 
 A payload that sandmeter's verifier accepts validates against `receipt-v2.schema.json`. The converse does not
 hold: the schema cannot state the rules above.
@@ -727,6 +747,24 @@ It does not prove:
 
 And a signature under a key that came with the records proves less still: see
 [where the key came from](#where-the-key-came-from).
+
+### What a receipt discloses
+
+A signature does not hide anything: a receipt is plain text, and a signed record cannot be edited or deleted
+from a chain without breaking it. **Treat receipts as confidential, and do not publish one without reading it.**
+
+- `argv` and `workdir` are recorded verbatim, as the client gave them. A token passed as an argument is in the
+  receipt.
+- `policy` is recorded verbatim, and it holds the **literal values** of the environment the policy sets
+  (`process.env`), not only their names. A secret written there is in every record of the session.
+- `env_names` holds names only: the *values* of the variables a policy passes through from the caller
+  (`env_pass`) are never recorded.
+- File names and symbolic link targets in the diff, and the names of extended attributes, are recorded as the
+  sandbox chose them, and so are the paths of `superseded`.
+- Network requests are recorded with the destination the program asked for.
+
+Put no secret in an argument or in a literal `process.env` value of a policy that will be run under a receipt;
+pass it through `env_pass`, where only its name is recorded.
 
 ## Schema v1
 

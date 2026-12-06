@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:sandmeter:schema:receipt-v2",
   "title": "sandmeter receipt, schema v2: the payload of one signed record",
-  "description": "Structure of the JSON payload of a DSSE envelope whose payload type is application/vnd.sandmeter.receipt+json and whose schema member is sandmeter.receipt/v2. A payload that a verifier accepts matches this schema; the converse does not hold. docs/receipt-format.md states the rules a schema cannot: the exact encoding, the chain, the policy hash, which members hold a value under which status, the order of lists and the one form of an escaped name. The policy member is the only object left open: its keys belong to the policy format, and a verifier hashes its bytes without reading them.",
+  "description": "Structure of the JSON payload of a DSSE envelope whose payload type is application/vnd.sandmeter.receipt+json and whose schema member is sandmeter.receipt/v2. A payload that a verifier accepts matches this schema; the converse does not hold. docs/receipt-format.md states the rules a schema cannot: the exact encoding, the chain, the policy hash, which members hold a value under which status, the order of lists, the size of the list of superseded paths, the bounds on the shape of a payload and the one form of an escaped name. The policy member is the only object left open: its keys belong to the policy format, and a verifier hashes its bytes without reading them.",
   "oneOf": [
     {
       "$ref": "#/$defs/record_command"

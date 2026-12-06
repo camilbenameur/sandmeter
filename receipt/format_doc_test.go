@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -115,13 +116,18 @@ func TestFormatPageNamesEveryValue(t *testing.T) {
 		}
 	}
 	// The bounds it states are the bounds of the code.
+	// A phrase may be wrapped over two lines of the page.
+	flat := strings.Join(strings.Fields(doc), " ")
 	for what, text := range map[string]string{
 		"the envelope size":      fmt.Sprintf("larger than %d MiB", MaxEnvelopeBytes>>20),
 		"the signature count":    fmt.Sprintf("more than %d signatures", MaxSignatures),
 		"the superseded entries": "At most 10,000 entries",
 		"the attribute names":    fmt.Sprintf("At most %d, sorted", MaxXattrNames),
+		"the superseded bytes":   fmt.Sprintf("at most %d MiB (%s bytes) once encoded", MaxSupersededBytes>>20, grouped(MaxSupersededBytes)),
+		"the nesting depth":      fmt.Sprintf("nested more than %d deep", maxJSONDepth),
+		"the elements of a list": fmt.Sprintf("more than %s elements, or with more than %s elements", grouped(maxJSONListLen), grouped(maxJSONValues)),
 	} {
-		if !strings.Contains(doc, text) {
+		if !strings.Contains(flat, text) {
 			t.Errorf("the format page does not state %s as %q", what, text)
 		}
 	}
@@ -184,4 +190,14 @@ func TestFormatPageExampleIsTheVector(t *testing.T) {
 	if !bytes.HasPrefix(pae, []byte(header)) || v.V2.Chain.PrevSHA256 != hexSHA256(read("export.payload.json")) {
 		t.Error("the vector is not what the page describes")
 	}
+}
+
+// grouped writes n in decimal with a comma between groups of three digits,
+// as the format page does.
+func grouped(n int) string {
+	s := strconv.Itoa(n)
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + "," + s[i:]
+	}
+	return s
 }
