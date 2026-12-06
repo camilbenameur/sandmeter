@@ -131,14 +131,14 @@ const (
 	// IDCount is the number of ids of one sandbox: ids 0 to IDCount-1 inside
 	// are ids base to base+IDCount-1 on the host.
 	IDCount = 65536
-	// FetchIDOffset and EgressIDOffset place the two service ids just above
+	// fetchIDOffset and egressIDOffset place the two service ids just above
 	// the sandbox ids: the processes that fetch images and that serve the
-	// egress proxy run as base+FetchIDOffset and base+EgressIDOffset, ids
-	// that no sandbox maps and no account of the host has. Nobody adds an
-	// offset to a base by hand: ServiceIDs does it, and refuses a base from
-	// which the sum is not an id.
-	FetchIDOffset  = IDCount
-	EgressIDOffset = IDCount + 1
+	// egress proxy run as base+fetchIDOffset and base+egressIDOffset, ids
+	// that no sandbox maps and no account of the host has. They are not
+	// exported: nobody adds an offset to a base by hand, ServiceIDs does it
+	// and refuses a base from which the sum is not an id.
+	fetchIDOffset  = IDCount
+	egressIDOffset = IDCount + 1
 	// ReservedIDs is how many host ids an installation takes from its base:
 	// the sandbox ids and the two service ids.
 	ReservedIDs = IDCount + 2
@@ -172,7 +172,7 @@ func ServiceIDs(base uint32) (fetch, egress uint32, err error) {
 		return 0, 0, fmt.Errorf("id base %d: the %d ids taken from a base (%d of a sandbox and the two service ids above them) do not fit under the largest id, %d; the base is %d at most",
 			base, ReservedIDs, IDCount, MaxID, highest)
 	}
-	return base + FetchIDOffset, base + EgressIDOffset, nil
+	return base + fetchIDOffset, base + egressIDOffset, nil
 }
 
 // Home is the directory tree of the root side.
@@ -390,7 +390,9 @@ var (
 	// ErrUnknownContent: the directory has no format file and holds
 	// something that no sandmeter wrote there. It is not an older store: it
 	// is not a store. It is refused, nothing in it is touched, and it is
-	// never handed to an upgrade that could discard it.
+	// never handed to an upgrade that could discard it. (The one exception
+	// is the keys store of a home that holds the first release's key: see
+	// Ensure.)
 	ErrUnknownContent = errors.New("holds files that sandmeter did not write")
 	// ErrUnsafeDir: the path is not a directory of its own (it is a symbolic
 	// link, or another kind of file), or it belongs to another user. It is
@@ -439,9 +441,11 @@ const formatTemp = ".format-*"
 //     the format file that did not finish;
 //   - 0 when there is no format file and the directory holds what the first
 //     release of sandmeter wrote, before stores had one; and, for the keys
-//     store, when the directory does not exist or holds nothing and the
-//     signing key of the first release lies beside it, in the directory
-//     above (FirstKeyFile);
+//     store, when there is no format file and the signing key of the first
+//     release lies beside the directory, in the directory above
+//     (FirstKeyFile), whether the directory exists, is empty or holds
+//     files: a first upgrade that wrote something and then failed must be
+//     tried again, not turned into a refusal;
 //   - ErrUnknownContent when there is no format file and the directory holds
 //     anything else.
 //
@@ -456,7 +460,7 @@ func ReadFormat(dir string, s Store) (int, error) {
 	fd, err := openDir(dir, 0)
 	if errors.Is(err, unix.ENOENT) {
 		if name, ok := firstBeside[s]; ok {
-			switch _, err := os.Lstat(filepath.Join(filepath.Dir(dir), name)); {
+			switch _, err := os.Lstat(filepath.Join(filepath.Dir(filepath.Clean(dir)), name)); {
 			case err == nil:
 				return 0, nil
 			case !errors.Is(err, os.ErrNotExist):
@@ -631,18 +635,23 @@ func (d *storeDir) readUnmarked(s Store) (int, error) {
 			}
 		}
 	}
-	switch {
-	case content == 0:
-		beside, err := d.firstBeside(s)
-		if err != nil {
-			return 0, err
-		}
-		if beside {
-			return 0, nil
-		}
-		return -1, nil
-	case first:
+	if first {
 		return 0, nil
+	}
+	// The file the first release kept beside the store decides, whatever the
+	// store holds: an owner's upgrade that wrote into the directory and then
+	// failed (a full disk, a crash before the mark) leaves content and no
+	// format file, and that directory is still the older store its owner is
+	// to be handed again, not a foreign one.
+	beside, err := d.firstBeside(s)
+	if err != nil {
+		return 0, err
+	}
+	switch {
+	case beside:
+		return 0, nil
+	case content == 0:
+		return -1, nil
 	}
 	return 0, fmt.Errorf("%s has no format file and %w (%s): it is not taken for the %s store. Move the directory away, or give sandmeter an empty one",
 		strconv.Quote(d.path), ErrUnknownContent, plural(content, "entry", "entries"), s)
@@ -772,10 +781,16 @@ func (d *storeDir) narrow() error {
 //
 // The keys store has one older format that is not in its directory: a home
 // in which the first release left its signing key (see FirstKey). While that
-// key is there and the keys store holds nothing, the store is format 0 and
-// upgrade is called with 0, for the owner to take the key over or to refuse.
-// Marked as a fresh store instead, it would get a new key, and the key that
-// signed every record so far would have been replaced without a word.
+// key is there and the keys store has no format file, whatever else it
+// holds, the store is format 0 and upgrade is called with 0, for the owner to
+// take the key over or to refuse. Marked as a fresh store instead, it would
+// get a new key, and the key that signed every record so far would have been
+// replaced without a word.
+//
+// For that reason upgrade must be idempotent, and able to start from a
+// directory that holds what an earlier attempt of its own left before it
+// failed: it is called again with the same version until it returns nil and
+// the store is marked, and it never discards anything it did not write.
 //
 // Last its mode, and only once the content made the directory sandmeter's:
 // it holds nothing, the current format, or an older one that upgrade is
@@ -785,9 +800,10 @@ func (d *storeDir) narrow() error {
 // created it wider, or an empty directory an operator made for it, is closed
 // before it is used and not merely reported.
 //
-// A directory that is refused is left exactly as it was, mode included:
-// ErrUnsafeDir, ErrUnknownContent, ErrNewerFormat, ErrOlderFormat without an
-// upgrade, and a format file that cannot be read change nothing. The path of
+// A directory that is refused is left exactly as it was, mode included, and
+// one that does not exist is not created: ErrUnsafeDir, ErrUnknownContent,
+// ErrNewerFormat, ErrOlderFormat without an upgrade, and a format file that
+// cannot be read change nothing. The path of
 // a store is the operator's choice, and one that names by mistake a
 // directory other users share must not close it to them on the way to
 // refusing it.
@@ -825,6 +841,19 @@ func EnsureContext(ctx context.Context, dir string, s Store, upgrade func(found 
 	if ctx.Err() != nil {
 		return fmt.Errorf("the %s store %s was not opened: %w", s, strconv.Quote(dir), context.Cause(ctx))
 	}
+	// openStore creates a directory that does not exist, and a refusal must
+	// not leave one behind: a keys store that its owner gave no upgrade for,
+	// in a home that holds the first release's key, is refused before that.
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) && upgrade == nil {
+		if name, ok := firstBeside[s]; ok {
+			switch _, err := os.Lstat(filepath.Join(filepath.Dir(filepath.Clean(dir)), name)); {
+			case err == nil:
+				return refuseFirstBeside(dir, s)
+			case !errors.Is(err, os.ErrNotExist):
+				return fmt.Errorf("look for %s beside the %s store %s: %w", name, s, strconv.Quote(dir), err)
+			}
+		}
+	}
 	d, err := openStore(dir)
 	if err != nil {
 		return err
@@ -850,11 +879,8 @@ func EnsureContext(ctx context.Context, dir string, s Store, upgrade func(found 
 		return fmt.Errorf("%s holds format %d of the %s store and this sandmeter reads up to %d: %w; upgrade sandmeter, or move the directory away to start from an empty one",
 			strconv.Quote(dir), found, s, current, ErrNewerFormat)
 	case older && upgrade == nil:
-		if name, beside := firstBeside[s]; beside && found == 0 {
-			old := filepath.Join(filepath.Dir(dir), name)
-			return fmt.Errorf("the keys store %s is empty and the home holds the signing key of the first sandmeter release, %s (%w): nothing took that key over, and no second key is created beside it. "+
-				"Move the file away only if a new key is what you want: the records signed so far then verify under its public half alone",
-				strconv.Quote(dir), strconv.Quote(old), ErrOlderFormat)
+		if _, beside := firstBeside[s]; beside && found == 0 {
+			return refuseFirstBeside(dir, s)
 		}
 		return fmt.Errorf("%s holds format %d of the %s store and this sandmeter reads only %d: %w; move the directory away to start from an empty one",
 			strconv.Quote(dir), found, s, current, ErrOlderFormat)
@@ -878,6 +904,15 @@ func EnsureContext(ctx context.Context, dir string, s Store, upgrade func(found 
 		return nil
 	}
 	return d.mark(s)
+}
+
+// refuseFirstBeside is the refusal of a store that is format 0 only because
+// the first release's file lies beside it, when its owner gave no upgrade.
+func refuseFirstBeside(dir string, s Store) error {
+	old := filepath.Join(filepath.Dir(filepath.Clean(dir)), firstBeside[s])
+	return fmt.Errorf("the keys store %s has no format file and the home holds the signing key of the first sandmeter release, %s (%w): nothing took that key over, and no second key is created beside it. "+
+		"Move the file away only if a new key is what you want: the records signed so far then verify under its public half alone",
+		strconv.Quote(dir), strconv.Quote(old), ErrOlderFormat)
 }
 
 // openStore opens the directory of a store for the format rule, creating it

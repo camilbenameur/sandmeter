@@ -85,7 +85,7 @@ func TestIDRange(t *testing.T) {
 	if uint64(DefaultIDBase)+ReservedIDs > 1<<32-1 {
 		t.Error("the default id range does not fit in 32 bits")
 	}
-	if FetchIDOffset < IDCount || EgressIDOffset < IDCount || FetchIDOffset == EgressIDOffset || EgressIDOffset >= ReservedIDs {
+	if fetchIDOffset < IDCount || egressIDOffset < IDCount || fetchIDOffset == egressIDOffset || egressIDOffset >= ReservedIDs {
 		t.Error("the service ids must be two distinct ids just above the sandbox ids")
 	}
 }
@@ -628,8 +628,8 @@ func TestTheKeyOfTheFirstReleaseIsNotReplacedSilently(t *testing.T) {
 			t.Errorf("the %s store of a home with a first key: %v", s, err)
 		}
 	}
-	// And a keys store that holds something sandmeter did not write is
-	// still refused as that, key or no key.
+	// A keys store that holds something sandmeter did not write is refused
+	// as that when there is no first key beside it.
 	other, err := NewHome(filepath.Join(t.TempDir(), "sandmeter"), "")
 	if err != nil {
 		t.Fatal(err)
@@ -637,13 +637,100 @@ func TestTheKeyOfTheFirstReleaseIsNotReplacedSilently(t *testing.T) {
 	if err := os.MkdirAll(other.Keys(), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{other.FirstKey(), filepath.Join(other.Keys(), "id_ed25519")} {
-		if err := os.WriteFile(p, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.WriteFile(filepath.Join(other.Keys(), "id_ed25519"), nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
 	if err := Ensure(other.Keys(), StoreKeys, adopt); !errors.Is(err, ErrUnknownContent) {
-		t.Errorf("a keys store with foreign content = %v, want ErrUnknownContent", err)
+		t.Errorf("a keys store with foreign content and no first key = %v, want ErrUnknownContent", err)
+	}
+}
+
+// TestAnUpgradeThatFailedHalfwayIsTriedAgain: the owner of the keys store
+// writes into the directory while it takes the first release's key over, and
+// can fail afterwards (a full disk, a crash before the mark). The directory
+// then holds files and no format file. It must still be the older store, or
+// the store is wedged: refused as foreign for good, and the key never taken.
+func TestAnUpgradeThatFailedHalfwayIsTriedAgain(t *testing.T) {
+	h, err := NewHome(filepath.Join(t.TempDir(), "sandmeter"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(h.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.FirstKey(), []byte("seed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var found []int
+	disk := errors.New("no space left on device")
+	failing := func(v int) error {
+		found = append(found, v)
+		if err := os.WriteFile(filepath.Join(h.Keys(), "signing.key"), []byte("half"), 0o600); err != nil {
+			return err
+		}
+		return disk
+	}
+	if err := Ensure(h.Keys(), StoreKeys, failing); !errors.Is(err, disk) {
+		t.Fatalf("Ensure with an upgrade that fails = %v, want the owner's error", err)
+	}
+	if v, err := ReadFormat(h.Keys(), StoreKeys); v != 0 || err != nil {
+		t.Fatalf("after the failed upgrade the keys store reads %d, %v; want 0", v, err)
+	}
+	// Without an upgrade the store is refused as an older one, not as foreign.
+	if err := Ensure(h.Keys(), StoreKeys, nil); !errors.Is(err, ErrOlderFormat) || errors.Is(err, ErrUnknownContent) {
+		t.Fatalf("Ensure without an upgrade over what a failed upgrade left = %v, want ErrOlderFormat", err)
+	}
+	retry := func(v int) error {
+		found = append(found, v)
+		return os.WriteFile(filepath.Join(h.Keys(), "signing.key"), []byte("whole"), 0o600)
+	}
+	if err := Ensure(h.Keys(), StoreKeys, retry); err != nil {
+		t.Fatalf("Ensure the second time: %v", err)
+	}
+	if len(found) != 2 || found[0] != 0 || found[1] != 0 {
+		t.Errorf("upgrade was called with %v, want 0 twice", found)
+	}
+	if v, err := ReadFormat(h.Keys(), StoreKeys); v != CurrentFormat(StoreKeys) || err != nil {
+		t.Errorf("after the second upgrade the keys store reads %d, %v", v, err)
+	}
+	if b, _ := os.ReadFile(h.FirstKey()); string(b) != "seed\n" {
+		t.Errorf("the first key was touched: %q", b)
+	}
+}
+
+// TestTheFirstKeyIsFoundWhateverThePathIsWrittenLike: a trailing slash must
+// not change which directory is "beside", and a store refused for its first
+// key leaves no directory behind.
+func TestTheFirstKeyIsFoundWhateverThePathIsWrittenLike(t *testing.T) {
+	h, err := NewHome(filepath.Join(t.TempDir(), "sandmeter"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(h.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.FirstKey(), []byte("seed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{h.Keys(), h.Keys() + "/", h.Dir + "/./keys//"} {
+		if v, err := ReadFormat(dir, StoreKeys); v != 0 || err != nil {
+			t.Errorf("ReadFormat(%q) = %d, %v; want 0: the first key lies beside the directory", dir, v, err)
+		}
+		err := Ensure(dir, StoreKeys, nil)
+		if !errors.Is(err, ErrOlderFormat) {
+			t.Errorf("Ensure(%q) without an upgrade = %v, want ErrOlderFormat", dir, err)
+		}
+		if _, err := os.Lstat(h.Keys()); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("Ensure(%q) refused the store and left %s behind: %v", dir, h.Keys(), err)
+		}
+	}
+	// With an owner to hand it to, the directory is created and upgraded.
+	var found []int
+	if err := Ensure(h.Keys()+"/", StoreKeys, func(v int) error { found = append(found, v); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 1 || found[0] != 0 {
+		t.Errorf("upgrade was called with %v, want one call with 0", found)
 	}
 }
 
