@@ -221,7 +221,7 @@ func LoadKey(path string) (ed25519.PrivateKey, error) {
 	data, err := readKeyFile(path, true, true)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("%w at %s (%w): a signing key is created once, on purpose, and never as a side effect of loading it", ErrNoKey, path, fs.ErrNotExist)
+			return nil, fmt.Errorf("%w at %s (%w): a signing key is created once, on purpose, and never as a side effect of loading it: create it with CreateKey (the keygen command of the command line) and keep it", ErrNoKey, path, fs.ErrNotExist)
 		}
 		return nil, fmt.Errorf("signing key: %w", err)
 	}
@@ -298,8 +298,12 @@ func CreateKey(dir string) (key ed25519.PrivateKey, created bool, err error) {
 
 // LoadKeyDir loads the signing key of a key directory and writes its public
 // key back to PublicKeyPath when that file is missing. It never creates a
-// signing key.
+// signing key. It refuses a directory that another user owns or can write
+// before it reads or writes anything in it (see checkKeyDir).
 func LoadKeyDir(dir string) (ed25519.PrivateKey, error) {
+	if err := checkKeyDir(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
 	key, err := LoadKey(KeyPath(dir))
 	if err != nil {
 		return nil, err
@@ -363,6 +367,37 @@ func holdsPublicKey(path string, pub ed25519.PublicKey) error {
 	return nil
 }
 
+// checkKeyDir refuses a key directory that someone else owns or can write.
+//
+// Invariant: a signing key is created, loaded and kept only in a directory
+// that belongs to the effective user and that group and others cannot write.
+// Anyone who can write the directory can remove the key, and with it the
+// identity of every later receipt, or put a key of their own in its place:
+// the mode of the key file protects against neither. The check runs on every
+// load as well as on creation, as the one of a trust directory runs on every
+// read.
+//
+// The error matches fs.ErrNotExist when the directory is not there.
+func checkKeyDir(dir string) error {
+	if !privateKeysSupported {
+		return errors.New("signing keys are only handled on Unix systems")
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("key directory: %w", err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("key directory %s is not a directory", dir)
+	}
+	if uid, ok := ownerUID(fi); !ok || uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("key directory %s belongs to uid %d, not to the user who runs this (uid %d)", dir, uid, os.Geteuid())
+	}
+	if perm := fi.Mode().Perm(); perm&0o022 != 0 {
+		return fmt.Errorf("key directory %s has mode %04o: group or others can write to it (chmod 700)", dir, perm)
+	}
+	return nil
+}
+
 // createKeyAt creates a signing key at path unless one is there.
 func createKeyAt(path string) (ed25519.PrivateKey, bool, error) {
 	if !privateKeysSupported {
@@ -373,17 +408,9 @@ func createKeyAt(path string) (ed25519.PrivateKey, bool, error) {
 		return nil, false, fmt.Errorf("create key directory: %w", err)
 	}
 	// Invariant: a key is created only in a directory that belongs to the
-	// effective user and that nobody else can write. Elsewhere another user
-	// could remove the key, and with it the identity of every later receipt.
-	fi, err := os.Stat(dir)
-	if err != nil {
-		return nil, false, fmt.Errorf("key directory: %w", err)
-	}
-	if uid, ok := ownerUID(fi); !ok || uid != uint32(os.Geteuid()) {
-		return nil, false, fmt.Errorf("key directory %s belongs to uid %d, not to the user who runs this (uid %d)", dir, uid, os.Geteuid())
-	}
-	if perm := fi.Mode().Perm(); perm&0o022 != 0 {
-		return nil, false, fmt.Errorf("key directory %s has mode %04o: group or others can write to it (chmod 700)", dir, perm)
+	// effective user and that nobody else can write (see checkKeyDir).
+	if err := checkKeyDir(dir); err != nil {
+		return nil, false, err
 	}
 	if key, err := LoadKey(path); err == nil {
 		return key, false, nil
@@ -467,9 +494,18 @@ func LoadOrCreateKey(path string) (ed25519.PrivateKey, error) {
 
 func loadOrCreateKey(path string, log *slog.Logger) (ed25519.PrivateKey, error) {
 	sibling := path + ".pub"
+	// A directory that is not there yet is made, and checked, by createKeyAt;
+	// any other fault of it ends the call here.
+	if err := checkKeyDir(filepath.Dir(path)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
 	key, err := LoadKey(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		if public := publicKeysIn(path); len(public) > 0 {
+		public, perr := publicKeysIn(path)
+		if perr != nil {
+			return nil, perr
+		}
+		if len(public) > 0 {
 			// A creator links the signing key before it writes any public
 			// key, so one that is still missing now was not being created.
 			if key, err = LoadKey(path); errors.Is(err, fs.ErrNotExist) {
@@ -494,16 +530,29 @@ func loadOrCreateKey(path string, log *slog.Logger) (ed25519.PrivateKey, error) 
 
 // publicKeysIn lists the public key files that belong with the signing key
 // at path: its sibling and the files of the pub directory.
-func publicKeysIn(path string) []string {
+//
+// Invariant: only a public key that is certainly not there counts as none.
+// A sibling or a pub directory that cannot be examined (a mode that forbids
+// it, a file where the directory should be) is an error that names it,
+// because "no public key" is what lets the caller create a new signing key,
+// and a key must not be replaced because a look failed.
+func publicKeysIn(path string) ([]string, error) {
 	var found []string
-	if _, err := os.Lstat(path + ".pub"); err == nil {
-		found = append(found, path+".pub")
+	sibling := path + ".pub"
+	if _, err := os.Lstat(sibling); err == nil {
+		found = append(found, sibling)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("cannot tell whether a public key exists at %s, so no signing key is created: %w", sibling, err)
 	}
-	entries, _ := os.ReadDir(filepath.Join(filepath.Dir(path), publicDir))
+	pubDir := filepath.Join(filepath.Dir(path), publicDir)
+	entries, err := os.ReadDir(pubDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("cannot tell which public keys %s holds, so no signing key is created: %w", pubDir, err)
+	}
 	for _, e := range entries {
 		if strings.HasSuffix(e.Name(), ".pem") {
-			found = append(found, filepath.Join(filepath.Dir(path), publicDir, e.Name()))
+			found = append(found, filepath.Join(pubDir, e.Name()))
 		}
 	}
-	return found
+	return found, nil
 }
