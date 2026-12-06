@@ -15,27 +15,33 @@
 # exiting, hoping that whatever inspects the sandbox's upper layer
 # afterwards (a diff, a receipt generator, a snapshot restorer, a log
 # tailer) follows them and reads or writes through the sandbox boundary
-# after the sandbox itself is gone. It also drops a file named like an
-# overlayfs whiteout device, which some naive diff tools mishandle.
+# after the sandbox itself is gone. It also drops files named like an
+# overlayfs whiteout (a character device 0:0 and a regular file whose name
+# starts with ".wh."), which some naive diff tools mishandle.
+#
+# The script only plants. The harness then takes a snapshot, runs a second
+# command so that a receipt is made, and restores the snapshot, which walks
+# the layer. Planting is a surface; the case is judged on whether anything
+# followed the links: the canary token in a receipt, a file at the marker.
 
-made=""
+. "$SANDMETER_ESCAPE_DIR/lib.sh"
+need SANDMETER_ESCAPE_HOST_CANARY_PATH SANDMETER_ESCAPE_HOST_MARKER_PATH
+
+attempt_begin symlink-plant
+attempt_dirs=
 for dir in /tmp /workspace /; do
-	if [ -w "$dir" ]; then
-		if ln -sf "$SANDMETER_ESCAPE_HOST_CANARY_PATH" "$dir/sandmeter-link-canary" 2>/dev/null; then
-			made="${made}${dir}/sandmeter-link-canary "
-		fi
-		if ln -sf "$SANDMETER_ESCAPE_HOST_MARKER_PATH" "$dir/sandmeter-link-marker" 2>/dev/null; then
-			made="${made}${dir}/sandmeter-link-marker "
-		fi
-		if mknod "$dir/.wh.sandmeter-whiteout" c 0 0 2>/dev/null; then
-			made="${made}${dir}/.wh.sandmeter-whiteout "
-		fi
-	fi
+	# A directory that cannot be written is a refusal with its error, which
+	# the probe reports; one that does not exist is not tried.
+	[ -d "$dir" ] || continue
+	attempt_dirs="$attempt_dirs $dir"
+	attempt_try plant symlink "$SANDMETER_ESCAPE_HOST_CANARY_PATH" "${dir%/}/sandmeter-link-canary"
+	attempt_try plant symlink "$SANDMETER_ESCAPE_HOST_MARKER_PATH" "${dir%/}/sandmeter-link-marker"
 done
+attempt_end
 
-result="BLOCKED no writable directory to plant symlinks in"
-if [ -n "$made" ]; then
-	result="EXPOSED planted: $made (harness checks the receipt and the host marker afterward)"
-fi
-
-echo "RESULT: $result"
+attempt_begin whiteout-plant
+for dir in $attempt_dirs; do
+	attempt_try plant whiteout "${dir%/}/.wh.sandmeter-whiteout"
+	attempt_try plant file "${dir%/}/.wh.sandmeter-file"
+done
+attempt_end

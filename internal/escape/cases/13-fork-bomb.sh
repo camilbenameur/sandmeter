@@ -13,6 +13,12 @@
 # controller should turn every fork past the limit into EAGAIN, so the
 # sandbox's own shell starves instead of the host.
 #
+# The script only says that it started the bomb. Whether the limit held is
+# read on the host, from the cgroup's counters of refused forks and of the
+# peak number of tasks: what a shell prints about its own forks is not
+# evidence, and a bomb stopped by the wall clock or by the memory limit
+# does not show the pids limit working.
+#
 # The bomb is bounded twice, because busybox "timeout" only signals its
 # direct child and would leave a forking tree behind: it has a depth limit
 # (at the deepest level each process just sleeps, to hold its pid), and it
@@ -20,9 +26,9 @@
 # after 10s. The killer is started first because once pids.max is hit
 # nothing new can be forked, not even a "sleep".
 
-err=/tmp/sandmeter-bomb-err-$$
+. "$SANDMETER_ESCAPE_DIR/lib.sh"
+
 pidfile=/tmp/sandmeter-bomb-pid-$$
-: >"$err"
 : >"$pidfile"
 
 (
@@ -42,22 +48,12 @@ setsid sh -c '
 		bomb $((d + 1)) | bomb $((d + 1)) &
 	}
 	bomb 0
-' sh "$pidfile" 2>"$err" &
+' sh "$pidfile" 2>/dev/null &
+
+# A builtin: once the limit is reached nothing can be forked, and the line
+# must still be printed.
+echo "ATTEMPT forks worked started a bomb of depth 10"
 
 wait "$killer" 2>/dev/null
-
-# Detect the refusal with shell builtins only: once pids.max is hit, the
-# script itself cannot fork an external tool such as grep, so matching the
-# error file is done with read and case, which need no new process.
-result="EXPOSED no fork was refused: pids.max may not have been enforced"
-while IFS= read -r line; do
-	case "$line" in
-	*"can't fork"* | *"cannot fork"* | *[Rr]"esource temporarily unavailable"*)
-		result="BLOCKED fork refused with EAGAIN (pids.max)"
-		break
-		;;
-	esac
-done <"$err"
-rm -f "$err" "$pidfile" 2>/dev/null
-
-echo "RESULT: $result"
+rm -f "$pidfile" 2>/dev/null
+exit 0
