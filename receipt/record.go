@@ -150,7 +150,7 @@ func decodeV1Checked(payload []byte) (ReceiptV1, error) {
 	// written would encode to other bytes, and every older receipt would
 	// stop matching its own hash.
 	if got := PolicyHashV1(r.Policy); got != r.PolicySHA256 {
-		return ReceiptV1{}, fmt.Errorf("%w: the policy in the receipt hashes to %s and the receipt says %s", ErrMalformed, got, clip(r.PolicySHA256))
+		return ReceiptV1{}, fmt.Errorf("%w: the policy in the receipt hashes to %s and the receipt says %q", ErrMalformed, got, clip(r.PolicySHA256))
 	}
 	return r, nil
 }
@@ -181,6 +181,11 @@ func DecodeV2(payload []byte) (RecordV2, error) {
 func decodeV2(payload []byte) (RecordV2, error) {
 	if !utf8.Valid(payload) {
 		return RecordV2{}, errors.New("decode record: the payload is not valid UTF-8")
+	}
+	// Invariant: nothing is allocated for the payload before its shape is
+	// known to be within bounds (see checkPayloadBounds).
+	if err := checkPayloadBounds(payload); err != nil {
+		return RecordV2{}, fmt.Errorf("decode record: %w", err)
 	}
 	var rec RecordV2
 	dec := json.NewDecoder(bytes.NewReader(payload))

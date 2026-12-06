@@ -205,6 +205,11 @@ type schemaHeader struct {
 // decoder of that schema then reads the whole payload again and applies its
 // own strictness.
 func schemaOf(payload []byte) (string, error) {
+	// Invariant: the bounds on the shape of a payload are checked before any
+	// reader of either schema decodes it (see checkPayloadBounds).
+	if err := checkPayloadBounds(payload); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrMalformed, err)
+	}
 	var head schemaHeader
 	if err := json.NewDecoder(bytes.NewReader(payload)).Decode(&head); err != nil {
 		return "", fmt.Errorf("%w: decode receipt: %w", ErrMalformed, err)

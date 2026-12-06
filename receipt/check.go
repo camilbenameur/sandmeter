@@ -315,7 +315,7 @@ func checkCommand(c *CommandV2) error {
 	}
 	sum := sha256.Sum256(c.Policy)
 	if got := hex.EncodeToString(sum[:]); got != c.PolicySHA256 {
-		return at(bad("the policy in the record hashes to %s and the record says %s", got, clip(c.PolicySHA256)), "policy_sha256")
+		return at(bad("the policy in the record hashes to %s and the record says %q", got, clip(c.PolicySHA256)), "policy_sha256")
 	}
 	if err := checkDigest(c.CeilingSHA256, true); err != nil {
 		return at(err, "ceiling_sha256")
