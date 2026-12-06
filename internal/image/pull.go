@@ -84,7 +84,7 @@ func (s *Store) Pull(ctx context.Context, ref string) (Image, error) {
 	img, err := p.run(ctx)
 	if err != nil {
 		f.Kill()
-		if werr := f.Wait(); werr != nil && !errors.Is(err, ErrDenied) {
+		if werr := f.Wait(); werr != nil {
 			err = fmt.Errorf("%w (%v)", err, werr)
 		}
 		return Image{}, err
@@ -352,6 +352,17 @@ func (p *pull) layer(ctx context.Context, i int, hexID, dir string, budget int64
 		return LayerStats{}, false, fmt.Errorf("create the temporary layer: %w", err)
 	}
 	defer removeTree(tmp)
+	// The top of the layer is a directory of the sandbox like the ones that
+	// extraction creates for the archive: root of the sandbox, mode 0755,
+	// unless the archive has an entry for it, which has the last word.
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		return LayerStats{}, false, fmt.Errorf("set the mode of the layer: %w", err)
+	}
+	if os.Geteuid() == 0 {
+		if err := os.Lchown(tmp, int(p.s.IDShift), int(p.s.IDShift)); err != nil {
+			return LayerStats{}, false, fmt.Errorf("give the layer to the sandbox's root: %w", err)
+		}
+	}
 
 	stats, err := p.fetchLayer(ctx, i, hexID, tmp, min(budget, p.lim.MaxLayerBytes))
 	if err != nil {
@@ -463,16 +474,6 @@ func (l *layerStream) Read(b []byte) (int, error) {
 // The marker lives next to the layer, not in it, because the layer is an
 // overlay lower dir and must hold only image content.
 func (p *pull) install(tmp, final string, stats untar.Stats) error {
-	// The top of the layer is a directory of the sandbox like the ones that
-	// extraction creates for the archive: root of the sandbox, mode 0755.
-	if err := os.Chmod(tmp, 0o755); err != nil {
-		return fmt.Errorf("set the mode of the layer: %w", err)
-	}
-	if os.Geteuid() == 0 {
-		if err := os.Lchown(tmp, int(p.s.IDShift), int(p.s.IDShift)); err != nil {
-			return fmt.Errorf("give the layer to the sandbox's root: %w", err)
-		}
-	}
 	// What is left of a failed install, or a layer built another way.
 	if err := os.Remove(final + ".complete"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("clear a stale marker: %w", err)

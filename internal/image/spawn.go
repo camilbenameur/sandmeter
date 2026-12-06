@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -64,6 +65,7 @@ type execFetcher struct {
 	out    *os.File
 	stderr *tail
 	once   sync.Once
+	killed atomic.Bool
 	done   chan struct{}
 	err    error
 }
@@ -133,6 +135,7 @@ func (f *execFetcher) Control() io.WriteCloser { return f.ctl }
 func (f *execFetcher) Output() io.Reader       { return f.out }
 
 func (f *execFetcher) Kill() {
+	f.killed.Store(true)
 	if f.cmd.Process != nil {
 		_ = f.cmd.Process.Kill()
 	}
@@ -147,6 +150,14 @@ func (f *execFetcher) Wait() error {
 		err := f.cmd.Wait()
 		close(f.done)
 		f.out.Close()
+		// A fetcher that Kill ended did not fail by itself: the reason the
+		// caller killed it is the one to report.
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && f.killed.Load() {
+			if ws, ok := exit.Sys().(syscall.WaitStatus); ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL {
+				err = nil
+			}
+		}
 		if err != nil {
 			f.err = fmt.Errorf("the image fetcher ended: %w%s", err, f.stderr.text())
 		}

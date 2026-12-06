@@ -36,6 +36,14 @@
 // under another base without reading every inode, and one that a running
 // sandbox has mounted must never change under it. A store used with a new
 // base simply pulls once more.
+//
+// A test of another package that needs an image in a store, without a
+// registry, writes these by hand (TestAStoreLaidOutByHandLoads is the
+// working recipe): "images 1" in the format file; the layer directory and
+// next to it its marker, {"format":1,"id_base":0,"id_range":65536,
+// "overlay_whiteouts":true}; the image file, {"digest":"sha256:<manifest>",
+// "diff_ids":["sha256:<layer>"],"platform":"linux/<arch>","config":{...}};
+// and refs.json, {"<canonical reference>":"sha256:<manifest>"}.
 package image
 
 import (

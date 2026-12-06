@@ -35,10 +35,6 @@ func fileE(name, body string, mode int64) ent {
 	return ent{hdr: tar.Header{Typeflag: tar.TypeReg, Name: name, Mode: mode, Size: int64(len(body))}, body: body}
 }
 
-func dirE(name string, mode int64) ent {
-	return ent{hdr: tar.Header{Typeflag: tar.TypeDir, Name: name, Mode: mode}}
-}
-
 func buildTar(t testing.TB, ents ...ent) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -174,12 +170,6 @@ func (tr *testRegistry) blobCount(hex string) int {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	return tr.blobs["sha256:"+hex]
-}
-
-func (tr *testRegistry) requests() int {
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
-	return tr.reqs
 }
 
 // totalBlobs returns the number of blob downloads of any kind.

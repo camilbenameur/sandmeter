@@ -191,16 +191,16 @@ func twoLayers(t testing.TB) [][]byte {
 
 const pullRef = "registry.example/test/img:v1"
 
-func pullWith(t *testing.T, ref string, sc *scripted) (Image, error, *Store) {
+func pullWith(t *testing.T, ref string, sc *scripted) (Image, *Store, error) {
 	t.Helper()
 	s := &Store{Root: t.TempDir() + "/store", Spawner: sc}
 	img, err := s.Pull(context.Background(), ref)
-	return img, err, s
+	return img, s, err
 }
 
 func TestAWellBehavedFetcherPulls(t *testing.T) {
 	d := craft(t, twoLayers(t), nil)
-	img, err, s := pullWith(t, pullRef, &scripted{d: d, run: serveAll})
+	img, s, err := pullWith(t, pullRef, &scripted{d: d, run: serveAll})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +396,7 @@ func TestWhatTheFetcherSendsIsNotBelieved(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			img, err, s := pullWith(t, tc.ref, tc.sc)
+			img, s, err := pullWith(t, tc.ref, tc.sc)
 			if tc.want == "" {
 				if err != nil {
 					t.Fatalf("Pull = %v", err)
@@ -421,7 +421,7 @@ func TestAFailedPullKillsTheFetcher(t *testing.T) {
 	sc := &scripted{d: d, run: func(d docs, cmds *bufio.Reader, out io.Writer) error {
 		return writeFrame(out, frameError, []byte("no"))
 	}}
-	if _, err, _ := pullWith(t, pullRef, sc); err == nil {
+	if _, _, err := pullWith(t, pullRef, sc); err == nil {
 		t.Fatal("Pull succeeded")
 	}
 	if sc.killed == 0 {

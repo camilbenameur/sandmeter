@@ -135,27 +135,34 @@ func parsePattern(text string) (pattern, error) {
 
 // glob reports whether s matches pattern, in which a star stands for any
 // run of characters, empty included.
+//
+// It is the two-pointer algorithm that remembers only the last star, so the
+// time is at most the product of the two lengths whatever the number of
+// stars: the text is chosen by a member and the pattern by the operator, and
+// neither may make the other expensive.
 func glob(pattern, s string) bool {
-	for {
-		star := strings.IndexByte(pattern, '*')
-		if star < 0 {
-			return pattern == s
-		}
-		if !strings.HasPrefix(s, pattern[:star]) {
+	p, i := 0, 0
+	star, mark := -1, 0
+	for i < len(s) {
+		switch {
+		case p < len(pattern) && pattern[p] == '*':
+			star, mark = p, i
+			p++
+		case p < len(pattern) && pattern[p] == s[i]:
+			p++
+			i++
+		case star >= 0:
+			// Let the last star take one more character.
+			mark++
+			p, i = star+1, mark
+		default:
 			return false
 		}
-		pattern, s = pattern[star+1:], s[star:]
-		if pattern == "" {
-			return true
-		}
-		// Try every place the rest of the pattern could start.
-		for i := 0; i <= len(s); i++ {
-			if glob(pattern, s[i:]) {
-				return true
-			}
-		}
-		return false
 	}
+	for p < len(pattern) && pattern[p] == '*' {
+		p++
+	}
+	return p == len(pattern)
 }
 
 func (p pattern) matches(r Reference) bool {

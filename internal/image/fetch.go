@@ -382,6 +382,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	b := &body{rc: resp.Body, cancel: cancel, idle: t.idle, limit: limit, capped: limit > 0}
 	b.timer = time.AfterFunc(t.idle, b.timeout)
+	b.timer.Stop()
 	resp.Body = b
 	return resp, nil
 }
@@ -408,9 +409,13 @@ func (b *body) Read(p []byte) (int, error) {
 		// One byte more than the limit is enough to tell that it was passed.
 		p = p[:b.limit-b.read+1]
 	}
-	n, err := b.rc.Read(p)
-	b.read += int64(n)
+	// The timer runs while the registry is waited for, and not while the
+	// reader of the body is busy elsewhere: a parent that is slow to take
+	// what the fetcher passes on must not make the registry look idle.
 	b.timer.Reset(b.idle)
+	n, err := b.rc.Read(p)
+	b.timer.Stop()
+	b.read += int64(n)
 	if b.capped && b.read > b.limit {
 		return n, fmt.Errorf("the body is longer than the %d bytes allowed", b.limit)
 	}
