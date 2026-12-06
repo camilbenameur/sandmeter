@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -489,33 +490,41 @@ func TestRemove(t *testing.T) {
 }
 
 // TestRemoveThatWasInterruptedIsFinishedWithoutAReport: an owner that began
-// to remove its session and did not finish has released it. Whoever finds
-// what is left removes it, even where orphans are kept, and tells nobody
-// that a session was lost.
+// to remove its session and was cut short once the content was gone has
+// released it. Whoever finds what is left removes it, even where orphans are
+// kept, and tells nobody that a session was lost.
 func TestRemoveThatWasInterruptedIsFinishedWithoutAReport(t *testing.T) {
 	r := openRegistry(t)
 	s := newSession(t, r, 1000)
 	fill(t, s.Dir())
 
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := s.Remove(cancelled); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Remove with a cancelled context: %v", err)
+	// The context ends between two of the registry's own files, as the death
+	// of the process would.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var order []string
+	r.beforeOwnFile = func(name string) {
+		order = append(order, name)
+		if name == sessionLockFile {
+			cancel()
+		}
 	}
-	if _, err := os.Stat(filepath.Join(s.Dir(), "rw")); err != nil {
-		t.Fatalf("the test needs a removal that did not finish: %v", err)
+	if err := s.Remove(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Remove with a context that ends half-way: %v", err)
 	}
-	// Still the owner's: a sweep leaves it alone.
+	r.beforeOwnFile = nil
+	if exists(filepath.Join(s.Dir(), "rw")) || !exists(filepath.Join(s.Dir(), stampFile)) {
+		t.Fatalf("the test needs a removal that stopped after the content and the lock file and before the stamp: %v", dirNames(t, s.Dir()))
+	}
+	if want := []string{busyFile, ownerFile, sessionLockFile}; !slices.Equal(order, want) {
+		t.Errorf("the registry's files were taken in the order %v, want %v, the stamp last of all", order, want)
+	}
 	reported := 0
 	opts := SweepOptions{RemoveOlderThan: -1, OnOrphan: func(Orphan) error { reported++; return nil }}
-	rep, err := r.Sweep(context.Background(), opts)
-	if err != nil || len(rep.Entries) != 1 || rep.Entries[0].Kind != EntryLive {
-		t.Fatalf("sweep while the owner lives: %+v, %v", rep.Entries, err)
-	}
 
 	// The owner dies.
 	s.Close()
-	rep, err = r.Sweep(context.Background(), opts)
+	rep, err := r.Sweep(context.Background(), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -527,6 +536,65 @@ func TestRemoveThatWasInterruptedIsFinishedWithoutAReport(t *testing.T) {
 	}
 	if _, err := os.Lstat(s.Dir()); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the directory is still there: %v", err)
+	}
+}
+
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		out = append(out, e.Name())
+	}
+	return out
+}
+
+// TestAFailedRemoveTakesBackTheReleaseMark: an owner whose removal failed
+// and who carries on is still an owner, and a command may be running. If it
+// then dies, the sweep reports it: the removal that failed released nothing.
+func TestAFailedRemoveTakesBackTheReleaseMark(t *testing.T) {
+	r := openRegistry(t)
+	s := newSession(t, r, 1000)
+	fill(t, s.Dir())
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.Remove(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Remove with a cancelled context: %v", err)
+	}
+	if !exists(filepath.Join(s.Dir(), "rw")) {
+		t.Fatal("the test needs a removal that did not get to the content")
+	}
+	if exists(filepath.Join(s.Dir(), stampFile)) {
+		t.Fatal("the session is still marked as released after a removal that failed before it removed anything")
+	}
+
+	s.Close()
+	reported := 0
+	rep, err := r.Sweep(context.Background(), SweepOptions{RemoveOlderThan: -1, OnOrphan: func(Orphan) error { reported++; return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reported != 1 || len(rep.Entries) != 1 || rep.Entries[0].Removed || !rep.Entries[0].Reported {
+		t.Errorf("after the owner died: reported %d times, entries %+v; want one report and the directory kept", reported, rep.Entries)
+	}
+}
+
+// TestRemoveDoesNotNeedTheMarkToBeWritten: on a full filesystem the mark
+// cannot be written, and the removal that frees the space must go on.
+func TestRemoveDoesNotNeedTheMarkToBeWritten(t *testing.T) {
+	r := openRegistry(t)
+	r.writeAtomic = func(*os.File, string, []byte, os.FileMode) error { return unix.ENOSPC }
+	s := newSession(t, r, 1000)
+	fill(t, s.Dir())
+	if err := s.Remove(context.Background()); err != nil {
+		t.Fatalf("Remove when the mark cannot be written: %v", err)
+	}
+	if exists(s.Dir()) {
+		t.Error("the directory is still there")
 	}
 }
 

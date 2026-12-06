@@ -46,12 +46,15 @@ type Registry struct {
 	// the descriptor.
 	dir *os.File
 	log *slog.Logger
-	// statfs and now are replaced by the tests, and afterMkdir is set by
-	// them: Create calls it when the directory of a new session exists and
-	// its lock is not held yet.
-	statfs     func(path string, st *unix.Statfs_t) error
-	now        func() time.Time
-	afterMkdir func()
+	// statfs, now and writeAtomic are replaced by the tests, and the hooks
+	// are set by them: Create calls afterMkdir when the directory of a new
+	// session exists and its lock is not held yet, and removeSession calls
+	// beforeOwnFile before it removes each of the registry's own files.
+	statfs        func(path string, st *unix.Statfs_t) error
+	now           func() time.Time
+	writeAtomic   func(dir *os.File, name string, data []byte, perm os.FileMode) error
+	afterMkdir    func()
+	beforeOwnFile func(name string)
 }
 
 // Options are the options of Open.
@@ -87,7 +90,7 @@ func Open(root string, opts Options) (*Registry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open the state directory %s: %w", strconv.Quote(root), err)
 	}
-	r := &Registry{root: root, dir: os.NewFile(uintptr(fd), root), log: opts.Logger, statfs: unix.Statfs, now: time.Now}
+	r := &Registry{root: root, dir: os.NewFile(uintptr(fd), root), log: opts.Logger, statfs: unix.Statfs, now: time.Now, writeAtomic: fsx.WriteFileAtomic}
 	if r.log == nil {
 		r.log = slog.Default()
 	}
@@ -213,6 +216,12 @@ type CreateOptions struct {
 	// above it stays closed, so the group gets in only where every directory
 	// on the way allows it: the caller walks the path and says so. Nil keeps
 	// the directory root's alone.
+	//
+	// Use it only with a group that belongs to this one sandbox and to no
+	// other. Sandboxes share the group of the common id base, and with it a
+	// session that learns the identifier of another one can enter that
+	// session's directory: the directory above is then the only barrier, and
+	// it must stay 0700 root. The default layout never needs this option.
 	TraverseGID *uint32
 }
 
@@ -317,13 +326,24 @@ func (s *Session) Close() error {
 
 // Remove deletes the session: everything in its directory, whatever a
 // sandbox made of it, then the directory, then the lock is released. It
-// first marks the session as released by its owner, so that if the removal
-// is interrupted, by ctx or by the death of this process, a sweep finishes
-// it without reporting an orphan to anybody.
+// first marks the session as released by its owner, so that if this process
+// dies half-way through the removal a sweep finishes it without reporting an
+// orphan to anybody.
+//
+// The mark is a courtesy and never stands in the way: it is a new file, and
+// on a filesystem that a sandbox filled, of blocks or of inodes, writing it
+// fails, while the removal that frees the space needs no new inode. When it
+// cannot be written Remove logs that and removes all the same; if the
+// process then dies half-way, the session is reported as an orphan, which
+// is harmless.
 //
 // When Remove fails the session is still locked, and Remove can be called
-// again. Nothing may be mounted inside the directory: the removal does not
-// cross onto another filesystem and reports the mount point instead.
+// again. The mark is taken back first, unless the content is gone and the
+// removal got to the registry's own files: the owner that carries on after
+// a failed Remove, and then dies, is an owner whose commands may have been
+// in flight, and the sweep must report it. Nothing may be mounted inside the
+// directory: the removal does not cross onto another filesystem and reports
+// the mount point instead.
 func (s *Session) Remove(ctx context.Context) error {
 	d, err := os.Open(s.dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -332,42 +352,54 @@ func (s *Session) Remove(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("remove session %s: %w", s.id, err)
 	}
+	defer d.Close()
+	stamped := false
 	b, err := json.Marshal(stamp{At: s.r.now().UTC(), Released: true})
 	if err == nil {
-		err = fsx.WriteFileAtomic(d, stampFile, append(b, '\n'), layout.FileMode)
+		err = s.r.writeAtomic(d, stampFile, append(b, '\n'), layout.FileMode)
 	}
-	d.Close()
 	if err != nil {
-		return fmt.Errorf("remove session %s: %w", s.id, err)
+		s.r.log.Warn("the session could not be marked as released before its removal; it is removed all the same", "session", s.id.String(), "err", err)
+	} else {
+		stamped = true
 	}
-	if err := s.r.removeSession(ctx, s.id); err != nil {
+	ownStarted, err := s.r.removeSession(ctx, s.id)
+	if err != nil {
+		if stamped && !ownStarted {
+			if uerr := unix.Unlinkat(int(d.Fd()), stampFile, 0); uerr != nil && !errors.Is(uerr, unix.ENOENT) {
+				err = errors.Join(err, fmt.Errorf("take back the release mark of session %s: %w", s.id, uerr))
+			}
+		}
 		return err
 	}
 	return s.Close()
 }
 
 // removeSession removes the directory of a session whose lock the caller
-// holds.
+// holds. ownStarted says that it got as far as the registry's own files,
+// which is when the session no longer looks like one that a command may be
+// running in.
 //
 // The content that is not the registry's goes first, and may take long.
 // The registry's own files and the directory itself go last, under the
 // registry lock: once the lock file is gone the directory looks like one
-// nobody owns, and the sweep must not see it then.
-func (r *Registry) removeSession(ctx context.Context, id ids.ID) error {
+// nobody owns, and the sweep must not see it then. They go in the order of
+// ownFiles, the stamp last, and ctx is looked at before each.
+func (r *Registry) removeSession(ctx context.Context, id ids.ID) (ownStarted bool, err error) {
 	name := id.String()
 	fail := func(err error) error { return fmt.Errorf("remove session %s: %w", name, err) }
 	fd, err := unix.Openat(int(r.dir.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if errors.Is(err, unix.ENOENT) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return fail(err)
+		return false, fail(err)
 	}
 	d := os.NewFile(uintptr(fd), filepath.Join(r.root, name))
 	defer d.Close()
 	for {
 		if err := ctx.Err(); err != nil {
-			return fail(err)
+			return false, fail(err)
 		}
 		names, rerr := d.Readdirnames(256)
 		for _, n := range names {
@@ -375,31 +407,38 @@ func (r *Registry) removeSession(ctx context.Context, id ids.ID) error {
 				continue
 			}
 			if err := fsx.RemoveTree(ctx, d, n); err != nil {
-				return fail(err)
+				return false, fail(err)
 			}
 		}
 		if errors.Is(rerr, io.EOF) || (rerr == nil && len(names) == 0) {
 			break
 		}
 		if rerr != nil {
-			return fail(rerr)
+			return false, fail(rerr)
 		}
 	}
 	unlock, err := r.lockRegistry(unix.LOCK_SH)
 	if err != nil {
-		return fail(err)
+		return false, fail(err)
 	}
 	defer unlock()
+	ownStarted = true
 	for _, n := range ownFiles {
+		if err := ctx.Err(); err != nil {
+			return ownStarted, fail(err)
+		}
+		if r.beforeOwnFile != nil {
+			r.beforeOwnFile(n)
+		}
 		if err := fsx.RemoveTree(ctx, d, n); err != nil {
-			return fail(err)
+			return ownStarted, fail(err)
 		}
 	}
 	// Whatever appeared meanwhile goes with the directory.
 	if err := fsx.RemoveTree(ctx, r.dir, name); err != nil {
-		return fail(err)
+		return ownStarted, fail(err)
 	}
-	return nil
+	return ownStarted, nil
 }
 
 func isOwnFile(name string) bool {

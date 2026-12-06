@@ -14,7 +14,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/camilbenameur/sandmeter/internal/fsx"
 	"github.com/camilbenameur/sandmeter/internal/ids"
 	"github.com/camilbenameur/sandmeter/internal/layout"
 )
@@ -44,13 +43,17 @@ type SweepOptions struct {
 	// Cgroups reclaims the cgroups of an orphan. Nil reclaims none: the
 	// caller then knows that no process of a dead owner can be left.
 	Cgroups Reclaimer
-	// OnOrphan is called once for each orphan, after its cgroups were
-	// reclaimed and before its directory is removed: it is where the engine
-	// signs the record of a command that was interrupted. When it returns an
-	// error the directory is kept as it is and the next sweep calls it
-	// again. Once it has returned nil for a session it is not called for
-	// that session again, by this sweep or a later one. Nil means that
-	// nobody needs to be told.
+	// OnOrphan is called for each orphan, after its cgroups were reclaimed
+	// and before its directory is removed: it is where the engine signs the
+	// record of a command that was interrupted. When it returns an error the
+	// directory is kept as it is and the next sweep calls it again.
+	//
+	// It is called at least once, and it must be idempotent: the sweep marks
+	// the session as reported only after OnOrphan returned nil, so a crash
+	// between the two, or a mark that could not be written because the
+	// filesystem is full, makes the next sweep call it again for the same
+	// session. It must therefore not sign a second record for an
+	// identifier it signed one for. Nil means that nobody needs to be told.
 	OnOrphan func(Orphan) error
 	// RemoveOlderThan is how long the directory of an orphan is kept after
 	// it was reported: zero removes it at once, a negative value never. A
@@ -120,10 +123,20 @@ type candidate struct {
 // orphan, and for each, in this order:
 //
 //  1. its cgroups are reclaimed through opts.Cgroups, which ends whatever
-//     process is left in them. If that fails nothing else is done for it;
-//  2. opts.OnOrphan is called, unless it already succeeded for this session;
+//     process is left in them, in the group of the session itself and in
+//     that of the worker that made it. If that fails nothing else is done
+//     for it;
+//  2. opts.OnOrphan is called, unless a stamp says that it succeeded for
+//     this session;
 //  3. the directory is stamped with the time, and removed once the stamp is
 //     older than opts.RemoveOlderThan.
+//
+// The processes of a session are ended by step 1, whether or not the group
+// of its worker has been reclaimed (cgroup.Parent.ReclaimGroups): the order
+// of the two does not matter for the sweep. A stamp that cannot be written,
+// which is what a full filesystem does, does not keep a directory from being
+// removed when it is to be removed at once, since the stamp's only use is to
+// remember the report for later.
 //
 // Invariant: the sweep acts only on a directory that is named after an
 // identifier and whose lock it holds. It ends processes through cgroups and
@@ -293,11 +306,17 @@ func (r *Registry) reclaim(ctx context.Context, opts SweepOptions, c candidate) 
 		}
 		// Written, and synced, before anything is removed: a removal that
 		// stops half-way must not make a later sweep report the session
-		// again.
+		// again. When it cannot be written (a full filesystem, which the
+		// removal is what frees) and the directory is to go at once, it is
+		// not needed.
 		st = stamp{At: r.now().UTC()}
 		if err := r.writeStamp(dir, st); err != nil {
-			e.Kept = "it could not be stamped"
-			return err
+			if keep := r.retention(opts, st, true); keep != "" {
+				e.Reported, e.OrphanedAt = true, st.At
+				e.Kept = "it could not be stamped"
+				return err
+			}
+			r.log.Warn("sweep: the stamp of an orphan could not be written; its directory is removed all the same", "session", e.Name, "err", err)
 		}
 		stamped = true
 		e.Reported, e.OrphanedAt = true, st.At
@@ -307,7 +326,7 @@ func (r *Registry) reclaim(ctx context.Context, opts SweepOptions, c candidate) 
 		e.Kept = keep
 		return nil
 	}
-	if err := r.removeSession(ctx, e.ID); err != nil {
+	if _, err := r.removeSession(ctx, e.ID); err != nil {
 		e.Kept = "its directory could not be removed"
 		return err
 	}
@@ -344,5 +363,5 @@ func (r *Registry) writeStamp(dir string, st stamp) error {
 		return err
 	}
 	defer d.Close()
-	return fsx.WriteFileAtomic(d, stampFile, append(b, '\n'), layout.FileMode)
+	return r.writeAtomic(d, stampFile, append(b, '\n'), layout.FileMode)
 }
