@@ -32,11 +32,17 @@
 //
 // Sweep acts on a directory only if its name is an identifier this code
 // could have generated and its lock could be taken. It ends processes
-// through the cgroup of that name, never by a recorded process id; it mounts
-// nothing and unmounts nothing, because a dead owner's mounts died with its
-// mount namespace; it removes trees through a walk that a hostile tree
-// cannot exhaust. Everything else in the state directory is listed and left
-// alone.
+// through the cgroup of that name, never by a recorded process id, in the
+// group of the session itself and in that of the worker that made it; it
+// mounts nothing and unmounts nothing, because a dead owner's mounts live in
+// its mount namespace, which nobody else can see and which goes with its last
+// process, the commands of the session that the sweep ends first; it removes
+// trees through a walk that a hostile tree cannot exhaust. Everything else in
+// the state directory is listed and left alone.
+//
+// A report that the engine owes (the record of a command that was cut short)
+// is made at least once: the stamp that says that it was made is written
+// after it, so the hook must be idempotent.
 //
 // # The private mount namespace
 //
@@ -44,5 +50,8 @@
 // makes it, never in the host's: nothing shows in the host's mount table,
 // no other user can walk into a sandbox's root, and a process that dies
 // leaves no mount behind. EnterPrivateMountNS puts a process there, and
-// InPrivateMountNS is what the code that mounts checks first.
+// InPrivateMountNS is what the code that mounts checks first. A namespace
+// of its own is not enough by itself: its mounts must also stop sharing their
+// events with the host's, which EnterPrivateMountNS does in a namespace it
+// made and in one it found, and which the layers check before they mount.
 package state

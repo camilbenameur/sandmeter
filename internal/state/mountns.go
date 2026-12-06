@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -41,16 +42,30 @@ func InPrivateMountNS() bool {
 // A program that will mount calls it first thing, before it has opened or
 // started anything.
 //
-// When the process is not root, or is already in another mount namespace
-// than process 1 (the service manager gave it one, or a caller did), it
-// does nothing and returns nil.
+// When the process is not root it does nothing and returns nil.
+//
+// When it is already in another mount namespace than process 1 (the service
+// manager gave it one, or a caller did) it makes every mount of the
+// namespace a slave of its peer group all the same, which is a no-op for a
+// namespace that was made so and the cut that was missing for one that was
+// made with CLONE_NEWNS alone: a namespace of its own is not yet a private
+// one, and the layers refuse to mount in one that is not.
 //
 // Otherwise it starts the same executable again, with the same arguments,
 // environment and standard streams, in a new mount namespace, waits for it,
 // and exits with its status: in that case it does not return. Until then it
 // passes SIGTERM and SIGHUP on to the new process; an interrupt from the
 // terminal reaches that process directly, and this one waits for it rather
-// than die of it. If this process is killed, the new one is killed too.
+// than die of it. If this process is killed, the new one is killed too. An
+// interrupt or a quit that is sent to this process alone, with kill, does not
+// reach the new one: they are the terminal's signals, which the terminal
+// sends to the whole group.
+//
+// The new process has another process id. A program that was started by
+// socket activation, with its sockets passed as descriptors and LISTEN_PID
+// naming it, cannot be started again in a new namespace: the sockets would
+// stay with a pid that no longer reads them. It gets an error that says to
+// give the service its mount namespace in the unit (PrivateMounts=yes).
 //
 // In the new process, EnterPrivateMountNS finds itself in the new namespace,
 // turns every mount into a slave of the host's (mounts made on the host
@@ -65,6 +80,7 @@ func EnterPrivateMountNS() error {
 		euid:      os.Geteuid,
 		private:   fsx.InPrivateMountNS,
 		getenv:    os.Getenv,
+		pid:       os.Getpid,
 		unsetenv:  os.Unsetenv,
 		makeSlave: func() error { return unix.Mount("", "/", "", unix.MS_REC|unix.MS_SLAVE, "") },
 		reexec:    reexecInNewMountNS,
@@ -78,6 +94,7 @@ type mountNSHost struct {
 	euid      func() int
 	private   func() (bool, error)
 	getenv    func(string) string
+	pid       func() int
 	unsetenv  func(string) error
 	makeSlave func() error
 	// reexec runs this program again in a new mount namespace, to its end,
@@ -111,7 +128,15 @@ func enterPrivateMountNS(h mountNSHost) error {
 		return nil
 	}
 	if private {
+		// Made by whoever started this process, and not necessarily made of
+		// slaves.
+		if err := h.makeSlave(); err != nil {
+			return fmt.Errorf("enter a private mount namespace: detach the mounts of this namespace from the host's: %w", err)
+		}
 		return nil
+	}
+	if lp := h.getenv("LISTEN_PID"); lp != "" && lp == strconv.Itoa(h.pid()) {
+		return errors.New("enter a private mount namespace: this process was started by socket activation (LISTEN_PID is its own process id) in the mount namespace of the host, and starting it again in a new namespace would change its process id and lose the sockets it was handed. Give the service its own mount namespace in its unit (PrivateMounts=yes), or start it without socket activation")
 	}
 	code, err := h.reexec()
 	if err != nil {

@@ -16,6 +16,8 @@ type nsHost struct {
 	private    bool
 	privateErr error
 	guard      string
+	pid        int
+	listenPID  string
 	slaveErr   error
 	reexecCode int
 	reexecErr  error
@@ -29,11 +31,15 @@ func (n *nsHost) host() mountNSHost {
 		euid:    func() int { return n.euid },
 		private: func() (bool, error) { n.calls = append(n.calls, "private"); return n.private, n.privateErr },
 		getenv: func(key string) string {
-			if key == guardEnv {
+			switch key {
+			case guardEnv:
 				return n.guard
+			case "LISTEN_PID":
+				return n.listenPID
 			}
 			return ""
 		},
+		pid:       func() int { return n.pid },
 		unsetenv:  func(key string) error { n.calls = append(n.calls, "unsetenv "+key); return nil },
 		makeSlave: func() error { n.calls = append(n.calls, "slave"); return n.slaveErr },
 		reexec:    func() (int, error) { n.calls = append(n.calls, "reexec"); return n.reexecCode, n.reexecErr },
@@ -52,8 +58,16 @@ func TestEnterPrivateMountNS(t *testing.T) {
 	}{
 		{name: "not root: nothing to do, and nothing is even looked at",
 			h: nsHost{euid: 1000}, wantExit: -1},
-		{name: "root, already in a namespace of its own: nothing to do",
-			h: nsHost{private: true}, wantCalls: "private", wantExit: -1},
+		{name: "root, already in a namespace of its own: cut the propagation, which may be shared",
+			h: nsHost{private: true}, wantCalls: "private slave", wantExit: -1},
+		{name: "root in a namespace of its own that cannot be cut from the host's",
+			h: nsHost{private: true, slaveErr: boom}, wantCalls: "private slave", wantErr: "boom", wantExit: -1},
+		{name: "started by socket activation in the host's namespace: no new process id",
+			h: nsHost{pid: 42, listenPID: "42"}, wantCalls: "private", wantErr: "PrivateMounts=yes", wantExit: -1},
+		{name: "socket activation of another process: not ours to refuse",
+			h: nsHost{pid: 42, listenPID: "43", reexecCode: 0}, wantCalls: "private reexec exit", wantExit: 0},
+		{name: "socket activation in a namespace the unit made: nothing to restart",
+			h: nsHost{pid: 42, listenPID: "42", private: true}, wantCalls: "private slave", wantExit: -1},
 		{name: "root in the host's namespace: start again in a new one and leave with its status",
 			h: nsHost{reexecCode: 7}, wantCalls: "private reexec exit", wantExit: 7},
 		{name: "the new process cannot be started",
