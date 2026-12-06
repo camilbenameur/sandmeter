@@ -24,6 +24,16 @@ const (
 	OriginPinned KeyOrigin = "pinned"
 	// OriginExplicit: the person or the job that runs the verifier named the
 	// key, as a file it chose.
+	//
+	// This says who chose the file, not where the file came from, and the
+	// package cannot tell the two apart. A key file that the tree or the job
+	// under judgement wrote or ships (a step that writes its own key and its
+	// own receipts, then verifies them with --pub receipts/pub.pem) is named
+	// explicitly by construction, and a gate that accepts it passes under the
+	// key of the job it judges. An explicit key is to be trusted only if its
+	// file does not come from the tree or the job being judged; the caller
+	// that applies a gate must say where the file is, so that a reader can
+	// see which of the two it was.
 	OriginExplicit KeyOrigin = "explicit"
 	// OriginUnpinned: the key came from anywhere else: from beside the
 	// receipts, or from the service whose receipts are being verified.
@@ -43,6 +53,11 @@ var ErrUnpinned = errors.New("the key is not pinned")
 // origin that was never stated counts as unpinned. A job could otherwise
 // generate a key, sign records that say what the gate wants to read and pass
 // the gate with them.
+//
+// Limit: an explicit key passes whatever its file is. The rule cannot know
+// that the file was written by the job whose records it checks; see
+// OriginExplicit. The caller is responsible for naming only a key file that
+// the judged tree or job did not provide.
 func CheckOrigin(origin KeyOrigin, allowUnpinned bool) error {
 	switch origin {
 	case OriginPinned, OriginExplicit:
