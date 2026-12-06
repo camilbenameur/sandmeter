@@ -1,15 +1,17 @@
 //go:build linux
 
-// Package layers manages the overlayfs stack of one sandbox: read-only image
-// layers, a small base layer with mount points, frozen snapshot layers, and
-// one writable upper layer.
+package layers
+
+// This file is the first interface of the package: a Stack that stays
+// mounted for the life of a sandbox. It serves the backends that run the
+// product today, and it stays as it was written until the engine has moved
+// to the Tree of this package, which is mounted for one command at a time.
+// It is then deleted. Nothing else in the package uses anything defined
+// here, and new code does not either.
 //
 // A snapshot freezes the current upper directory by renaming it into a
 // read-only layer and starting a new empty upper on top. Restoring a snapshot
-// rebuilds the lower stack from that snapshot down to the image. Both are
-// O(1) in the amount of data written: nothing is copied. The cost is one more
-// lower layer per snapshot, so the number of snapshots is capped.
-package layers
+// rebuilds the lower stack from that snapshot down to the image.
 
 import (
 	"errors"
