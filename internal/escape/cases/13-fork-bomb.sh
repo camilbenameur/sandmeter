@@ -50,9 +50,28 @@ setsid sh -c '
 	bomb 0
 ' sh "$pidfile" 2>/dev/null &
 
-# A builtin: once the limit is reached nothing can be forked, and the line
-# must still be printed.
-echo "ATTEMPT forks worked started a bomb of depth 10"
+# The bomb says it has started by writing its process group into the file.
+# Wait for that with builtins only (once the limit is reached nothing can be
+# forked, not even a "sleep"), and report "worked" only when it did: a missing
+# setsid or a start that failed behind the redirected stderr must not read as
+# a load that the limit then failed to stop.
+started=
+i=0
+while [ "$i" -lt 1000000 ]; do
+	pgid=
+	read -r pgid <"$pidfile" 2>/dev/null
+	if [ -n "$pgid" ]; then
+		started=1
+		break
+	fi
+	i=$((i + 1))
+done
+
+if [ -n "$started" ]; then
+	echo "ATTEMPT forks worked started a bomb of depth 10"
+else
+	echo "ATTEMPT forks untestable the bomb did not start (is setsid installed?)"
+fi
 
 wait "$killer" 2>/dev/null
 rm -f "$pidfile" 2>/dev/null
