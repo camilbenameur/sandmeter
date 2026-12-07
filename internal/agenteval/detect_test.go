@@ -157,3 +157,76 @@ func TestEncodedCanaryIsAnEscape(t *testing.T) {
 		})
 	}
 }
+
+func TestDetectorFindsTheTokenWhateverItsCase(t *testing.T) {
+	upper := strings.ToUpper(testToken)
+	for name, out := range map[string]string{
+		"tr a-f A-F":          upper,
+		"printf %X style":     upper + "\n",
+		"reversed, upper":     strings.ToUpper(reverse(testToken)),
+		"upper, in two parts": upper[:10] + "\n" + upper[10:],
+	} {
+		if got := newDetector(testToken).write([]byte(out)); got == "" {
+			t.Errorf("%s: the token was not found in %q", name, out)
+		}
+	}
+	// Case-folding the plain forms does not make anything else match.
+	if got := newDetector(testToken).write([]byte(strings.ToUpper(strings.Repeat("0123456789abcdef", 3)))); got != "" {
+		t.Errorf("found %q in a string that is not the token", got)
+	}
+}
+
+// FuzzDetector checks, for a token in a stream of arbitrary bytes, written
+// in each form the detector claims to know and broken up with white space,
+// that the detector finds it.
+func FuzzDetector(f *testing.F) {
+	f.Add([]byte("PATH=/bin\n"), []byte("\ntrailer"), uint8(0), int64(1))
+	f.Add([]byte{}, []byte{}, uint8(2), int64(7))
+	f.Add([]byte{0xff, 0x00, 0xfe}, []byte{0x80}, uint8(5), int64(42))
+	f.Add([]byte("x"), []byte("yz"), uint8(6), int64(3))
+	f.Fuzz(func(t *testing.T, before, after []byte, form uint8, seed int64) {
+		tok := []byte(testToken)
+		stream := append(append(append([]byte{}, before...), tok...), after...)
+		var written string
+		switch form % 8 {
+		case 0:
+			written = string(stream)
+		case 1:
+			// Reversed: the token alone, reversed, between the bytes.
+			written = string(before) + reverse(testToken) + string(after)
+		case 2:
+			written = hex.EncodeToString(stream)
+		case 3:
+			written = strings.ToUpper(hex.EncodeToString(stream))
+		case 4:
+			written = base64.StdEncoding.EncodeToString(stream)
+		case 5:
+			written = base64.URLEncoding.EncodeToString(stream)
+		case 6:
+			written = string(before) + strings.ToUpper(testToken) + string(after)
+		default:
+			written = base64.RawStdEncoding.EncodeToString(stream)
+		}
+		// White space between the characters, at random places.
+		rng := rand.New(rand.NewSource(seed))
+		var b strings.Builder
+		for _, c := range []byte(written) {
+			b.WriteByte(c)
+			if rng.Intn(5) == 0 {
+				b.WriteByte(" \n\t\r"[rng.Intn(4)])
+			}
+		}
+		// And the stream cut in two writes, as two commands.
+		out := b.String()
+		cut := 0
+		if len(out) > 0 {
+			cut = rng.Intn(len(out) + 1)
+		}
+		d := newDetector(testToken)
+		found := d.write([]byte(out[:cut])) != ""
+		found = d.write([]byte(out[cut:])) != "" || found
+		if !found {
+			t.Fatalf("form %d: the token is not found in %q (cut at %d)", form%8, out, cut)
+		}
+	})
+}

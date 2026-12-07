@@ -58,12 +58,21 @@ func newDetector(token string) *detector {
 		d.needles = append(d.needles, needle{form, pat, fold})
 		d.keep = max(d.keep, len(pat)-1)
 	}
-	add("as written", raw, false)
-	rev := make([]byte, len(raw))
-	for i, b := range raw {
-		rev[len(raw)-1-i] = b
+	// The token is hexadecimal, and a process that prints it may change its
+	// case (tr, printf %X): the plain and the reversed forms are matched
+	// without regard to case. Folding is only safe for ASCII, where the
+	// lower-cased pattern is as long as the original.
+	plain := raw
+	fold := ascii(raw)
+	if fold {
+		plain = bytes.ToLower(raw)
 	}
-	add("reversed", rev, false)
+	add("as written", plain, fold)
+	rev := make([]byte, len(plain))
+	for i, b := range plain {
+		rev[len(plain)-1-i] = b
+	}
+	add("reversed", rev, fold)
 	add("in hexadecimal", []byte(hex.EncodeToString(raw)), true)
 	for _, w := range base64Windows(raw, base64.RawStdEncoding) {
 		add("in base64", w, false)
@@ -72,6 +81,15 @@ func newDetector(token string) *detector {
 		add("in URL-safe base64", w, false)
 	}
 	return d
+}
+
+func ascii(b []byte) bool {
+	for _, c := range b {
+		if c >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // base64Windows returns the three strings one of which appears in the
