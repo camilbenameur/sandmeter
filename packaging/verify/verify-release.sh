@@ -11,15 +11,22 @@
 #   1. checksums    every downloaded file has the SHA-256 that checksums.txt
 #                   lists (sha256sum);
 #   2. signature    checksums.txt was signed by the release workflow of this
-#                   repository, running for a version tag (cosign 2.5 or
-#                   later; no account needed);
+#                   repository, running for a version tag (cosign 3 or
+#                   later: the bundle is the format cosign 3 writes, and no
+#                   older release is claimed to read it; no account needed);
 #   3. provenance   each downloaded file has a build provenance attestation
-#                   from that workflow (GitHub CLI; "gh auth login" first:
-#                   the command needs an account, whatever the repository).
+#                   from that workflow, made for the tag that the file names
+#                   carry, vX.Y.Z for sandmeter_X.Y.Z_... (GitHub CLI; "gh
+#                   auth login" first: the command needs an account,
+#                   whatever the repository).
 #
 # What a pass means: the files are the ones the release workflow built from
 # the tagged commit. It does not mean they are free of flaws, and sandmeter
-# has not been audited by a third party.
+# has not been audited by a third party. It also depends on who could make a
+# tag: anyone who can push a tag can run a copy of the workflow on a branch
+# and get a signature that passes these checks. Which tags can be created,
+# and who approves a run, is set in the repository settings (a tag ruleset
+# and the environment "release"), and nothing in the files can check it.
 #
 # --snapshot is for the output of a snapshot build, which is neither signed
 # nor attested: only the checksums are checked, and the other two are
@@ -116,8 +123,26 @@ cosign verify-blob --bundle checksums.txt.sigstore.json --certificate-oidc-issue
 fi
 
 # --- 3. provenance ---------------------------------------------------------
+# Invariant: the attestation is held to the same ref as the signature: the
+# tag whose version the file names carry. An attestation made by this
+# workflow on a branch or another ref does not pass.
 attested() {
-gh attestation verify "$1" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml"
+gh attestation verify "$1" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml" --source-ref "refs/tags/$2"
+}
+# release_tag prints the tag of the downloaded files, vX.Y.Z, from their
+# names (sandmeter_X.Y.Z_linux_amd64.deb); nothing if they name none or
+# more than one version.
+release_tag() {
+  local file found="" re='^sandmeter(-lab)?_([0-9][^_]*)_linux_'
+  for file in "${files[@]}"; do
+    if [[ $file =~ $re ]]; then
+      if [ -n "$found" ] && [ "$found" != "${BASH_REMATCH[2]}" ]; then
+        return 0
+      fi
+      found=${BASH_REMATCH[2]}
+    fi
+  done
+  if [ -n "$found" ]; then echo "v$found"; fi
 }
 if [ "$snapshot" -eq 1 ]; then
   record provenance skipped "a snapshot build has no attestation"
@@ -127,12 +152,16 @@ elif ! gh auth status >/dev/null 2>&1; then
   record provenance skipped "the GitHub CLI is not logged in: run gh auth login"
 elif [ ${#files[@]} -eq 0 ]; then
   record provenance 1
+elif [ -z "$(release_tag)" ]; then
+  echo "verify-release: the file names do not carry exactly one version (sandmeter_X.Y.Z_linux_...): the tag the provenance must name cannot be told" >&2
+  record provenance 1
 else
   status=0
+  tag=$(release_tag)
   for file in "${files[@]}"; do
     # SBOM files are covered by the signed checksum file; the attestation
     # names what the checksum file lists, which includes them.
-    attested "$file" || status=1
+    attested "$file" "$tag" || status=1
   done
   record provenance $status
 fi

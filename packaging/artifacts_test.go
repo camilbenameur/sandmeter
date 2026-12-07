@@ -322,3 +322,49 @@ func TestReleaseConfiguration(t *testing.T) {
 		}
 	}
 }
+
+// TestVerifyReleaseHoldsProvenanceToTheTag: the attestation is held to the
+// same ref as the signature. Without it, an attestation that the release
+// workflow made on a branch would pass the provenance check while the
+// signature check refuses the same run.
+func TestVerifyReleaseHoldsProvenanceToTheTag(t *testing.T) {
+	verify := script(t, "verify/verify-release.sh")
+	attempt := func(t *testing.T, prepare func(dir string)) (result, string) {
+		t.Helper()
+		dir := releaseDir(t)
+		write(t, filepath.Join(dir, "checksums.txt.sigstore.json"), "{}\n")
+		if prepare != nil {
+			prepare(dir)
+		}
+		path := toolbox(t, "bash", "sha256sum", "awk")
+		record := filepath.Join(t.TempDir(), "calls")
+		stub(t, path, "cosign", `exit 0`)
+		stub(t, path, "gh", `[ "$1" = auth ] && exit 0; echo "$*" >> "`+record+`"`)
+		r := run(t, ".", []string{"PATH=" + path}, verify, dir)
+		b, _ := os.ReadFile(record)
+		return r, string(b)
+	}
+
+	r, calls := attempt(t, nil)
+	if r.code != 0 {
+		t.Fatalf("status %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if got := strings.Count(calls, "attestation verify "); got != 2 {
+		t.Fatalf("the attestation of %d files was verified, want 2: %q", got, calls)
+	}
+	if got := strings.Count(calls, " --source-ref refs/tags/v0.1.0\n"); got != 2 {
+		t.Errorf("%d of 2 verifications name the tag the files carry: %q", got, calls)
+	}
+
+	// Files of two versions in one directory: the tag cannot be told, and
+	// no attestation is accepted by guessing.
+	r, calls = attempt(t, func(dir string) {
+		write(t, filepath.Join(dir, "sandmeter_0.2.0_linux_amd64.deb"), "other\n")
+		b, _ := os.ReadFile(filepath.Join(dir, "checksums.txt"))
+		sum := run(t, dir, os.Environ(), "sha256sum", "sandmeter_0.2.0_linux_amd64.deb")
+		write(t, filepath.Join(dir, "checksums.txt"), string(b)+sum.stdout)
+	})
+	if r.code != 1 || !strings.Contains(r.stdout, "provenance: FAILED") || calls != "" {
+		t.Errorf("two versions: status %d, gh calls %q\n%s\n%s", r.code, calls, r.stdout, r.stderr)
+	}
+}
