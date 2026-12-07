@@ -29,6 +29,10 @@ const CheckTimeout = 2 * time.Second
 // which says more than "the check did not finish".
 const grace = 250 * time.Millisecond
 
+// drainTimeout is how long Run waits, once every check has answered, for a
+// mount trial that was abandoned at its deadline to finish undoing itself.
+const drainTimeout = time.Second
+
 // Trials says whether a run may carry out the checks that create something
 // on the machine: the two that mount an overlay in a scratch directory, and
 // the one that starts a child in namespaces of its own. Every other check
@@ -105,8 +109,10 @@ type Options struct {
 	// by the program that probes: Host.UsernsTrial.
 	Host Host
 
-	// timeout replaces CheckTimeout in the tests of this package.
+	// timeout replaces CheckTimeout, and drain replaces drainTimeout, in the
+	// tests of this package.
 	timeout time.Duration
+	drain   time.Duration
 }
 
 // probe is one run: the options with their defaults applied, and what
@@ -115,6 +121,7 @@ type probe struct {
 	opts    Options
 	host    Host
 	timeout time.Duration
+	drain   time.Duration
 	// home is the directory tree, and homeErr why the two paths cannot be
 	// used.
 	home    layout.Home
@@ -122,8 +129,14 @@ type probe struct {
 	// cgroups reads the cgroup hierarchy once for the six checks about it.
 	cgroups func() cgroupView
 
-	mu      sync.Mutex
-	release string
+	// mounting counts the mount trials that are running, and abandoned
+	// holds the checks that were cut at their deadline while their goroutine
+	// ran on.
+	mounting sync.WaitGroup
+
+	mu        sync.Mutex
+	release   string
+	abandoned []CheckID
 }
 
 func newProbe(o Options) *probe {
@@ -139,6 +152,9 @@ func newProbe(o Options) *probe {
 	p := &probe{opts: o, host: o.Host.withDefaults(), timeout: o.timeout}
 	if p.timeout <= 0 {
 		p.timeout = CheckTimeout
+	}
+	if p.drain = o.drain; p.drain <= 0 {
+		p.drain = drainTimeout
 	}
 	p.home, p.homeErr = layout.NewHome(o.Home, o.State)
 	p.cgroups = sync.OnceValue(p.readCgroups)
@@ -194,6 +210,7 @@ func Run(ctx context.Context, o Options) Report {
 		wg.Go(func() { results[i] = p.bounded(ctx, c.id, c.fn) })
 	}
 	wg.Wait()
+	p.settle(results)
 	for _, c := range results {
 		report.Set(c)
 	}
@@ -215,7 +232,13 @@ func (p *probe) bounded(ctx context.Context, id CheckID, fn func(context.Context
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	done := make(chan Check, 1)
+	if mountTrials[id] {
+		p.mounting.Add(1)
+	}
 	go func() {
+		if mountTrials[id] {
+			defer p.mounting.Done()
+		}
 		defer func() {
 			if r := recover(); r != nil {
 				done <- Check{Outcome: Unknown, Detail: fmt.Sprintf("the check broke: %v", r)}
@@ -235,6 +258,9 @@ func (p *probe) bounded(ctx context.Context, id CheckID, fn func(context.Context
 		case <-late.C:
 			// The check is abandoned, not stopped: nothing can interrupt a
 			// system call. Its result, if it ever comes, is dropped.
+			p.mu.Lock()
+			p.abandoned = append(p.abandoned, id)
+			p.mu.Unlock()
 			c = Check{Outcome: Unknown, Detail: "the check did not finish within " + p.timeout.String()}
 			if errors.Is(context.Cause(ctx), context.Canceled) {
 				c.Detail = "the probe was cancelled before the check finished"
@@ -248,6 +274,44 @@ func (p *probe) bounded(ctx context.Context, id CheckID, fn func(context.Context
 		c = Check{ID: id, Outcome: Unknown, Detail: fmt.Sprintf("the check returned the outcome %q", c.Outcome)}
 	}
 	return c
+}
+
+// mountTrials are the checks that create a scratch directory and mount in
+// it. They stop at the next step once their context ends, and then undo what
+// they made.
+var mountTrials = map[CheckID]bool{CheckOverlay: true, CheckTmpfsUpper: true}
+
+// settle is the last step of a run: it gives a mount trial that was
+// abandoned at its deadline a moment to finish undoing itself, so that Run
+// does not return, and the worker go on to its first session, while a trial
+// is still mounting below the state directory. A trial that is stuck in a
+// system call (a slow or network-backed state filesystem) cannot be waited
+// for: its check says so, because whatever it leaves behind is not
+// reported by anyone else.
+func (p *probe) settle(results []Check) {
+	p.mu.Lock()
+	late := slices.Clone(p.abandoned)
+	p.mu.Unlock()
+	if !slices.ContainsFunc(late, func(id CheckID) bool { return mountTrials[id] }) {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		p.mounting.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(p.drain)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+	}
+	for i, c := range results {
+		if slices.Contains(late, c.ID) && mountTrials[c.ID] {
+			results[i].Detail += "; the trial was still running when the probe returned, and it may leave a scratch directory in the state store or a mount below it"
+		}
+	}
 }
 
 // The three ways a check ends.
