@@ -123,7 +123,7 @@ func TestProbeOnARealHost(t *testing.T) {
 	}
 	// The overlay check says what the kernel reported, option by option.
 	overlay := r.Lookup(CheckOverlay)
-	for _, option := range strings.Split(overlayOptions, ",") {
+	for _, option := range strings.Split(OverlayOptions, ",") {
 		if !strings.Contains(overlay.Detail, option) {
 			t.Errorf("the detail of the overlay check does not account for %s: %s", option, overlay.Detail)
 		}

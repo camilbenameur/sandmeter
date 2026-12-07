@@ -306,9 +306,17 @@ func TestOverlayReadBack(t *testing.T) {
 		{"the mount lost nodev", MountReadBack{"rw,nosuid,relatime", base + ",redirect_dir=nofollow", ubuntu},
 			No, []string{"nodev"}, "", false},
 		{"the defaults could not be read", MountReadBack{"rw,nosuid,nodev", base + ",redirect_dir=nofollow", nil},
-			Unknown, []string{"index, metacopy, xino", "/sys/module/overlay/parameters"}, "", true},
-		{"one default could not be read", MountReadBack{"rw,nosuid,nodev", base + ",redirect_dir=nofollow", map[string]string{"index": "N", "metacopy": "N"}},
-			Unknown, []string{"no value for xino"}, "", true},
+			Unknown, []string{"no value for index, metacopy and", "/sys/module/overlay/parameters"}, "", true},
+		{"one default could not be read", MountReadBack{"rw,nosuid,nodev", base + ",redirect_dir=nofollow", map[string]string{"index": "N", "xino_auto": "Y"}},
+			Unknown, []string{"no value for metacopy and"}, "", true},
+		// xino is left to the kernel: the options of the layers of a session
+		// are read the same way, and a yes here must not be a no there.
+		{"xino listed as off", MountReadBack{"rw,nosuid,nodev", base + ",redirect_dir=nofollow,xino=off", ubuntu},
+			Yes, []string{"the kernel uses xino=off"}, "", false},
+		{"xino unlisted and off by default", MountReadBack{"rw,nosuid,nodev", base + ",redirect_dir=nofollow", map[string]string{"index": "N", "metacopy": "N", "redirect_dir": "N", "redirect_always_follow": "Y", "xino_auto": "N"}},
+			Yes, []string{"the kernel uses xino=off"}, "", false},
+		{"xino unlisted and its default unreadable", MountReadBack{"rw,nosuid,nodev", base + ",redirect_dir=nofollow", map[string]string{"index": "N", "metacopy": "N", "redirect_dir": "N", "redirect_always_follow": "Y"}},
+			Yes, []string{"xino=auto was asked for and the kernel decides"}, "", false},
 		{"a default that is not a flag", MountReadBack{"rw,nosuid,nodev", base + ",redirect_dir=nofollow", map[string]string{"index": "maybe", "metacopy": "N", "xino_auto": "Y"}},
 			Unknown, []string{"no value for index"}, "", true},
 	} {
@@ -357,7 +365,7 @@ func TestMountTrialsThatFail(t *testing.T) {
 		return errors.New("mount tmpfs: EINVAL (invalid argument)")
 	}
 	r := runOptions(t, o)
-	c := want(t, r, CheckOverlay, No, "EINVAL", overlayOptions)
+	c := want(t, r, CheckOverlay, No, "EINVAL", OverlayOptions)
 	if c.Fix == "" {
 		t.Error("no fix line for a state filesystem that carries no overlay")
 	}

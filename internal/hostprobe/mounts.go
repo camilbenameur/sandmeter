@@ -75,7 +75,7 @@ func (s *scratch) mkdir(names ...string) error {
 // mount mounts inside the scratch directory and remembers the mount point.
 func (s *scratch) mount(source, name, fstype, data string) error {
 	target := s.path(name)
-	if err := unix.Mount(source, target, fstype, overlayFlags, data); err != nil {
+	if err := unix.Mount(source, target, fstype, OverlayFlags, data); err != nil {
 		return fmt.Errorf("mount %s: %s (%v)", fstype, errnoName(err), err)
 	}
 	s.mounts = append(s.mounts, target)
@@ -233,7 +233,7 @@ func realMountOverlay(ctx context.Context, stateDir string) (rb MountReadBack, e
 		return rb, err
 	}
 	data := "lowerdir=" + s.path("lower1") + ":" + s.path("lower2") +
-		",upperdir=" + s.path("upper") + ",workdir=" + s.path("work") + "," + overlayOptions
+		",upperdir=" + s.path("upper") + ",workdir=" + s.path("work") + "," + OverlayOptions
 	if err := s.mount("overlay", "merged", "overlay", data); err != nil {
 		return rb, err
 	}
@@ -277,7 +277,7 @@ func realMountTmpfsUpper(ctx context.Context, stateDir string) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	data := "lowerdir=" + s.path("lower") + ",upperdir=" + s.path("tmp/upper") + ",workdir=" + s.path("tmp/work") + "," + overlayOptions
+	data := "lowerdir=" + s.path("lower") + ",upperdir=" + s.path("tmp/upper") + ",workdir=" + s.path("tmp/work") + "," + OverlayOptions
 	if err := s.mount("overlay", "merged", "overlay", data); err != nil {
 		return err
 	}

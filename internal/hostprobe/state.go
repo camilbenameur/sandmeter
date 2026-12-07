@@ -265,8 +265,8 @@ func mountHolding(table []mount, path string) (mount, bool) {
 	return best, found
 }
 
-// overlayOptions are the options every overlay of a sandbox is mounted
-// with, and overlayFlags the flags. The probe mounts with the same ones, so
+// OverlayOptions are the options every overlay of a sandbox is mounted
+// with, and OverlayFlags the flags. The probe mounts with the same ones, so
 // that its yes is about the mount a sandbox gets:
 //
 //   - index=off and metacopy=off keep the kernel from recording, in the
@@ -274,10 +274,19 @@ func mountHolding(table []mount, path string) (mount, bool) {
 //     trust;
 //   - redirect_dir=nofollow keeps a mount from following a redirect that a
 //     sandbox wrote into its writable layer;
-//   - xino=auto gives every file of the overlay the device of the overlay.
+//   - xino=auto gives every file of the overlay the device of the overlay
+//     when the kernel can. It is asked for and left to the kernel: it
+//     decides what is possible when the layers are on several filesystems,
+//     and no security property rests on its value, so the verdict does not
+//     either.
+//
+// The package that mounts the overlays of the sessions pins the same
+// strings and has its own reader of what the kernel reports; a test in a
+// package that may import both should hold the two equal, and the reader
+// there should be no stricter than judgeOverlay for the options both judge.
 const (
-	overlayOptions = "index=off,metacopy=off,redirect_dir=nofollow,xino=auto"
-	overlayFlags   = unix.MS_NOSUID | unix.MS_NODEV
+	OverlayOptions = "index=off,metacopy=off,redirect_dir=nofollow,xino=auto"
+	OverlayFlags   = unix.MS_NOSUID | unix.MS_NODEV
 )
 
 // overlayDefault returns the value an overlay option has when a mount does
@@ -318,13 +327,16 @@ func overlayDefault(option string, params map[string]string) (string, bool) {
 }
 
 // judgeOverlay reads what the kernel reported for the overlay the probe
-// mounted. The answer is yes only if every pinned option is in force.
+// mounted. The answer is yes only if every pinned option that matters is in
+// force.
 //
 // The kernel lists an overlay option only when its value differs from the
 // default of the overlay module. An option that is listed must therefore
 // have the value asked for, and one that is not listed must have it as the
 // module's default: both are checked, and an option that is neither listed
-// nor readable as a default is not taken on trust.
+// nor readable as a default is not taken on trust. The exception is xino,
+// which is left to the kernel (see OverlayOptions): what the kernel reports
+// for it is told in the detail and never makes the answer no or unknown.
 func judgeOverlay(rb MountReadBack) Check {
 	const fix = fixOverlay
 	flags := strings.Split(rb.MountOptions, ",")
@@ -339,9 +351,27 @@ func judgeOverlay(rb MountReadBack) Check {
 			reported[k] = v
 		}
 	}
-	var listed, defaults, unread []string
-	for _, o := range strings.Split(overlayOptions, ",") {
+	var listed, defaults, unread, left []string
+	for _, o := range strings.Split(OverlayOptions, ",") {
 		k, want, _ := strings.Cut(o, "=")
+		if k == "xino" {
+			got, isListed := reported[k]
+			def, readable := overlayDefault(k, rb.Defaults)
+			if !isListed {
+				got = def
+			}
+			switch {
+			case !isListed && !readable:
+				left = append(left, "xino=auto was asked for and the kernel decides")
+			case got != want:
+				left = append(left, "xino=auto was asked for and the kernel uses xino="+got)
+			case isListed:
+				listed = append(listed, o)
+			default:
+				defaults = append(defaults, o)
+			}
+			continue
+		}
 		if got, ok := reported[k]; ok {
 			if got != want {
 				return no(fix, "the overlay was mounted with %s and the kernel reports %s=%s", o, k, got)
@@ -369,6 +399,9 @@ func judgeOverlay(rb MountReadBack) Check {
 	if len(defaults) > 0 {
 		detail += "; " + strings.Join(defaults, ", ") + " in force as the default of the overlay module"
 	}
+	if len(left) > 0 {
+		detail += "; " + strings.Join(left, "; ")
+	}
 	return yes("%s", detail)
 }
 
@@ -392,7 +425,7 @@ func (p *probe) checkOverlay(ctx context.Context) Check {
 	case err != nil && ctx.Err() != nil:
 		c = unknown("", "the trial did not finish in time: %v", err)
 	case err != nil:
-		c = no(fixOverlay, "an overlay with the options %s does not work on the state directory: %v", overlayOptions, err)
+		c = no(fixOverlay, "an overlay with the options %s does not work on the state directory: %v", OverlayOptions, err)
 	default:
 		c = judgeOverlay(rb)
 	}
