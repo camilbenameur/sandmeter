@@ -60,8 +60,11 @@ import (
 // in the error, within a few seconds.
 //
 // A cancelled or expired ctx ends the pull, kills the fetcher and leaves no
-// layer behind; the error then wraps ctx.Err(). Store.Timeout sets a
-// deadline for callers whose context has none.
+// layer behind; the error then wraps ctx.Err(). A pull has a deadline of its
+// own: Store.Timeout, or DefaultTimeout when that is zero, whatever the
+// context allows. A registry that sends a byte every few seconds satisfies
+// every idle timeout for as long as it likes, and the pull holds the lock of
+// a layer while it waits: nothing may keep it for ever.
 func (s *Store) Pull(ctx context.Context, ref string) (Image, error) {
 	r, err := ParseReference(ref)
 	if err != nil {
@@ -74,9 +77,9 @@ func (s *Store) Pull(ctx context.Context, ref string) (Image, error) {
 	if err != nil {
 		return Image{}, err
 	}
-	if s.Timeout > 0 {
+	if timeout := s.timeout(); timeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, s.Timeout)
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 	root, err := s.open()
@@ -124,6 +127,26 @@ func (s *Store) idle() time.Duration {
 		return s.IdleTimeout
 	}
 	return 60 * time.Second
+}
+
+// DefaultTimeout is the deadline of a pull whose Store.Timeout is zero.
+const DefaultTimeout = time.Hour
+
+// timeout is the deadline of a pull: zero or less means none.
+func (s *Store) timeout() time.Duration {
+	if s.Timeout == 0 {
+		return DefaultTimeout
+	}
+	return s.Timeout
+}
+
+// inodeInterval is the number of inodes of an extraction after which the
+// free inodes of the filesystem are looked at again.
+func (s *Store) inodeInterval() int {
+	if s.inodeEvery > 0 {
+		return s.inodeEvery
+	}
+	return 1024
 }
 
 // floorInterval is the number of bytes of an extraction after which the free
@@ -446,17 +469,49 @@ func (p *pull) checkInodes(dir string, st unix.Statfs_t) error {
 // that expands a thousand fold passes the first check; this one is what
 // stops it, within the bytes of one interval, long before the filesystem is
 // full.
-func (p *pull) checkFloor(layer string) error {
+//
+// pending is what the extractor is about to write and the filesystem does
+// not show yet: the size a header announces for the next file.
+func (p *pull) checkFloor(layer string, pending int64) error {
 	dir := filepath.Join(p.root, "layers")
 	st, err := p.statfs(dir)
 	if err != nil {
 		return err
 	}
-	if free := int64(st.Bavail) * int64(st.Bsize); free < p.lim.MinFreeBytes {
-		return fmt.Errorf("not enough free space in %s while layer %s of %s is extracted: %d bytes are free and %d must stay free; the layer is larger than the manifest says. Free some space, or move the store to a larger filesystem",
-			dir, layer, p.ref, free, p.lim.MinFreeBytes)
+	// free-pending cannot overflow: free is not negative and pending is.
+	if free := int64(st.Bavail) * int64(st.Bsize); free-pending < p.lim.MinFreeBytes {
+		return fmt.Errorf("not enough free space in %s while layer %s of %s is extracted: %d bytes are free, the next file takes %d and %d must stay free; the layer is larger than the manifest says. Free some space, or move the store to a larger filesystem",
+			dir, layer, p.ref, free, pending, p.lim.MinFreeBytes)
 	}
 	return p.checkInodes(dir, st)
+}
+
+// floorGuard keeps the floor while one layer is extracted, by what the
+// extractor says it is about to create and not by what the stream carried.
+//
+// Invariant: the state filesystem keeps its floor of free space and inodes
+// however small the archive is. A sparse entry fills its holes at no cost in
+// the stream, and an entry without content costs an inode for a header of
+// 512 bytes, so a floor that is looked at every so many bytes of stream is
+// passed by a tar of two kilobytes. This one looks every so many bytes and
+// inodes that were announced, and before a file whose size does not fit
+// above the floor.
+type floorGuard struct {
+	p     *pull
+	layer string
+	bytes int64
+	nodes int
+}
+
+// reserve is untar's Options.Reserve for a layer.
+func (g *floorGuard) reserve(size int64, inodes int) error {
+	g.bytes += size
+	g.nodes += inodes
+	if g.bytes < g.p.s.floorInterval() && g.nodes < g.p.s.inodeInterval() {
+		return nil
+	}
+	g.bytes, g.nodes = 0, 0
+	return g.p.checkFloor(g.layer, size)
 }
 
 // layer makes the layer at position i usable, under the lock of its
@@ -547,6 +602,7 @@ func (p *pull) fetchLayer(ctx context.Context, i int, hexID, tmp string, maxByte
 	// What the tar reader consumes is more than the content it writes: the
 	// headers and the padding. The stream is cut well above that.
 	ls := &layerStream{p: p, layer: "sha256:" + hexID, left: 2*maxBytes + 1<<20}
+	guard := &floorGuard{p: p, layer: ls.layer}
 	h := sha256.New()
 	stats, err := untar.Extract(ctx, io.TeeReader(ls, h), tmp, untar.Options{
 		IDShift:    p.s.IDShift,
@@ -555,6 +611,7 @@ func (p *pull) fetchLayer(ctx context.Context, i int, hexID, tmp string, maxByte
 		MaxBytes:   maxBytes,
 		MaxEntries: p.lim.MaxEntries,
 		MaxDepth:   p.lim.MaxDepth,
+		Reserve:    guard.reserve,
 		Sync:       true,
 	})
 	if err != nil {
@@ -616,7 +673,7 @@ func (l *layerStream) Read(b []byte) (int, error) {
 		l.sinceFloor += int64(len(payload))
 		if every := l.p.s.floorInterval(); l.sinceFloor >= every {
 			l.sinceFloor = 0
-			if err := l.p.checkFloor(l.layer); err != nil {
+			if err := l.p.checkFloor(l.layer, 0); err != nil {
 				l.err = err
 				return 0, err
 			}

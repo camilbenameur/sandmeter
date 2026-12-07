@@ -109,10 +109,10 @@ type Store struct {
 	// means 30 and 60 seconds.
 	HeaderTimeout, IdleTimeout time.Duration
 	// Timeout is the time one Pull may take from start to end. Zero means
-	// none beyond the context's own: the idle timeouts end a registry that
-	// goes silent, but one that sends a byte every few seconds satisfies
-	// them for as long as it likes, so a caller that cannot wait for ever
-	// sets this, or gives Pull a context with a deadline.
+	// DefaultTimeout, an hour; a negative value means none beyond the
+	// context's own. The idle timeouts end a registry that goes silent, but
+	// one that sends a byte every few seconds satisfies them for as long as
+	// it likes, and a pull holds the lock of the layer it extracts.
 	Timeout time.Duration
 	// TempMaxAge is the age at which a leftover temporary tree is swept.
 	// Zero means one hour.
@@ -122,12 +122,14 @@ type Store struct {
 	// product build.
 	Insecure bool
 
-	// The three below are for the tests of this package: a fetcher that does
+	// The four below are for the tests of this package: a fetcher that does
 	// not greet is given this long, the free space is looked at every so
-	// many bytes of an extraction, and statfs is how it is looked at. Zero
-	// and nil mean 15 seconds, 64 MiB and unix.Statfs.
+	// many bytes and inodes of an extraction, and statfs is how it is looked
+	// at. Zero and nil mean 15 seconds, 64 MiB, 1024 inodes and
+	// unix.Statfs.
 	helloTimeout time.Duration
 	floorEvery   int64
+	inodeEvery   int
 	statfs       func(path string, st *unix.Statfs_t) error
 
 	mu   sync.Mutex
