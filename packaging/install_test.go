@@ -253,3 +253,47 @@ func TestFootprintListsTheStateDirectory(t *testing.T) {
 		t.Error("install-check.sh does not accept the files below a listed directory")
 	}
 }
+
+// TestPackagedPathsAreTheOnesTheCodeUses: the package puts the probe under
+// /usr/lib/sandmeter, out of PATH, for the escape command to find. Any Go
+// source that names a path under that directory must name a file the
+// package installs, so that the code and the package cannot drift apart.
+// (No source names one yet: the escape command takes the probe as a
+// configured path. The day its default is the packaged one, this holds it
+// there.)
+func TestPackagedPathsAreTheOnesTheCodeUses(t *testing.T) {
+	packaged := map[string]bool{}
+	for _, line := range strings.Split(read(t, "packaging/ci/expected-files.txt"), "\n") {
+		if f := strings.Fields(line); len(f) == 3 && !strings.HasPrefix(f[0], "#") {
+			packaged[f[2]] = true
+		}
+	}
+	if !packaged["/usr/lib/sandmeter/sandmeter-probe"] {
+		t.Fatal("the package no longer installs the probe at /usr/lib/sandmeter/sandmeter-probe")
+	}
+	literal := regexp.MustCompile(`"(/usr/lib/sandmeter/[^"]*)"`)
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && (d.Name() == ".git" || d.Name() == "testdata") {
+			return filepath.SkipDir
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, m := range literal.FindAllStringSubmatch(string(b), -1) {
+			if !packaged[m[1]] {
+				t.Errorf("%s names %s, which the package does not install", path, m[1])
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
