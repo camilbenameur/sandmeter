@@ -1,13 +1,12 @@
 //go:build linux
 
-// Package gvisor runs commands under runsc, gVisor's OCI runtime, on the
-// same host-side pieces as the native backend: the same overlay layers, the
-// same cgroup counters, the same veth pair and nftables egress rules. Only
-// the thing that executes the sandboxed program's system calls changes: a
-// user-space kernel (the Sentry, systrap platform) instead of the host kernel.
-//
-// gVisor is not a virtual machine: the Sentry runs as a host process,
-// itself sandboxed with seccomp and namespaces.
+// This file is the first gVisor backend, kept running until the engine moves
+// to the backend of NewBackend. It speaks the contract of the prototype,
+// shares the routed network (a veth pair and nftables rules) with the first
+// native backend, and is deleted together with them. Nothing new is written
+// against it: the files that do not start with "legacy" never refer to what
+// it declares.
+
 package gvisor
 
 import (
