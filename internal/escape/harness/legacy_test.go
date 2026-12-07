@@ -59,6 +59,19 @@ func TestThrowawayWantsTheHostName(t *testing.T) {
 	}
 }
 
+// sudo resets the environment, so a hint that only said "set the variable"
+// could not work through plain sudo: the refusal must say where to put it.
+func TestThrowawayRefusalSaysHowToPassTheVariableThroughSudo(t *testing.T) {
+	err := Throwaway(func(string) string { return "" }, func() (string, error) { return "runner-7", nil })
+	if err == nil {
+		t.Fatal("Throwaway accepted an unset variable")
+	}
+	want := "sudo env " + EnvThrowaway + "=runner-7"
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("the refusal %q does not contain %q", err, want)
+	}
+}
+
 // The refusal comes before the engine, the listeners or the work directory
 // is touched: with a machine that was not declared disposable, a Harness
 // that holds nothing must still be refused, not crash.

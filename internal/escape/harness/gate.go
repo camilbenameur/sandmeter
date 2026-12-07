@@ -26,8 +26,9 @@ func Throwaway(getenv func(string) string, hostname func() (string, error)) erro
 	}
 	if got := getenv(EnvThrowaway); got != name {
 		return fmt.Errorf("%w: the escape suite listens on addresses of the host and lets sandboxed scripts try to change kernel settings, "+
-			"which they do if the isolation fails. Run it on a machine you can throw away, and say so by setting %s=%s (it is %q)",
-			ErrNotThrowaway, EnvThrowaway, name, got)
+			"which they do if the isolation fails. Run it on a machine you can throw away, and say so by setting %s=%s (it is %q). "+
+			"sudo resets the environment, so write the variable after it: sudo env %s=%s ... (or sudo -E with the variable exported)",
+			ErrNotThrowaway, EnvThrowaway, name, got, EnvThrowaway, name)
 	}
 	return nil
 }

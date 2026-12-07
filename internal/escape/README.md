@@ -251,8 +251,10 @@ the gate uses `internal/escape/expected.json` if that exists.
 
 The suite lets sandboxed scripts try to change kernel settings of the host
 and listens on its addresses, so it refuses to start unless
-`SANDMETER_THROWAWAY_HOST` holds the machine's own host name. Do not run it on
-a machine you cannot throw away.
+`SANDMETER_THROWAWAY_HOST` holds the machine's own host name. `sudo` resets
+the environment, so pass it through the command line:
+`sudo env SANDMETER_THROWAWAY_HOST=$(hostname) sandmeter escape ...`. Do not
+run it on a machine you cannot throw away.
 
 ## Bias warning
 
