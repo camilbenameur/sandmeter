@@ -92,6 +92,14 @@
 // package builds and every request for a profile or a program returns an
 // error that wraps errors.ErrUnsupported.
 //
+// The build tag seccomp_stub selects that stub on any platform, so that the
+// tests of its behaviour run where the profiles do:
+//
+//	go test -tags seccomp_stub ./internal/seccomp
+//
+// Nothing else in the module builds with the tag, since the backends use the
+// legacy files; it is for this package's tests only.
+//
 // The legacy files hold the deny-list filter that the two backends still
 // build themselves, until they select a profile by name.
 package seccomp

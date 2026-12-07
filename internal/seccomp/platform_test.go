@@ -1,10 +1,11 @@
-//go:build linux && (amd64 || arm64)
+//go:build linux && (amd64 || arm64) && !seccomp_stub
 
 package seccomp
 
 import (
 	"os"
 	"os/exec"
+	"runtime"
 	"testing"
 )
 
@@ -29,12 +30,13 @@ func TestPackagesBuildOnOtherPlatforms(t *testing.T) {
 	if err != nil {
 		t.Skip("the go command is not on PATH")
 	}
-	for _, platform := range []struct{ goos, goarch string }{
-		{"darwin", "arm64"},  // no Linux at all
-		{"linux", "riscv64"}, // Linux on an architecture without a table
+	for _, platform := range []struct{ goos, goarch, tags string }{
+		{"darwin", "arm64", ""},                        // no Linux at all
+		{"linux", "riscv64", ""},                       // Linux on an architecture without a table
+		{runtime.GOOS, runtime.GOARCH, "seccomp_stub"}, // the stub, chosen by tag
 	} {
-		t.Run(platform.goos+"/"+platform.goarch, func(t *testing.T) {
-			cmd := exec.Command(goTool, "vet", ".", "../caps")
+		t.Run(platform.goos+"/"+platform.goarch+"/"+platform.tags, func(t *testing.T) {
+			cmd := exec.Command(goTool, "vet", "-tags", platform.tags, ".", "../caps")
 			cmd.Env = append(os.Environ(), "GOOS="+platform.goos, "GOARCH="+platform.goarch, "CGO_ENABLED=0")
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Errorf("go vet for %s/%s: %v\n%s", platform.goos, platform.goarch, err, out)

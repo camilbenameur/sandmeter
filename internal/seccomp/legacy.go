@@ -1,4 +1,4 @@
-//go:build linux && (amd64 || arm64)
+//go:build linux && (amd64 || arm64) && !seccomp_stub
 
 // This file, the two legacy_<arch>.go tables and legacy_test.go are the
 // deny-list filter that the two backends build and install today: Profile,
