@@ -886,11 +886,15 @@ func (s *Store) sweep(ctx context.Context, root string) error {
 		return err
 	}
 	defer unlock()
+	cutoff := time.Now().Add(-age)
+	// The files that a write that was cut short leaves (see writeFileAtomic):
+	// next to refs.json, among the images, and next to the layer markers.
+	sweepTempFiles(root, cutoff, time.Now().Add(-corruptKeep))
+	sweepTempFiles(filepath.Join(root, "images"), cutoff, time.Time{})
 	bases, err := os.ReadDir(filepath.Join(root, "layers"))
 	if err != nil {
 		return err
 	}
-	cutoff := time.Now().Add(-age)
 	for _, b := range bases {
 		if !b.IsDir() {
 			continue
@@ -911,6 +915,7 @@ func (s *Store) sweep(ctx context.Context, root string) error {
 			s.sweepTree(base, e.Name())
 		}
 		sweepLocks(filepath.Join(base, "sha256"), cutoff)
+		sweepTempFiles(filepath.Join(base, "sha256"), cutoff, time.Time{})
 	}
 	return nil
 }
@@ -955,6 +960,46 @@ func tempTreeLayer(name string) (string, bool) {
 		return "", false
 	}
 	return rest[:64], true
+}
+
+// corruptKeep is how long a refs.json that could not be read stays beside
+// the new one, for whoever wants to know what happened to it.
+const corruptKeep = 7 * 24 * time.Hour
+
+// sweepTempFiles removes from dir the regular files that writeFileAtomic
+// named and did not rename, because the process died between the two, and
+// that were last written before cutoff: ".<name>.tmp-<random>". With a
+// corruptCutoff that is not zero it also removes the copies of refs.json that
+// were moved aside because they could not be read, when they are older.
+//
+// Invariant: a temporary file that a live process is about to rename is
+// young; the age is what tells it from a leftover.
+func sweepTempFiles(dir string, cutoff, corruptCutoff time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		name := e.Name()
+		limit := time.Time{}
+		switch {
+		case strings.HasPrefix(name, ".") && strings.Contains(name, ".tmp-"):
+			limit = cutoff
+		case !corruptCutoff.IsZero() && strings.HasPrefix(name, "refs.json.corrupt-"):
+			limit = corruptCutoff
+		default:
+			continue
+		}
+		if fi, err := e.Info(); err != nil || !fi.ModTime().Before(limit) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			slog.Warn("could not remove a leftover temporary file", "file", filepath.Join(dir, name), "error", err)
+		}
+	}
 }
 
 // sweepLocks removes the lock files of a directory of layers that nobody
