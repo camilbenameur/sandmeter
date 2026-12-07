@@ -47,6 +47,12 @@ func TestMain(m *testing.M) {
 	// host's for minutes nor make one wait.
 	private := filepath.Join(os.TempDir(), "sandmeter-testhost-selftest-"+strconv.Itoa(os.Getpid())+".lock")
 	lockPath = func() string { return private }
+	if os.Getenv(helperEnv) == "main" {
+		// A copy of this binary that ends the way a root test binary ends:
+		// through Main, with the scope of a fixture, as the user the test
+		// says it is (see TestMainThroughTheExportedFunction).
+		os.Exit(mainHelper(m, private))
+	}
 	// A fixture changes only when a test changes it: nothing settles there,
 	// so the tests do not wait for it (TestADifferenceMaySettle does).
 	patience = 0
@@ -101,7 +107,8 @@ func run(f func()) (completed bool) {
 
 // fakeHost is a machine with exactly the given properties: paths that exist
 // (and can be executed), "overlay", "PATH:tool" for a tool found in PATH,
-// "NAME=value" for an environment variable and "hostname:NAME".
+// "NAME=value" for an environment variable, "hostname:NAME" and "offline"
+// for a machine that no registry answers.
 func fakeHost(env string, root bool, properties ...string) host {
 	has := map[string]bool{}
 	vars := map[string]string{EnvRequire: env}
@@ -140,6 +147,12 @@ func fakeHost(env string, root bool, properties ...string) host {
 			return "", errors.New("not found")
 		},
 		isExec: func(p string) bool { return has[p] },
+		registry: func() error {
+			if has["offline"] {
+				return errors.New("dial tcp: network is unreachable")
+			}
+			return nil
+		},
 		hostname: func() (string, error) {
 			if hostname == "" {
 				return "", errors.New("no host name")
@@ -189,6 +202,8 @@ func TestRequire(t *testing.T) {
 		{name: "runsc missing", host: fakeHost("", true), need: []string{Runsc}, skipped: "runsc is not installed"},
 		{name: "the internet is never assumed", host: fakeHost("", true, everything...), need: []string{Internet}, skipped: "allowed only where"},
 		{name: "the internet where the job says so", host: fakeHost("internet", true), need: []string{Internet}, completed: true},
+		{name: "the internet is not asked where nothing requires it", host: fakeHost("", true, "offline"), need: []string{Internet}, skipped: "allowed only where"},
+		{name: "a runner without outbound network where the job requires it", host: fakeHost("all", true, "offline"), need: []string{Internet}, failed: "no container registry answers at https://registry-1.docker.io/v2/: dial tcp: network is unreachable"},
 		{name: "all turns a missing tool into a failure", host: fakeHost("all", true, everything...), need: []string{Root, IP}, failed: `lacks the prerequisite "ip"`},
 		{name: "all does not require the package", host: fakeHost("all", true, everything...), need: []string{Root, Package}, skipped: "no /usr/bin/sandmeterd"},
 		{name: "the package where the job says so", host: fakeHost("all,package", true, everything...), need: []string{Package}, failed: `lacks the prerequisite "package"`},

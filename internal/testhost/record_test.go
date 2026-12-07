@@ -27,6 +27,22 @@ func TestRecordRoundTrip(t *testing.T) {
 	if got := strings.Join(rec.Scope.CgroupParents, ","); got != "sandmeter,sandmeter.slice,ci" {
 		t.Errorf("cgroup parents = %s", got)
 	}
+	// The processes of the binaries and the sandboxes of the runtime
+	// directories a scope names are looked for again by whoever compares.
+	if got := strings.Join(rec.Scope.Binaries, ","); got != "/usr/bin/sandmeterd" {
+		t.Errorf("binaries = %s", got)
+	}
+	if got := strings.Join(rec.Scope.RunscRoots, ","); got != scope.StateRoots[0] {
+		t.Errorf("runsc roots = %s", got)
+	}
+	// Scopes are appended to one another, in the order given.
+	more := NewRecord(scope, Scope{Binaries: []string{"/opt/sandmeterd"}, RunscRoots: []string{"/run/runsc-2"}})
+	if got := strings.Join(more.Scope.Binaries, ","); got != "/usr/bin/sandmeterd,/opt/sandmeterd" {
+		t.Errorf("binaries of two scopes = %s", got)
+	}
+	if got := strings.Join(more.Scope.RunscRoots, ","); got != scope.StateRoots[0]+",/run/runsc-2" {
+		t.Errorf("runsc roots of two scopes = %s", got)
+	}
 	var buf bytes.Buffer
 	if err := rec.Write(&buf); err != nil {
 		t.Fatal(err)

@@ -34,6 +34,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -78,9 +79,11 @@ const (
 	IP = "ip"
 	// Systemd: systemd is the service manager of this host.
 	Systemd = "systemd"
-	// Internet: the test may reach hosts on the public internet. Nothing
-	// probes for it: it holds only where SANDMETER_REQUIRE says so, so that
-	// a test never dials out from a machine that did not ask for it.
+	// Internet: a container registry answers. It is probed, and only where
+	// SANDMETER_REQUIRE lists it: a test never dials out from a machine that
+	// did not ask for it, and where the job did ask, a runner without
+	// outbound network is a failure that says so instead of a dial error in
+	// the middle of a test.
 	Internet = "internet"
 	// Corpus: every tool of CorpusTools is installed.
 	Corpus = "corpus"
@@ -142,6 +145,8 @@ type host struct {
 	// isExec reports whether a path is a regular file that can be executed.
 	isExec   func(string) bool
 	hostname func() (string, error)
+	// registry returns nil when a container registry answers over HTTPS.
+	registry func() error
 }
 
 var realHost = host{
@@ -155,6 +160,52 @@ var realHost = host{
 		return err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0
 	},
 	hostname: os.Hostname,
+	registry: reachRegistry,
+}
+
+// registryURL is the address that the prerequisite Internet asks: the
+// version endpoint of the registry that holds the default image. Any answer
+// shows the registry is reachable, even the refusal that an anonymous
+// request to it gets.
+var registryURL = "https://registry-1.docker.io/v2/"
+
+// registryTimeout bounds the probe: a runner whose network drops packets
+// must fail quickly and clearly.
+const registryTimeout = 10 * time.Second
+
+// registryAnswers remembers what each address answered, so that a runner
+// without network waits for the probe once and not once per test.
+var registryAnswers struct {
+	sync.Mutex
+	byURL map[string]error
+}
+
+// reachRegistry asks registryURL, once per process.
+func reachRegistry() error {
+	registryAnswers.Lock()
+	defer registryAnswers.Unlock()
+	if err, ok := registryAnswers.byURL[registryURL]; ok {
+		return err
+	}
+	err := askRegistry(registryURL)
+	if registryAnswers.byURL == nil {
+		registryAnswers.byURL = map[string]error{}
+	}
+	registryAnswers.byURL[registryURL] = err
+	return err
+}
+
+func askRegistry(url string) error {
+	client := &http.Client{
+		Timeout: registryTimeout,
+		// An answer is enough; nothing is followed.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Get(url)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
 }
 
 // passed counts the calls of Require that found every prerequisite.
@@ -275,10 +326,13 @@ func (h host) has(p string, required map[string]bool) (ok bool, why string) {
 		}
 		return false, "systemd does not run this host (no /run/systemd/system)"
 	case Internet:
-		if required[Internet] {
-			return true, ""
+		if !required[Internet] {
+			return false, "reaching the internet is allowed only where " + EnvRequire + " lists it"
 		}
-		return false, "reaching the internet is allowed only where " + EnvRequire + " lists it"
+		if err := h.registry(); err != nil {
+			return false, "no container registry answers at " + registryURL + ": " + err.Error()
+		}
+		return true, ""
 	case Corpus:
 		var missing []string
 		for _, tool := range CorpusTools {
@@ -361,9 +415,9 @@ func (h host) has(p string, required map[string]bool) (ok bool, why string) {
 func Main(m *testing.M, more ...Scope) int {
 	return mainRun{
 		run:        m.Run,
-		requireEnv: os.Getenv(EnvRequire),
+		requireEnv: realHost.getenv(EnvRequire),
 		passed:     passed.Load,
-		compare:    os.Geteuid() == 0,
+		compare:    realHost.geteuid() == 0,
 		scope:      merge(more),
 		stderr:     os.Stderr,
 	}.do()
