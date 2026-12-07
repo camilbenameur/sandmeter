@@ -54,14 +54,19 @@ else
 fi
 
 # --- notes for this version ------------------------------------------------
-case $version in
-  v[0-9]*.[0-9]*.[0-9]*) ;;
-  Unreleased)
-    # A dry run has no version: it is held to the notes written so far.
-    if [ "$report" -ne 1 ]; then problem "\"Unreleased\" can only be reported on, not released"; fi
-    ;;
-  *) problem "\"$version\" is not a version tag (vX.Y.Z)" ;;
-esac
+# Invariant: the same pattern as the signer that packaging/verify/verify-release.sh
+# accepts (refs/tags/vN.N.N, with an optional pre-release part). A tag that
+# this accepts and that script refuses would be built, signed and drafted,
+# and then fail the check of its own signature.
+tag='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+if [[ $version =~ $tag ]]; then
+  :
+elif [ "$version" = Unreleased ]; then
+  # A dry run has no version: it is held to the notes written so far.
+  if [ "$report" -ne 1 ]; then problem "\"Unreleased\" can only be reported on, not released"; fi
+else
+  problem "\"$version\" is not a version tag (vX.Y.Z, optionally followed by -pre-release)"
+fi
 if ! "$root/packaging/release-notes.sh" "$version" >/dev/null; then
   problem "CHANGELOG.md has no notes for $version (see the message above)"
 fi

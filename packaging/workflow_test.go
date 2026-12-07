@@ -73,6 +73,23 @@ func TestReleaseReady(t *testing.T) {
 			t.Errorf("%q was accepted as a version to release", version)
 		}
 	}
+	// A tag is a version when the signer check of verify-release.sh would
+	// accept the workflow run it starts: one more or one fewer tag than
+	// that and a release would be built, signed and drafted, then fail
+	// the check of its own signature.
+	pattern, _ := signerPattern(t)
+	signer := regexp.MustCompile(pattern)
+	for _, tag := range []string{
+		"v0.1.0", "v0.2.0-rc.1", "v1.12.3", "v10.20.30-beta-2",
+		"v1.2.3+x", "v0.1.0+build1", "v1.2.3.4", "v1x.2y.3z", "v1.2", "v1", "v1.2.3-", "v1.2.3-rc_1", "v1.2.3 ", "vv1.2.3", "V1.2.3",
+	} {
+		accepted := signer.MatchString("https://github.com/camilbenameur/sandmeter/.github/workflows/release.yml@refs/tags/" + tag)
+		r := ready(tag)
+		refused := strings.Contains(r.stderr, "is not a version tag")
+		if refused == accepted {
+			t.Errorf("tag %q: the signer check accepts it = %v, release-ready.sh refuses it as a version = %v\n%s", tag, accepted, refused, r.stderr)
+		}
+	}
 	// A dry run reports and does not fail, and may look at the next notes.
 	if r := ready("--report", "v0.2.0"); r.code != 0 || !strings.Contains(r.stderr, "no notes for v0.2.0") {
 		t.Errorf("--report: status %d\n%s", r.code, r.stderr)
