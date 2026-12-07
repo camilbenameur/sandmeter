@@ -1,14 +1,14 @@
 //go:build linux
 
-// Package native is the backend written directly on Linux primitives:
-// user, PID, mount, UTS, IPC, network and cgroup namespaces, pivot_root,
-// overlayfs, cgroups v2, a seccomp filter, a reduced capability set, and a
-// veth pair with nftables egress rules. It does not use runc or any
-// container runtime.
+// This file, and every file whose name starts with legacy, is the first
+// native backend: the one the engine drives today through the prototype's
+// contract. It is kept as it was, unrepaired, until the engine moves onto the
+// backend in the other files of this package; the files go away then, and no
+// file of this package may refer to anything they declare.
 //
-// Each Exec starts a fresh set of namespaces whose PID 1 is the command
-// itself; when it exits, the kernel kills everything left in the sandbox.
-// What persists between Execs is the filesystem (the overlay's upper layer).
+// The first backend runs the command as process 1 of fresh namespaces, with a
+// veth pair and nftables rules for its network. What persists between two
+// commands is the filesystem (the overlay's upper layer).
 package native
 
 import (
