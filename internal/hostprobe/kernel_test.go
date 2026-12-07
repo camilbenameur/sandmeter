@@ -61,7 +61,7 @@ func TestKernelRelease(t *testing.T) {
 // the root tests ran, and only when the ids of the proxy are free.
 func TestEgressListenerFollowsTheKernel(t *testing.T) {
 	f := newFake()
-	c := want(t, f.run(t), CheckProxyListener, Yes, "egress-listener", "uid 1879113729")
+	c := want(t, f.run(t), CheckProxyListener, Yes, "concluded from continuous integration, not tried on this host", "egress-listener", "uid 1879113729")
 	if c.Fix != "" {
 		t.Errorf("fix line on a passing check: %q", c.Fix)
 	}
