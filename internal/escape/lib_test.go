@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/camilbenameur/sandmeter/internal/testhost"
 )
 
 // shells are the shells the library is tested under: the two an image is
@@ -75,8 +77,10 @@ func runLib(t *testing.T, shell []string, body string, env ...string) (stdout, s
 // once: "sh" is dash on one machine and bash on another, and running the
 // same interpreter twice under two names tests nothing more. The shell of
 // the sandbox's image is busybox ash, which only the second and third
-// entries cover: where CI is set, a machine that lacks dash or busybox
-// fails the tests instead of quietly testing less.
+// entries cover: where SANDMETER_REQUIRE is set (only the jobs that install
+// the shells set it), a machine that lacks dash or busybox fails the tests
+// instead of quietly testing less. Elsewhere, such as the plain unit job on
+// a runner without them, the missing shell is logged and skipped.
 func availableShells(t *testing.T) [][]string {
 	t.Helper()
 	var out [][]string
@@ -84,8 +88,12 @@ func availableShells(t *testing.T) [][]string {
 	for _, shell := range shells {
 		path, err := exec.LookPath(shell[0])
 		if err != nil {
-			if shell[0] != "sh" && os.Getenv("CI") == "true" {
-				t.Errorf("%s is not installed: the scripts must be tested under it where CI is set (apt-get install dash busybox-static)", shell[0])
+			if shell[0] != "sh" {
+				if missingShellIsFatal(os.Getenv) {
+					t.Errorf("%s is not installed: the scripts must be tested under it where %s is set (apt-get install dash busybox-static)", shell[0], testhost.EnvRequire)
+				} else {
+					t.Logf("%s is not installed: the scripts are not tested under it here (set %s to make this a failure)", shell[0], testhost.EnvRequire)
+				}
 			}
 			continue
 		}
@@ -100,6 +108,34 @@ func availableShells(t *testing.T) [][]string {
 		out = append(out, shell)
 	}
 	return out
+}
+
+// missingShellIsFatal says whether a shell that is not installed fails the
+// tests. Only SANDMETER_REQUIRE decides: CI=true is set on every runner,
+// including the ones of jobs that never installed dash or busybox.
+func missingShellIsFatal(getenv func(string) string) bool {
+	return getenv(testhost.EnvRequire) != ""
+}
+
+func TestMissingShellIsFatalOnlyWhereRequired(t *testing.T) {
+	env := func(kv map[string]string) func(string) string {
+		return func(k string) string { return kv[k] }
+	}
+	tests := []struct {
+		name string
+		env  map[string]string
+		want bool
+	}{
+		{"nothing set", nil, false},
+		{"a plain CI runner", map[string]string{"CI": "true"}, false},
+		{"required", map[string]string{testhost.EnvRequire: "all"}, true},
+		{"required on CI", map[string]string{"CI": "true", testhost.EnvRequire: "root"}, true},
+	}
+	for _, tt := range tests {
+		if got := missingShellIsFatal(env(tt.env)); got != tt.want {
+			t.Errorf("%s: missingShellIsFatal = %v, want %v", tt.name, got, tt.want)
+		}
+	}
 }
 
 func eachShell(t *testing.T, f func(t *testing.T, shell []string)) {
