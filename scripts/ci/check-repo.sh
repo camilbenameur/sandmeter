@@ -13,7 +13,8 @@
 #     changes, and the documents name the images the tests ran on.
 # (c) Every package with test files built only with the "integration" tag
 #     compares the host around those tests: its TestMain calls
-#     testhost.Main, or each of those files calls testhost.AssertClean.
+#     testhost.Main, or each of those files calls testhost.AssertClean. A call
+#     that only appears in a comment or in a string does not count.
 #     internal/kernelfacts is exempt: its TestMain makes its own comparison,
 #     which also covers the sysctls and threads only its tests touch.
 # (d) Every shell script under scripts/, packaging/ci/, internal/escape/ci/
@@ -78,16 +79,51 @@ for workflow in .github/workflows/*.yml .github/workflows/*.yaml; do
 done
 
 # (c)
+# strip_go FILE: the code of a Go file, without its comments and without the
+# text of its strings and runes, so that a call that is only named in them is
+# not taken for one.
+strip_go() {
+  awk '
+    BEGIN { mode = "code" }
+    {
+      n = length($0); out = ""
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1); d = substr($0, i, 2)
+        if (mode == "block") { if (d == "*/") { mode = "code"; i++ } ; continue }
+        if (mode == "raw") { if (c == "`") mode = "code"; continue }
+        if (mode == "str") { if (c == "\\") i++; else if (c == "\"") mode = "code"; continue }
+        if (mode == "rune") { if (c == "\\") i++; else if (c == "\047") mode = "code"; continue }
+        if (d == "//") break
+        if (d == "/*") { mode = "block"; i++; continue }
+        if (c == "`") { mode = "raw"; out = out " "; continue }
+        if (c == "\"") { mode = "str"; out = out " "; continue }
+        if (c == "\047") { mode = "rune"; out = out " "; continue }
+        out = out c
+      }
+      if (mode == "str" || mode == "rune") mode = "code"
+      print out
+    }' "$1"
+}
+# calls FILE REGEX: whether the code of the file matches.
+calls() {
+  strip_go "$1" | grep -qE "$2"
+}
+
 tagged=$(find . -type d \( -name '.?*' -o -name testdata \) -prune -o -type f -name '*_test.go' -print0 \
   | xargs -0 -r grep -lE '^//go:build (.*[ (&|])?integration($|[ )&|])' | sed 's|^\./||' | sort || true)
 for dir in $(printf '%s\n' "$tagged" | sed '/^$/d' | xargs -r -n1 dirname | sort -u); do
   [ "$dir" = internal/kernelfacts ] && continue
-  main=$(grep -lE '^func TestMain\(' "$dir"/*_test.go 2> /dev/null | xargs -r grep -l 'testhost\.Main(' || true)
-  if [ -n "$main" ]; then
+  has_main=
+  for file in "$dir"/*_test.go; do
+    if calls "$file" '^func TestMain\(' && calls "$file" 'testhost\.Main\('; then
+      has_main=1
+    fi
+  done
+  if [ -n "$has_main" ]; then
     continue
   fi
   for file in $(printf '%s\n' "$tagged" | grep -E "^$dir/[^/]+\$"); do
-    if ! grep -q 'testhost\.AssertClean(' "$file"; then
+    if ! calls "$file" 'testhost\.AssertClean\('; then
       report "leak:$dir" "$file" 1 "root tests that do not compare the host: call testhost.AssertClean in the tests of this file, or testhost.Main from the TestMain of the package"
     fi
   done

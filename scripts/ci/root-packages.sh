@@ -14,7 +14,9 @@
 # workflow that ran no root test would be green.
 set -euo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+# An optional argument names another module to read (the tests of this
+# script use it).
+cd "${1:-$(dirname "${BASH_SOURCE[0]}")/../..}"
 
 # files TAGS: one "package file" line per test file, as go list sees the
 # module with those build tags.

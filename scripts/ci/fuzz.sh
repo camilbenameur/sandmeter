@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs every fuzz target of the module for a given time.
 #
-#   fuzz.sh SECONDS
+#   fuzz.sh SECONDS [ROOT]     (ROOT: the module to fuzz; default: this repository)
 #
 # The targets are found, not listed: a function "func FuzzX(" in a test
 # file. Their seeds already run as ordinary tests with "go test"; this
@@ -13,10 +13,11 @@ set -euo pipefail
 
 seconds=${1:-}
 case $seconds in
-  "" | *[!0-9]*) echo "usage: fuzz.sh SECONDS" >&2; exit 2 ;;
+  "" | *[!0-9]*) echo "usage: fuzz.sh SECONDS [ROOT]" >&2; exit 2 ;;
 esac
+[ $# -le 2 ] || { echo "usage: fuzz.sh SECONDS [ROOT]" >&2; exit 2; }
 
-cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+cd "${2:-$(dirname "${BASH_SOURCE[0]}")/../..}"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -41,7 +42,7 @@ while IFS=: read -r file target; do
   if [ "$status" -ne 0 ]; then
     echo "::error file=${file#./}::fuzz: $target failed (the failing input is under $package/testdata/fuzz/$target)"
     failed=$((failed + 1))
-  elif grep -q 'no fuzz tests to fuzz\|no tests to run' "$work/out"; then
+  elif grep -q 'no fuzz tests to fuzz\|no tests to run\|no test files' "$work/out"; then
     echo "::error file=${file#./}::fuzz: $target was found in the source and did not run (a build tag excludes its file?)"
     failed=$((failed + 1))
   fi

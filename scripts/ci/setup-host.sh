@@ -55,13 +55,29 @@ curl -fsSL --retry 3 -o "$work/$archive" \
 # The product refuses a runsc that is a symbolic link or that somebody other
 # than root could replace. So runsc is installed as a regular file of root in
 # /usr/local/bin, with the helper programs of the release in gvisor-bin
-# beside it, as the archive lays them out. --no-same-owner: the files belong
-# to root whatever the archive says.
+# beside it, as the archive lays them out.
+#
+# The archive is unpacked into a directory of its own first, by the calling
+# user: the members are looked for there, whether the archive names them
+# "runsc" or "./runsc", and a layout that is not the expected one fails here
+# with the listing of the archive instead of in the middle of a tar command.
+# What is installed is copied from there and made root's explicitly.
 bin=/usr/local/bin
+extract=$work/extract
+mkdir "$extract"
+tar --zstd --no-same-owner --no-same-permissions -xf "$work/$archive" -C "$extract"
+runsc_src=$(find "$extract" -maxdepth 2 -type f -name runsc | head -n 1)
+helpers_src=$(find "$extract" -maxdepth 2 -type d -name gvisor-bin | head -n 1)
+if [ -z "$runsc_src" ] || [ -z "$helpers_src" ]; then
+  echo "setup-host.sh: $archive does not hold runsc and gvisor-bin as expected; it holds:" >&2
+  tar --zstd -tf "$work/$archive" | head -n 30 >&2
+  exit 1
+fi
 sudo rm -rf "$bin/runsc" "$bin/gvisor-bin"
-sudo tar --zstd --no-same-owner --no-same-permissions -xf "$work/$archive" -C "$bin" runsc gvisor-bin
-sudo chown -R 0:0 "$bin/runsc" "$bin/gvisor-bin"
-sudo chmod 0755 "$bin/runsc" "$bin/gvisor-bin"
+sudo install -o root -g root -m 0755 "$runsc_src" "$bin/runsc"
+sudo cp -R "$helpers_src" "$bin/gvisor-bin"
+sudo chown -R 0:0 "$bin/gvisor-bin"
+sudo chmod 0755 "$bin/gvisor-bin"
 sudo chmod -R go-w "$bin/gvisor-bin"
 
 # Check what was promised above, on the file and on every directory that
