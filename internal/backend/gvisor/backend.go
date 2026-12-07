@@ -249,13 +249,9 @@ func (b *backend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox
 	if err := s.makeWorkDirs(); err != nil {
 		return undo(fmt.Errorf("gvisor: %w", err))
 	}
-	stateDir := b.cfg.StateDir
-	if stateDir == "" {
-		stateDir = filepath.Dir(spec.Dir)
-	}
-	s.floor, err = b.sys.openFloor(stateDir, max(spec.Floor.MinFreeBytes, b.cfg.MinFreeBytes), max(spec.Floor.MinFreeInodes, b.cfg.MinFreeInodes))
+	s.floor, err = b.sys.openFloor(spec.Dir, max(spec.Floor.MinFreeBytes, b.cfg.MinFreeBytes), max(spec.Floor.MinFreeInodes, b.cfg.MinFreeInodes))
 	if err != nil {
-		return undo(fmt.Errorf("gvisor: the free-space guard of %s: %w", stateDir, err))
+		return undo(fmt.Errorf("gvisor: the free-space guard of %s: %w", spec.Dir, err))
 	}
 	return s, nil
 }

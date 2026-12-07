@@ -81,7 +81,7 @@ type system struct {
 	inPrivateMountNS func() bool
 	openParent       func(path string) (cgParent, error)
 	createTree       func(dir string, cfg layers.Config) (layerTree, error)
-	openFloor        func(stateDir string, minBytes, minInodes int64) (floorGuard, error)
+	openFloor        func(dir string, minBytes, minInodes int64) (floorGuard, error)
 	// runtimeProcs reads, from the host, the Sentry and the gofer among the
 	// processes of a group.
 	runtimeProcs func(pids []int) []sandbox.RuntimeProcess
@@ -114,13 +114,7 @@ func hostSystem() system {
 			}
 			return realTree{t}, nil
 		},
-		openFloor: func(stateDir string, minBytes, minInodes int64) (floorGuard, error) {
-			r, err := state.Open(stateDir, state.Options{})
-			if err != nil {
-				return nil, err
-			}
-			return realFloor{Floor: r.Floor(minBytes, minInodes), reg: r}, nil
-		},
+		openFloor:     newSpaceFloor,
 		chown:         os.Lchown,
 		runtimeProcs:  readRuntimeProcs,
 		unsearchable:  firstUnsearchable,
@@ -158,13 +152,6 @@ func (t realTree) Mount(ctx context.Context) (mountedRoot, error) {
 	}
 	return m, nil
 }
-
-type realFloor struct {
-	*state.Floor
-	reg *state.Registry
-}
-
-func (f realFloor) Close() error { return f.reg.Close() }
 
 // readRuntimeProcs reads /proc for the processes of a command's group and
 // returns the Sentry and the gofer with the user and group ids they really
