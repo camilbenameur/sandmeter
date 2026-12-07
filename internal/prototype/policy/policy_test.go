@@ -183,3 +183,17 @@ func TestHashIgnoresLayout(t *testing.T) {
 		t.Fatal("different policies, same hash")
 	}
 }
+
+// TestParseRefusesDeepNesting checks that a file nested past the public
+// package's limit is refused before the decoder sees it.
+func TestParseRefusesDeepNesting(t *testing.T) {
+	const depth = 9 // one more than publicpolicy.MaxNesting
+	doc := "limits = " + strings.Repeat("[", depth) + "1" + strings.Repeat("]", depth) + "\n"
+	_, err := Parse([]byte(doc))
+	if err == nil {
+		t.Fatal("Parse accepted a file nested 9 levels deep")
+	}
+	if !strings.Contains(err.Error(), "nests") {
+		t.Fatalf("error does not report the nesting: %v", err)
+	}
+}

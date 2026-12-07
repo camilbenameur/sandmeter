@@ -25,6 +25,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
+	publicpolicy "github.com/camilbenameur/sandmeter/policy"
 )
 
 // Policy is the on-disk policy format (TOML).
@@ -84,6 +85,12 @@ func Load(path string) (Policy, error) {
 // Parse decodes a TOML policy on top of Default and rejects unknown keys,
 // so a typo cannot silently disable a restriction.
 func Parse(data []byte) (Policy, error) {
+	// The decoder spends memory quadratic in the nesting and in the number of
+	// parts of a key, so a file that nests too deep is refused before it is
+	// decoded.
+	if err := publicpolicy.CheckNesting(data); err != nil {
+		return Policy{}, fmt.Errorf("policy: %w", err)
+	}
 	p := Default()
 	md, err := toml.Decode(string(data), &p)
 	if err != nil {
