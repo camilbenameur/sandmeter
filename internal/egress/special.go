@@ -68,6 +68,26 @@ func (e *forbiddenError) Error() string {
 	return fmt.Sprintf("the proxy does not connect to %s: %s", e.addr, e.why)
 }
 
+// denyPrefix checks one prefix of the operator's deny_extra and returns the
+// IPv4 prefix to use. The guard tests IPv4 addresses only, and a prefix of
+// another family contains none of them: an IPv6 prefix, or an IPv4-mapped
+// one such as ::ffff:169.254.0.0/112, would be accepted and then forbid
+// nothing. An IPv4-mapped prefix is therefore converted to the IPv4 prefix
+// it stands for, and anything else that is not IPv4 is refused. i is the
+// index of the entry, for the message.
+func denyPrefix(i int, p netip.Prefix) (netip.Prefix, error) {
+	if !p.IsValid() {
+		return p, fmt.Errorf("denied prefix %d is not a prefix", i)
+	}
+	if p.Addr().Is4In6() && p.Bits() >= 96 {
+		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96), nil
+	}
+	if !p.Addr().Is4() {
+		return p, fmt.Errorf("denied prefix %d (%s) is not an IPv4 prefix: the proxy connects over IPv4 only, so it would forbid nothing", i, p)
+	}
+	return p, nil
+}
+
 // guard decides whether an address may be connected to. One guard serves
 // one proxy.
 type guard struct {
