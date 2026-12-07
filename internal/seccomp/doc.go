@@ -101,5 +101,8 @@
 // legacy files; it is for this package's tests only.
 //
 // The legacy files hold the deny-list filter that the two backends still
-// build themselves, until they select a profile by name.
+// build themselves, until they select a profile by name. Until then the
+// guarantees above are the package's and not yet the backends': that filter
+// has no rule on socket families, fails open on a call it does not know, and
+// is installed on the calling thread only.
 package seccomp
