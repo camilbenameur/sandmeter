@@ -417,7 +417,7 @@ func (p *probe) checkOverlay(ctx context.Context) Check {
 		return unknown("", "%s", reason)
 	}
 	rb, err := p.host.MountOverlay(ctx, p.home.State())
-	err, left := splitLeftover(err)
+	left, err := splitLeftover(err)
 	var c Check
 	switch {
 	case errors.Is(err, errNotReady):
@@ -436,8 +436,7 @@ func (p *probe) checkTmpfsUpper(ctx context.Context) Check {
 	if ok, reason := p.mayMount(); !ok {
 		return unknown("", "%s", reason)
 	}
-	err := p.host.MountTmpfsUpper(ctx, p.home.State())
-	err, left := splitLeftover(err)
+	left, err := splitLeftover(p.host.MountTmpfsUpper(ctx, p.home.State()))
 	var c Check
 	switch {
 	case errors.Is(err, errNotReady):
@@ -455,11 +454,11 @@ func (p *probe) checkTmpfsUpper(ctx context.Context) Check {
 // splitLeftover separates what a trial left behind from what the trial
 // itself ended with. The trial's own error is nil when it went through, and
 // then what it found is still read.
-func splitLeftover(err error) (trial error, left *leftoverError) {
+func splitLeftover(err error) (left *leftoverError, trial error) {
 	if errors.As(err, &left) {
-		return left.trial, left
+		return left, left.trial
 	}
-	return err, nil
+	return nil, err
 }
 
 // withLeftover makes what a trial left behind the answer of its check: a
