@@ -147,7 +147,8 @@ jobs:
     name: root (${{ matrix.runner }}, ${{ matrix.package }})
     needs: root-plan
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # roottest.sh gives go test 25 minutes; the rest is the preparation.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -292,12 +293,21 @@ jobs:
           scripts/probe/host.sh --json out/host.json
           # The service starts on the first connection and stays: it is
           # started now, where the package has one, so that it is part of
-          # the state the suite is compared with.
+          # the state the suite is compared with. A unit that exists and
+          # does not start fails the step: the suite would start the
+          # service through its socket and the comparison would report it
+          # as a leftover. The suite must not restart the service either,
+          # because the pid of its process is part of the line that is
+          # compared.
           if systemctl cat sandmeter.service > /dev/null 2>&1; then
-            sudo systemctl start sandmeter.service || echo "::notice::sandmeter.service did not start before the suite"
+            sudo systemctl start sandmeter.service
           fi
+          # The helpers of the root side are named "exe" by the kernel: only
+          # the files the snapshot is told to look for find them.
           # shellcheck disable=SC2024 # the file is the job's; only the reading needs root
-          sudo bin/hoststate snapshot > out/host-before.json
+          sudo bin/hoststate snapshot \
+            -binary "$PWD/bin/sandmeter" -binary "$PWD/bin/sandmeterd" \
+            -binary /usr/bin/sandmeter -binary /usr/bin/sandmeterd > out/host-before.json
       - name: Escape suite
         run: scripts/ci/gate.sh escape -- internal/escape/ci/gate.sh
       - name: Upload the reports

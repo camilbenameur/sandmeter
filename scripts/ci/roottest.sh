@@ -3,12 +3,15 @@
 # and fails when the run proved nothing.
 #
 #   roottest.sh PKG                      run, print, judge
-#   roottest.sh --check STREAM [NAMES]   judge a recorded "go test -json" stream
+#   roottest.sh --check STREAM [NAMES [STATUS]]
+#                                        judge a recorded "go test -json" stream
+#                                        (STATUS: the exit status of go test, default 0)
 #
 # go test alone calls a run a success when no test ran, and when every test
 # skipped. Here the run fails
 #   - when go test fails;
-#   - when its output holds "no tests to run" or names no test file;
+#   - when go test says, about the package and not about a test, "no tests to
+#     run" or "no test files";
 #   - when no root test passed;
 #   - when a root test was skipped while SANDMETER_REQUIRE says "all": the
 #     runner was promised to have everything, so a skip is a broken runner or
@@ -21,11 +24,13 @@
 # per line; without it every test is taken for a root test.
 #
 # SANDMETER_REQUIRE and the other variables of the tests come from the
-# environment. The counts go to the job summary when there is one.
+# environment. ROOTTEST_TIMEOUT is the time go test gives the whole package
+# (default 25m: the job allows more, for the preparation of the runner). The
+# counts go to the job summary when there is one.
 set -euo pipefail
 
 usage() {
-  echo "usage: roottest.sh PKG | roottest.sh --check STREAM [NAMES]" >&2
+  echo "usage: roottest.sh PKG | roottest.sh --check STREAM [NAMES [STATUS]]" >&2
   exit 2
 }
 
@@ -34,6 +39,13 @@ usage() {
 # go command) are not events.
 events() {
   jq -Rr --arg action "$2" '(fromjson? | objects) | select(.Action == $action and .Test != null) | .Test' "$1" | sort -u
+}
+
+# package_says FILE PHRASE: whether go test itself says PHRASE, in an output
+# line of the package and not of a test. A test, or a helper it runs, may
+# print any phrase, a "go test" run on a fixture included.
+package_says() {
+  jq -Rr --arg phrase "$2" '(fromjson? | objects) | select(.Action == "output" and .Test == null and ((.Output // "") | contains($phrase))) | .Package // "?"' "$1" | grep -q .
 }
 
 # root_only NAMES: keeps, of the tests on standard input, those whose
@@ -73,10 +85,10 @@ check() {
   if jq -Rr '(fromjson? | objects) | select(.Action == "fail" and .Test == null) | .Package // "?"' "$stream" | grep -q . && [ -z "$failed" ]; then
     problem "the test binary failed outside any test (build, TestMain, timeout): see the output above"
   fi
-  if grep -q 'no tests to run' "$stream"; then
+  if package_says "$stream" 'no tests to run'; then
     problem "go test reports \"no tests to run\": nothing was verified"
   fi
-  if grep -q 'no test files' "$stream"; then
+  if package_says "$stream" 'no test files'; then
     problem "go test reports \"no test files\": nothing was verified"
   fi
   if [ -z "$root_passed" ]; then
@@ -119,14 +131,15 @@ root_tests() {
   tagged=$(go list -tags integration -f "$format" "$1" | sort)
   comm -13 <(printf '%s\n' "$plain") <(printf '%s\n' "$tagged") | sed '/^$/d' | while read -r file; do
     sed -n 's/^func \(Test[A-Za-z0-9_]*\)(.*/\1/p' "$dir/$file"
-  done | grep -vx TestMain | sort -u
+  done | { grep -vx TestMain || true; } | sort -u
 }
 
 [ $# -ge 1 ] || usage
 if [ "$1" = "--check" ]; then
-  [ $# -eq 2 ] || [ $# -eq 3 ] || usage
+  if [ $# -lt 2 ] || [ $# -gt 4 ]; then usage; fi
   [ -r "$2" ] || { echo "roottest.sh: cannot read $2" >&2; exit 2; }
-  check "$2" "${3:-}" 0
+  case ${4:-0} in *[!0-9]*) usage ;; esac
+  check "$2" "${3:-}" "${4:-0}"
   exit $?
 fi
 [ $# -eq 1 ] || usage
@@ -157,9 +170,18 @@ EOF
 chmod +x "$work/as-root"
 
 # -p 1: what a root test leaves on the host is compared host-wide, so two
-# test binaries never run at once.
-status=0
-go test -exec "$work/as-root" -race -tags integration -p 1 -count=1 -timeout 15m -json "$pkg" 2>&1 \
-  | tee "$work/stream" | human || status=${PIPESTATUS[0]}
+# test binaries never run at once. The status of go test is the first of the
+# three stages; a failure of the printer (the third) must not pass for a run
+# that went well either.
+set +e
+go test -exec "$work/as-root" -race -tags integration -p 1 -count=1 -timeout "${ROOTTEST_TIMEOUT:-25m}" -json "$pkg" 2>&1 \
+  | tee "$work/stream" | human
+stages=("${PIPESTATUS[@]}")
+set -e
+status=${stages[0]}
+if [ "$status" -eq 0 ] && { [ "${stages[1]}" -ne 0 ] || [ "${stages[2]}" -ne 0 ]; }; then
+  echo "::error::root tests: the output of go test could not be recorded or printed (tee status ${stages[1]}, jq status ${stages[2]}): the run cannot be judged"
+  status=1
+fi
 
 ROOTTEST_PACKAGE=$pkg check "$work/stream" "$work/names" "$status"
