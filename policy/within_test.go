@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -244,6 +245,33 @@ func TestViolationsFollowTheSchema(t *testing.T) {
 		"process.env", "process.env_pass[0]", "process.env_pass[1]", "process.workdir", "workspace.exclude[0]",
 	}
 	if got := Within(p, c).Keys(); !reflect.DeepEqual(got, want) {
+		t.Errorf("keys\n %q\nwant\n %q", got, want)
+	}
+}
+
+// TestCeilingViolationsFollowTheSchema: the faults of a ceiling are in the
+// order of the schema too, and not grouped by the index of a list.
+func TestCeilingViolationsFollowTheSchema(t *testing.T) {
+	_, err := ParseCeiling([]byte(`
+[ceiling.process]
+env_pass = ["a b"]
+[ceiling.syscalls]
+profile = "loose"
+[ceiling.network]
+mode = "proxy"
+allow = ["ok.example.com", "bad name", "also bad"]
+[ceiling.limits]
+cpu = nan
+`))
+	var vs Violations
+	if !errors.As(err, &vs) {
+		t.Fatalf("error %v, want Violations", err)
+	}
+	want := []string{
+		"ceiling.limits.cpu", "ceiling.network.allow[1]", "ceiling.network.allow[2]",
+		"ceiling.syscalls.profile", "ceiling.process.env_pass[0]",
+	}
+	if got := vs.Keys(); !reflect.DeepEqual(got, want) {
 		t.Errorf("keys\n %q\nwant\n %q", got, want)
 	}
 }

@@ -389,36 +389,52 @@ var schemaOrder = []string{
 	"workspace.exclude",
 }
 
-// place returns where a key stands in the schema, and the index of an
-// element of a list ("network.allow[2]"), -1 for the list itself. A key
-// that is not of the schema, such as the name of a control every session
-// needs, stands after all of them.
-func place(key string) (rank, index int) {
+// place returns where a key stands in the schema, the place of the key
+// under "ceiling." for a key of a ceiling, and the index of an element of a
+// list ("network.allow[2]"), -1 for the list itself. A key that is not of
+// the schema, such as the name of a control every session needs, stands
+// after all of them. The keys of a ceiling stand together, before those of
+// a policy, each group in the order of the schema.
+func place(key string) (rank, sub, index int) {
 	index = -1
 	if open := strings.IndexByte(key, '['); open > 0 && strings.HasSuffix(key, "]") {
 		if i, err := strconv.Atoi(key[open+1 : len(key)-1]); err == nil {
 			key, index = key[:open], i
 		}
 	}
-	if strings.HasPrefix(key, "ceiling.") {
-		key = "ceiling"
+	if rest, ok := strings.CutPrefix(key, "ceiling."); ok {
+		rank, _, _ = place(rest)
+		return placeOf("ceiling"), rank, index
 	}
+	if key == "ceiling" {
+		// The fault that is about the table as a whole (an unknown key)
+		// stands after the faults of its keys.
+		return placeOf(key), len(schemaOrder), index
+	}
+	return placeOf(key), 0, index
+}
+
+// placeOf returns the position of key in schemaOrder, or the length of it.
+func placeOf(key string) int {
 	for rank, k := range schemaOrder {
 		if k == key {
-			return rank, index
+			return rank
 		}
 	}
-	return len(schemaOrder), index
+	return len(schemaOrder)
 }
 
 // inSchemaOrder sorts violations by the place of their key, keeping the
 // order in which the violations of one key were found.
 func inSchemaOrder(vs Violations) Violations {
 	sort.SliceStable(vs, func(i, j int) bool {
-		ri, ii := place(vs[i].Key)
-		rj, ij := place(vs[j].Key)
+		ri, si, ii := place(vs[i].Key)
+		rj, sj, ij := place(vs[j].Key)
 		if ri != rj {
 			return ri < rj
+		}
+		if si != sj {
+			return si < sj
 		}
 		return ii < ij
 	})
