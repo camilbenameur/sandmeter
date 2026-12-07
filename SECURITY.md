@@ -15,8 +15,16 @@ Use the private vulnerability reporting of this repository: on its page,
 open the **Security** tab and choose **Report a vulnerability**. The report
 is visible only to the maintainers and to you.
 
-Do not open a public issue, a discussion or a pull request for a
-vulnerability, and do not include one in a bug report about something else.
+If the **Report a vulnerability** button is not there, private reporting is
+switched off for the repository and the maintainers have not noticed. Open
+a public issue that says only "I have a security report and need a private
+way to send it", with no detail of the flaw, no version and no code. A
+maintainer answers there with a private channel, and the issue is deleted
+once you have it.
+
+Apart from that one request, do not open a public issue, a discussion or a
+pull request for a vulnerability, and do not include one in a bug report
+about something else.
 
 A useful report has:
 
@@ -86,3 +94,8 @@ release: the checksums, the signature of the checksum file, and the build
 provenance. Do not install a file that fails one of them, and report it
 through the channel above: either the download was damaged, or the file
 did not come from this repository's release workflow.
+
+A pass proves that the release workflow of this repository made the files,
+for the version tag the file names carry. It is only as good as the control
+of who can create a version tag in the repository, which is a repository
+setting and not something a download can show.

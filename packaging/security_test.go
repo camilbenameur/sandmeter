@@ -32,6 +32,12 @@ func TestSecurityPolicy(t *testing.T) {
 		"A kernel vulnerability reachable through permitted system calls",
 		"The preview backend",
 		"Denial of service inside the documented limits",
+		// A reporter whose repository has private reporting switched off
+		// is told what to do, and is not left to a public issue with the
+		// details in it.
+		"button is not there",
+		"with no detail of the flaw",
+		"who can create a version tag",
 	} {
 		if !strings.Contains(flat, want) {
 			t.Errorf("the policy lacks %q", want)
