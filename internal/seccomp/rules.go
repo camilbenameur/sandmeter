@@ -107,10 +107,10 @@ var argRules = []argRule{
 	//
 	// The cost: a program that turns core dumps off for itself, as a
 	// security measure, treats a refusal as fatal: gpg exits with "can't
-	// disable core dumps", and the agents that keep secrets are likely to
-	// do the same. Both profiles refuse alike, so compat is no way out. Answering success and
-	// leaving the limit at 1 would spare them, and would be a deliberate
-	// lie to the program; it is not done.
+	// disable core dumps", and other programs that guard secrets may do
+	// the same. Both profiles refuse alike, so compat is no way out.
+	// Answering success and leaving the limit at 1 would spare them, and
+	// would be a deliberate lie to the program; it is not done.
 	{call: "prlimit64", arg: 1, values: []uint32{unix.RLIMIT_CORE}, pointer: 2, match: actEPERM, other: actAllow},
 	{call: "setrlimit", arg: 0, values: []uint32{unix.RLIMIT_CORE}, pointer: noPointer, match: actEPERM, other: actAllow},
 

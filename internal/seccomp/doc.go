@@ -33,14 +33,14 @@
 //
 // Two refusals break programs that are otherwise ordinary, in both profiles.
 // A program that sets the limit on core files to zero for itself, as gpg
-// does, takes the refusal for a fatal error: the
-// sandbox keeps that limit at 1 so that the host's core handler is never
-// started, and the filter does not let a command move it. And a program that
-// asks the kernel for the state of the clock with adjtimex or clock_adjtime,
-// as an ntp_gettime caller does, gets EPERM, where upstream allows it and the
-// kernel itself refuses only the tuning. Both are as the deny list this
-// package replaced had them. The corpus has an entry for gpg that pins the
-// first as a clean refusal.
+// does, takes the refusal for a fatal error: the sandbox keeps that limit at
+// 1 so that the host's core handler is never started, and the filter does
+// not let a command move it. The deny list this package replaced let that
+// call through, so this is new. And a program that asks the kernel for the
+// state of the clock with adjtimex or clock_adjtime, as an ntp_gettime
+// caller does, gets EPERM, where upstream allows it and the kernel itself
+// refuses only the tuning. The deny list refused those two as well. The
+// corpus has an entry for gpg that pins the first as a clean refusal.
 //
 // # Where the table comes from
 //
