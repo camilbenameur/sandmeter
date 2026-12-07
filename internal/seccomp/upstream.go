@@ -43,8 +43,8 @@ type deviation struct {
 // for the kept capabilities, one line each. Nothing is added: every call
 // and every argument value the default profile allows, upstream allows.
 var deviations = []deviation{
-	{"adjtimex", notAllowed, "refused: it reads and tunes the clock of the host; upstream leaves the tuning to CAP_SYS_TIME"},
-	{"clock_adjtime", notAllowed, "refused: the same call for any clock"},
+	{"adjtimex", notAllowed, "refused, as the deny list before it did: a sandbox has no use for the clock state of the host, and its tuning is for CAP_SYS_TIME, which no sandbox keeps; upstream allows it, so a caller that only reads the state (ntp_gettime) gets EPERM here"},
+	{"clock_adjtime", notAllowed, "refused for the same reason: the call for any clock"},
 	{"modify_ldt", notAllowed, "unchosen: it writes the descriptor table of an x86 process, which 64-bit programs have no use for"},
 	{"name_to_handle_at", notAllowed, "refused: it makes the file handles that open_by_handle_at, refused everywhere, turns into descriptors"},
 	{"process_vm_readv", notAllowed, "refused: it reads the memory of another process"},

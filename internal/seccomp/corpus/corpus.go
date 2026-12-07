@@ -210,6 +210,32 @@ EOF
 `,
 		},
 		{
+			Name:  "gpg",
+			Tools: []string{"gpg"},
+			// gpg sets the limit on core files to zero for itself and
+			// stops when the kernel refuses; the filter refuses it, in
+			// every profile, to keep the sandbox's limit where it is. The
+			// entry pins that cost: gpg either runs or says in one line
+			// why it cannot, and never fails in another way.
+			Script: `set -e
+mkdir -m 700 gnupg
+if GNUPGHOME=$PWD/gnupg gpg --batch --list-keys > out 2> err; then
+	exit 0
+fi
+grep -q "disable core dumps" err || { cat err >&2; exit 1; }
+`,
+		},
+		{
+			Name:  "getent",
+			Tools: []string{"getent"},
+			// The name service of the C library: it reads the hosts file
+			// and may open a socket to a name service daemon, a path the
+			// resolver of a Go program does not take.
+			Script: `set -e
+getent hosts localhost > /dev/null
+`,
+		},
+		{
 			Name:   "curl",
 			Tools:  []string{"curl"},
 			Script: "curl --version > /dev/null\n",
