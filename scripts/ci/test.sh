@@ -84,6 +84,8 @@ expect "gate: enforced, the command passes" 0 "" gate now -- "$work/pass.sh"
 expect "gate: enforced, the command fails with its own status" 3 "ran" gate now -- "$work/fail.sh"
 expect "gate: enforced, a missing script is a failure" 1 "does not exist" gate now -- "$work/absent.sh"
 expect "gate: enforced, a missing program is a failure" 1 "does not exist" gate now -- no-such-program-anywhere
+expect "gate: an enforced gate whose command is missing is an error annotation, not a warning" 1 "::error::gate now: " gate now -- "$work/absent.sh"
+refuse "gate: an enforced gate whose command is missing is never a warning" "::warning::" gate now -- "$work/absent.sh"
 expect "gate: pending, the command passes" 0 "::warning::pending gate later: passed" gate later -- "$work/pass.sh"
 expect "gate: pending, the command fails and the run goes on" 0 "::warning::pending gate later: failed" gate later -- "$work/fail.sh"
 expect "gate: pending, the command still runs" 0 "ran" gate later -- "$work/fail.sh"
@@ -121,6 +123,84 @@ expect "roottest: a stream that ends in a crash" 1 "no root test passed" env SAN
 expect "roottest: refuses to run tests as root outside CI" 1 "refusing to run outside CI" env -u CI "$here/roottest.sh" ./internal/cgroup
 expect "roottest: usage" 2 "usage" "$here/roottest.sh"
 
+# The words of go test about a package are held against the run; the same
+# words in the output of a test are not (a test that runs "go test" on a
+# fixture prints them).
+check_status() { SANDMETER_REQUIRE=all "$here/roottest.sh" --check "$data/roottest/$1.jsonl" "$names" "$2"; }
+expect "roottest: go test reports a package without test files" 1 'go test reports "no test files"' check_status no-test-files 0
+refuse "roottest: the same words in the output of a test are not go test's" "nothing was verified" check_status test-prints-phrase 0
+expect "roottest: the same words in the output of a test leave the verdict alone" 0 "passed 5" check_status test-prints-phrase 0
+expect "roottest: a status of go test that is not 0 fails a stream that looks fine" 1 "go test failed (status 1)" check_status all-pass 1
+expect "roottest: a test binary that failed after every test passed" 1 "failed outside any test" check_status package-fail 0
+expect "roottest: the same, with the status go test gives it" 1 "go test failed (status 1)" check_status package-fail 1
+expect "roottest: a status that is not a number" 2 "usage" check_status all-pass x
+
+# The real path, on a module of its own, with a stand-in for sudo that keeps
+# the test binary unprivileged and a go that records how it was called: the
+# flags that make the run mean something must be there, and a test binary
+# that exits 1 although every test passed (what testhost.Main does to a run
+# that left the host changed) must read as a failure.
+fixmod=$work/rootmod
+mkdir -p "$fixmod/pkg" "$work/rootbin"
+printf 'module example.test/rootfix\n\ngo 1.21\n' > "$fixmod/go.mod"
+printf 'package pkg\n' > "$fixmod/pkg/pkg.go"
+printf 'package pkg\n\nimport "testing"\n\nfunc TestPlain(t *testing.T) {}\n' > "$fixmod/pkg/pkg_test.go"
+cat > "$work/rootbin/sudo" << 'EOF'
+#!/bin/sh
+# Stands in for sudo: records the call and runs it as the calling user.
+echo "$*" >> "$ROOTFIX_SUDO_LOG"
+[ "$1" = "-E" ] && shift
+exec "$@"
+EOF
+real_go=$(command -v go)
+cat > "$work/rootbin/go" << EOF
+#!/bin/sh
+echo "\$*" >> "\$ROOTFIX_GO_LOG"
+exec "$real_go" "\$@"
+EOF
+chmod +x "$work/rootbin/sudo" "$work/rootbin/go"
+# rootfix BODY: the root tests of the fixture package, from the text of a
+# Go file that is only built with the tag.
+rootfix() {
+  printf '//go:build integration\n\npackage pkg\n\nimport (\n\t"os"\n\t"testing"\n)\n\nvar _ = os.Exit\n\n%s\n' "$1" > "$fixmod/pkg/root_integration_test.go"
+}
+# rootrun [ENV...]: runs the real path on the fixture package.
+rootrun() {
+  : > "$work/go.log"
+  : > "$work/sudo.log"
+  (cd "$fixmod" && env CI=true GOWORK=off GOFLAGS= GOTOOLCHAIN=local \
+    PATH="$work/rootbin:$PATH" ROOTFIX_GO_LOG="$work/go.log" ROOTFIX_SUDO_LOG="$work/sudo.log" \
+    "$@" "$here/roottest.sh" ./pkg)
+}
+rootfix 'func TestRoot(t *testing.T) {}'
+expect "roottest: the real path, a passing root test" 0 "root tests: passed 2, failed 0, skipped 0 (root tests: passed 1, skipped 0)" rootrun SANDMETER_REQUIRE=all
+for flag in "-exec " "-race" "-tags integration" "-p 1 " "-count=1" "-timeout 25m" "-json"; do
+  expect "roottest: the real path runs go test with $flag" 0 "" sh -c 'grep "^test " "$1" | grep -qF -- "$2"' sh "$work/go.log" "$flag"
+done
+expect "roottest: the real path runs the test binary through sudo, keeping the environment" 0 "" grep -q '^-E env PATH=' "$work/sudo.log"
+rootrun SANDMETER_REQUIRE=all ROOTTEST_TIMEOUT=7m > /dev/null 2>&1
+expect "roottest: the time go test is given is the variable's" 0 "" grep -q -- '-timeout 7m' "$work/go.log"
+rootfix 'func TestMain(m *testing.M) {
+	m.Run()
+	os.Exit(1)
+}
+
+func TestRoot(t *testing.T) {}'
+expect "roottest: the real path, a binary that exits 1 after every test passed" 1 "failed outside any test" rootrun SANDMETER_REQUIRE=all
+rootrun GITHUB_STEP_SUMMARY="$work/rootsummary" > /dev/null 2>&1
+expect "roottest: the real path, the summary holds the verdict" 0 "Verdict: FAIL" cat "$work/rootsummary"
+rootfix 'func TestRoot(t *testing.T) { t.Fatal("broken") }'
+expect "roottest: the real path, a failing root test" 1 "failed: TestRoot" rootrun SANDMETER_REQUIRE=all
+rootfix 'func TestRoot(t *testing.T) { t.Skip("needs something") }'
+expect "roottest: the real path, a skipped root test where all is required" 1 "skipped although SANDMETER_REQUIRE=all" rootrun SANDMETER_REQUIRE=all
+rootfix 'func TestRoot(t *testing.T) {
+	t.Log("testing: warning: no tests to run")
+}'
+expect "roottest: the real path, a test that prints the words of go test" 0 "passed 2" rootrun SANDMETER_REQUIRE=all
+printf 'package pkg\n' > "$fixmod/pkg/root_integration_test.go"
+expect "roottest: the real path, a package without a root test" 1 "declares no test in a file built only with the integration tag" rootrun SANDMETER_REQUIRE=all
+rm -f "$fixmod/pkg/root_integration_test.go"
+
 # ------------------------------------------------------- root-packages.sh
 
 packages=$("$here/root-packages.sh" 2>&1)
@@ -136,6 +216,26 @@ expect "root-packages: one line, as a job output must be" 0 "1" sh -c 'printf "%
 expect "root-packages: holds internal/cgroup" 0 "true" jq 'index("./internal/cgroup") != null' <<< "$packages"
 expect "root-packages: leaves internal/kernelfacts to its own workflow" 0 "true" jq 'index("./internal/kernelfacts") == null' <<< "$packages"
 expect "root-packages: holds no package without a root test" 0 "true" jq 'index("./internal/testhost") == null and index("./policy") == null' <<< "$packages"
+
+# On a tree of its own: the packages with a file built only with the tag are
+# listed, and the two that have a job of their own are not.
+rp=$work/rpmod
+mkdir -p "$rp/a" "$rp/test/e2e" "$rp/internal/kernelfacts" "$rp/plain"
+printf 'module example.test/rp\n\ngo 1.21\n' > "$rp/go.mod"
+for pkg in a test/e2e internal/kernelfacts plain; do
+  name=$(basename "$pkg")
+  printf 'package %s\n' "$name" > "$rp/$pkg/$name.go"
+  printf 'package %s\n\nimport "testing"\n\nfunc TestUnit(t *testing.T) {}\n' "$name" > "$rp/$pkg/${name}_test.go"
+  if [ "$pkg" != plain ]; then
+    printf '//go:build integration\n\npackage %s\n\nimport "testing"\n\nfunc TestRoot(t *testing.T) {}\n' "$name" > "$rp/$pkg/${name}_integration_test.go"
+  fi
+done
+rpgo() { env GOWORK=off GOFLAGS= GOTOOLCHAIN=local "$here/root-packages.sh" "$1"; }
+expect "root-packages: a tree lists its root packages, and only them" 0 '["./a"]' rpgo "$rp"
+refuse "root-packages: test/e2e has a job of its own" "e2e" rpgo "$rp"
+refuse "root-packages: internal/kernelfacts has a job of its own" "kernelfacts" rpgo "$rp"
+rm -f "$rp/a/a_integration_test.go"
+expect "root-packages: a tree with no root test is an error, not an empty matrix" 1 "the root jobs would run nothing" rpgo "$rp"
 
 # ---------------------------------------------------------- check-repo.sh
 
@@ -228,6 +328,16 @@ expect "check-repo: a pending package does not fail the check" 0 "::warning::pen
 printf 'package a\n\nfunc TestMain(m *testing.M) {\n\tos.Exit(testhost.Main(m))\n}\n' > "$t/internal/a/main_test.go"
 expect "check-repo: a pending package that complies reads passed" 0 "::warning::pending gate leak:internal/a: passed" check_repo "$t"
 
+# A call that is only named, in a comment or in a string, is not a call.
+t=$(tree named)
+mkdir -p "$t/internal/a"
+printf '//go:build integration\n\npackage a\n\n// testhost.AssertClean(t) would do it.\n/* testhost.AssertClean(t)\n   again */\nfunc TestX(t *testing.T) {\n\tprintln("testhost.AssertClean(t)")\n\tprintln(`testhost.AssertClean(t)`)\n\t_ = \x27(\x27\n}\n' > "$t/internal/a/a_integration_test.go"
+expect "check-repo: a call named in a comment or a string is not a call" 1 "file=internal/a/a_integration_test.go,line=1::root tests that do not compare the host" check_repo "$t"
+printf 'package a\n\n// func TestMain(m *testing.M) { os.Exit(testhost.Main(m)) }\n' > "$t/internal/a/main_test.go"
+expect "check-repo: a TestMain that is only in a comment" 1 "a_integration_test.go" check_repo "$t"
+printf '//go:build integration\n\npackage a\n\nfunc TestX(t *testing.T) {\n\t/* x */ testhost.AssertClean(t) // after a comment\n}\n' > "$t/internal/a/a_integration_test.go"
+expect "check-repo: a call after a comment on the same line is a call" 0 "holds its rules" check_repo "$t"
+
 t=$(tree scripts)
 mkdir -p "$t/scripts/ci/testdata" "$t/packaging/ci" "$t/test/e2e/scripts" "$t/internal/escape/ci"
 printf '#!/bin/sh\necho ok\n' > "$t/scripts/ci/plain.sh"
@@ -298,6 +408,129 @@ expect "fuzz: usage" 2 "usage" "$here/fuzz.sh"
 expect "fuzz: the time is a number of seconds" 2 "usage" "$here/fuzz.sh" 30s
 expect "setup-host: refuses to change a machine that is not a CI runner" 1 "refusing to run outside CI" env -u CI "$here/setup-host.sh"
 expect "kill-tests: refuses to run outside CI" 1 "refusing to run outside CI" env -u CI "$here/kill-tests.sh"
+
+# fuzz.sh on modules of its own: a target that runs, no target at all, and a
+# target whose file a build tag excludes (go test then says only that the
+# package has no test files, and succeeds).
+fz=$work/fuzzmod
+mkdir -p "$fz/good" "$fz/tagged"
+printf 'module example.test/fz\n\ngo 1.21\n' > "$fz/go.mod"
+printf 'package good\n' > "$fz/good/good.go"
+printf 'package good\n\nimport "testing"\n\nfunc FuzzGood(f *testing.F) {\n\tf.Add([]byte("a"))\n\tf.Fuzz(func(t *testing.T, b []byte) {})\n}\n' > "$fz/good/good_test.go"
+printf 'package tagged\n' > "$fz/tagged/tagged.go"
+fuzzrun() { env GOWORK=off GOFLAGS= GOTOOLCHAIN=local "$here/fuzz.sh" 1 "$1"; }
+expect "fuzz: a fuzz target is run" 0 "1 targets, 0 failed" fuzzrun "$fz"
+printf '//go:build never\n\npackage tagged\n\nimport "testing"\n\nfunc FuzzTagged(f *testing.F) { f.Fuzz(func(t *testing.T, b []byte) {}) }\n' > "$fz/tagged/tagged_test.go"
+expect "fuzz: a target that a build tag excludes did not run, and that is an error" 1 "FuzzTagged was found in the source and did not run" fuzzrun "$fz"
+rm -rf "$fz/tagged" "$fz/good/good_test.go"
+expect "fuzz: no target at all is an error" 1 "no fuzz target was found" fuzzrun "$fz"
+
+ci_file=$repo/.github/workflows/ci.yml
+# Every snapshot a script or the workflow takes names the binaries whose
+# helpers it must find: the root side re-executes /proc/self/exe, which the
+# kernel calls "exe", and no rule on names sees such a process.
+unnamed=$(
+  for f in "$here/kill-tests.sh" "$here/quickstart.sh" "$ci_file"; do
+    sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' "$f" | grep -E 'hoststate"? snapshot' | grep -vE '^[[:space:]]*#' | grep -vF -- '-binary' | sed "s|^|$(basename "$f"): |"
+  done
+)
+if [ -z "$unnamed" ]; then
+  ok "hoststate: every snapshot of a script and of the workflow names binaries"
+else
+  bad "hoststate: every snapshot of a script and of the workflow names binaries" "$unnamed"
+fi
+
+# kill-tests.sh against stand-ins for the commands it drives and for sudo:
+# what it asks of them, and what it makes of their answers.
+kt=$work/kt
+mkdir -p "$kt/bin" "$kt/path"
+cat > "$kt/path/sudo" << 'EOF'
+#!/bin/sh
+exec "$@"
+EOF
+cat > "$kt/bin/sandmeter" << 'EOF'
+#!/bin/sh
+echo "sandmeter $*" >> "$FAKE_LOG"
+[ "$1" = run ] || exit 2
+shift
+[ "$1" = -- ] && shift
+case "$*" in
+  true)
+    if [ -n "${FAKE_RUN_STATUS:-}" ]; then
+      echo "sandmeter: ${FAKE_RUN_MESSAGE:-the command failed}" >&2
+      exit "$FAKE_RUN_STATUS"
+    fi
+    exit 0
+    ;;
+  "sh -c yes")
+    if [ -n "${FAKE_NO_WORKLOAD:-}" ]; then
+      echo "sandmeter: could not start the sandbox" >&2
+      exit 125
+    fi
+    ;;
+esac
+if [ "$1" = sleep ] && [ -n "${FAKE_IGNORE_HUP:-}" ]; then
+  # An ignored signal stays ignored through exec: the client is the sleep.
+  trap '' HUP
+  exec "$@"
+fi
+if [ "$1" = sleep ] && [ -n "${FAKE_EXIT_ON_HUP:-}" ]; then
+  # From the second command on (the first is the one SIGKILL ends): a client
+  # that answers SIGHUP by exiting normally, leaving its command behind.
+  echo x >> "$FAKE_LOG.sleeps"
+  if [ "$(wc -l < "$FAKE_LOG.sleeps")" -ge 2 ]; then
+    trap 'exit 0' HUP
+    "$@" &
+    wait $!
+    exit 0
+  fi
+fi
+exec "$@"
+EOF
+cat > "$kt/bin/sandmeterd" << 'EOF'
+#!/bin/sh
+echo "sandmeterd $*" >> "$FAKE_LOG"
+[ "$1" = gc ] || exit 2
+if [ -n "${FAKE_GC_STATUS:-}" ]; then
+  echo "${FAKE_GC_MESSAGE:-sandmeterd: gc failed}" >&2
+  exit "$FAKE_GC_STATUS"
+fi
+exit 0
+EOF
+cat > "$kt/bin/hoststate" << 'EOF'
+#!/bin/sh
+echo "hoststate $*" >> "$FAKE_LOG"
+case "$1" in
+  snapshot) echo '{}' ;;
+  diff)
+    [ "${FAKE_DIFF_STATUS:-0}" -eq 0 ] || echo "+ process: sandmeterd (pid 1, fake)"
+    exit "${FAKE_DIFF_STATUS:-0}"
+    ;;
+esac
+EOF
+chmod +x "$kt"/path/sudo "$kt"/bin/*
+killtests() {
+  : > "$kt/log"
+  rm -f "$kt/log.sleeps"
+  env CI=true KILL_TESTS_SECONDS="7.$RANDOM" KILL_TESTS_GRACE=4 FAKE_LOG="$kt/log" PATH="$kt/path:$PATH" "$@" "$here/kill-tests.sh" "$kt/bin"
+}
+expect "kill-tests: against commands that behave" 0 "two commands at once: the host is clean" killtests
+snaps=$(grep -c 'hoststate snapshot' "$kt/log")
+named=$(grep -c "hoststate snapshot -binary $kt/bin/sandmeter -binary $kt/bin/sandmeterd -binary /usr/bin/sandmeter -binary /usr/bin/sandmeterd" "$kt/log")
+if [ "$snaps" -eq 4 ] && [ "$named" -eq 4 ]; then
+  ok "kill-tests: every snapshot names the built and the installed binaries"
+else
+  bad "kill-tests: every snapshot names the built and the installed binaries" "$snaps snapshots, $named of them naming the binaries" "$(cat "$kt/log")"
+fi
+expect "kill-tests: a binary that has no gc command yet is absent" 127 "do not have this command yet" killtests FAKE_GC_STATUS=2 'FAKE_GC_MESSAGE=sandmeterd: unknown command "gc"'
+expect "kill-tests: a binary that says it is not built is absent" 127 "do not have this command yet" killtests FAKE_GC_STATUS=125 'FAKE_GC_MESSAGE=sandmeterd: the root service is not built in this version'
+expect "kill-tests: a gc that fails is a failure, not an absent gate" 1 "a defect of the command, not an absent one" killtests FAKE_GC_STATUS=1 'FAKE_GC_MESSAGE=sandmeterd: cannot open the state directory'
+expect "kill-tests: a direct mode that fails is a failure, not an absent gate" 1 "a defect of the command, not an absent one" killtests FAKE_RUN_STATUS=125 'FAKE_RUN_MESSAGE=could not set up the sandbox'
+expect "kill-tests: a run command that is a usage error is absent" 127 "do not have this command yet" killtests FAKE_RUN_STATUS=2 'FAKE_RUN_MESSAGE=sandmeter: usage'
+expect "kill-tests: a host that is not as it was" 1 "the host is not as it was before the command" killtests FAKE_DIFF_STATUS=1
+expect "kill-tests: a client that ignores SIGHUP" 1 "the client was still there 4 s after SIGHUP" killtests FAKE_IGNORE_HUP=1
+expect "kill-tests: a client that ends by itself instead of by SIGHUP" 1 "it did not end by the signal" killtests FAKE_EXIT_ON_HUP=1
+expect "kill-tests: a command that never ran does not make a clean host" 1 "the command did not run: head received" killtests FAKE_NO_WORKLOAD=1
 expect "quickstart: refuses to run outside CI" 1 "refusing to run outside CI" env -u CI "$here/quickstart.sh"
 # The release the script installs has its checksum committed, for both
 # architectures the jobs run on.
