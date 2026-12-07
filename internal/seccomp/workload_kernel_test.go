@@ -188,8 +188,9 @@ func checkHTTP() error {
 }
 
 // checkDNS resolves localhost, by the resolver this binary would use and by
-// the one written in Go: the first may be the C library's, which opens
-// sockets of its own.
+// the one written in Go. A test binary built without cgo has no C library
+// resolver, so the first is Go's too; the getent entry of the corpus is what
+// runs the C library's, which opens sockets of its own.
 func checkDNS() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -278,7 +279,11 @@ func TestGoRuntimeUnderDefaultProfile(t *testing.T) {
 			case !reported:
 				t.Errorf("the helper did not get as far as this check (helper error: %v)", err)
 			case strings.HasPrefix(line, "skip "):
-				t.Skip(line)
+				if corpusRequired() {
+					t.Errorf("%s, and %s says the corpus must run here: this is a failure, not a skip", line, testhost.EnvRequire)
+				} else {
+					t.Skip(line)
+				}
 			case !strings.HasPrefix(line, "ok "):
 				t.Error(line)
 			}
@@ -309,13 +314,23 @@ func corpusHelper(string) int {
 	return 2
 }
 
-// corpusRequired reports whether the tools of the corpus must be present:
-// SANDMETER_REQUIRE lists "corpus", or says "all". The variable is read here
-// and not through testhost.Require because the list of prerequisites that
-// function knows is closed and does not have the word yet.
+// corpusRequired reports whether the tools of the corpus must be present, and
+// the checks that need a feature of the host must not be skipped for the lack
+// of it: SANDMETER_REQUIRE lists "corpus", or says "all".
 func corpusRequired() bool {
+	return requiredByEnv("corpus")
+}
+
+// requiredByEnv reports whether SANDMETER_REQUIRE lists word, or says "all".
+// The variable is read here and not through testhost.Require, because the
+// list of prerequisites that function knows is closed and does not have the
+// words of this package ("corpus" and "probes"): with them in the variable,
+// a test that called testhost.Require or testhost.Main would stop with "not a
+// prerequisite". Until testhost knows them, no test in a binary that has
+// this file may call either.
+func requiredByEnv(word string) bool {
 	for _, name := range strings.Split(os.Getenv(testhost.EnvRequire), ",") {
-		if name = strings.TrimSpace(name); name == "corpus" || name == "all" {
+		if name = strings.TrimSpace(name); name == word || name == "all" {
 			return true
 		}
 	}
@@ -336,6 +351,23 @@ func TestCorpusRequired(t *testing.T) {
 		t.Setenv(testhost.EnvRequire, value)
 		if got := corpusRequired(); got != want {
 			t.Errorf("%s=%q: corpus required = %v, want %v", testhost.EnvRequire, value, got, want)
+		}
+	}
+}
+
+func TestRequiredByEnv(t *testing.T) {
+	for value, want := range map[string]bool{
+		"":                false,
+		"corpus":          false,
+		"probes":          true,
+		"root,probes":     true,
+		" probes , root ": true,
+		"all":             true,
+		"probe":           false,
+	} {
+		t.Setenv(testhost.EnvRequire, value)
+		if got := requiredByEnv("probes"); got != want {
+			t.Errorf("%s=%q: probes required = %v, want %v", testhost.EnvRequire, value, got, want)
 		}
 	}
 }
@@ -376,12 +408,24 @@ func TestCorpusUnderDefaultProfile(t *testing.T) {
 
 	for _, entry := range corpus.Entries() {
 		t.Run(entry.Name, func(t *testing.T) {
+			missing := func(tool, why string) {
+				if corpusRequired() {
+					t.Fatalf("%s %s, and %s says the corpus must run here: this is a failure, not a skip", tool, why, testhost.EnvRequire)
+				}
+				t.Skipf("%s %s (set %s=corpus to make this a failure)", tool, why, testhost.EnvRequire)
+			}
 			for _, tool := range entry.Tools {
 				if _, err := exec.LookPath(tool); err != nil {
-					if corpusRequired() {
-						t.Fatalf("%s is not installed, and %s says the corpus must run here: this is a failure, not a skip", tool, testhost.EnvRequire)
+					missing(tool, "is not installed")
+				}
+				// The parent found the tool as itself. Started as root, the
+				// helper runs as an unprivileged uid, and a toolchain
+				// under a directory closed to others (the home directory
+				// of a hosted runner is mode 750) is not there for it.
+				if os.Geteuid() == 0 {
+					if _, _, err := run(t, "command -v "+tool+" > /dev/null\n"); err != nil {
+						missing(tool, fmt.Sprintf("is installed but cannot be reached by uid %d, which the helper runs as", unprivilegedID))
 					}
-					t.Skipf("%s is not installed (set %s=corpus to make this a failure)", tool, testhost.EnvRequire)
 				}
 			}
 			stdout, stderr, err := run(t, entry.Script)

@@ -16,6 +16,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/camilbenameur/sandmeter/internal/testhost"
 )
 
 func init() {
@@ -54,7 +56,11 @@ type kernelProbe struct {
 	// without says what the kernel answers an unprivileged process when
 	// there is no filter, where that is known and different: it is what
 	// makes the probe proof that the filter acted. Empty when the answer is
-	// the same either way.
+	// the same either way, as for a call the filter is meant to let
+	// through. The helper makes each call once before it installs the
+	// filter. A probe with a "without" whose unfiltered answer is already
+	// the wanted one proves nothing on this kernel: the test reports it as
+	// inconclusive and does not count it as passed.
 	without string
 }
 
@@ -112,7 +118,7 @@ func kernelProbes() []kernelProbe {
 	var pair [2]int32
 	var ptn uint32
 
-	return []kernelProbe{
+	probes := []kernelProbe{
 		// The four families are allowed, with or without a high half that
 		// the kernel does not read.
 		{name: "socket-unix", call: func() syscall.Errno {
@@ -151,10 +157,6 @@ func kernelProbes() []kernelProbe {
 		{name: "socketpair-inet", call: func() syscall.Errno {
 			return raw(unix.SYS_SOCKETPAIR, unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0, uintptr(unsafe.Pointer(&pair)))
 		}, want: eafnosupport, without: "EOPNOTSUPP"},
-
-		// A number above the table is not implemented, whatever a newer
-		// kernel has put there.
-		{name: "above-the-table", call: func() syscall.Errno { return raw(uintptr(a.highest()) + 30) }, want: enosys},
 
 		// Namespaces.
 		{name: "unshare", call: func() syscall.Errno { return raw(unix.SYS_UNSHARE, 0) }, want: eperm, without: "success: it asks for nothing"},
@@ -218,15 +220,35 @@ func kernelProbes() []kernelProbe {
 		{name: "sethostname", call: func() syscall.Errno { return raw(unix.SYS_SETHOSTNAME, 0, 0) }, want: enosys, wantCompat: eperm, without: "EPERM"},
 		{name: "get_mempolicy", call: func() syscall.Errno { return raw(unix.SYS_GET_MEMPOLICY, 0, 0, 0, 0, 0) }, want: enosys, wantCompat: []syscall.Errno{0, unix.ENOSYS}, without: "success, or ENOSYS on a kernel built without NUMA"},
 	}
+	if runtime.GOARCH == "amd64" {
+		// A number with the x32 bit set, through the native instruction:
+		// not implemented. A kernel built with the x32 interface runs
+		// getpid for it; one built without answers ENOSYS itself, and the
+		// probe is then inconclusive. A number above the table needs no
+		// probe here: the kernel answers ENOSYS for it unfiltered, and the
+		// emulator covers what the filter does with it.
+		probes = append(probes, kernelProbe{name: "x32-number", call: func() syscall.Errno {
+			return raw(x32Base | unix.SYS_GETPID)
+		}, want: enosys, without: "success on a kernel with the x32 interface, ENOSYS on one without it"})
+	}
+	return probes
 }
 
-// profileHelper installs the profile named by its argument and prints one
-// line per probe: "probe <name> errno=<number>".
+// profileHelper makes every probe once without a filter, installs the
+// profile named by its argument and makes them again. It prints one line
+// per probe and round: "before <name> errno=<number>" and "probe <name>
+// errno=<number>".
 func profileHelper(profile string) int {
 	// Every probe runs on this thread, so that the last check compares it
 	// with another one.
 	runtime.LockOSThread()
 	probes := kernelProbes()
+	// The unfiltered answers say whether a probe can show that the filter
+	// acted: a kernel without the module, or a host policy that already
+	// refuses the call, gives the answer the filter is expected to give.
+	for _, p := range probes {
+		fmt.Printf("before %s errno=%d\n", p.name, p.call())
+	}
 	if err := installNamed(profile); err != nil {
 		fmt.Println("FAIL install:", err)
 		return 2
@@ -248,6 +270,10 @@ func profileHelper(profile string) int {
 // answers to a caller.
 func TestProfilesInRealKernel(t *testing.T) {
 	if _, err := os.Stat("/bin/true"); err != nil {
+		// The fork and clone probes start it.
+		if corpusRequired() {
+			t.Fatalf("/bin/true is not available, and %s says the corpus must run here: this is a failure, not a skip", testhost.EnvRequire)
+		}
 		t.Skip("/bin/true is not available")
 	}
 	for _, profile := range []string{profileDefault, profileCompat} {
@@ -256,42 +282,55 @@ func TestProfilesInRealKernel(t *testing.T) {
 			if err != nil {
 				t.Fatalf("the helper failed: %v\n%s", err, helperOutput(stdout, stderr))
 			}
-			got := map[string]syscall.Errno{}
+			got, before := map[string]syscall.Errno{}, map[string]syscall.Errno{}
 			sharedFiles := false
 			for _, line := range strings.Split(stdout, "\n") {
 				f := strings.Fields(line)
 				switch {
-				case len(f) == 3 && f[0] == "probe":
+				case len(f) == 3 && (f[0] == "probe" || f[0] == "before"):
 					n, err := strconv.Atoi(strings.TrimPrefix(f[2], "errno="))
 					if err != nil {
 						t.Fatalf("line %q: %v", line, err)
 					}
-					got[f[1]] = syscall.Errno(n)
+					if f[0] == "probe" {
+						got[f[1]] = syscall.Errno(n)
+					} else {
+						before[f[1]] = syscall.Errno(n)
+					}
 				case line == "ok shared-files":
 					sharedFiles = true
 				}
 			}
 			for _, p := range kernelProbes() {
-				want := p.want
+				want, passThrough := p.want, false
 				if profile == profileCompat && p.wantCompat != nil {
-					want = p.wantCompat
+					// Compat lets this call through: the answer is the
+					// kernel's, and the probe says nothing about the
+					// filter acting.
+					want, passThrough = p.wantCompat, true
 				}
-				e, reported := got[p.name]
-				if !reported {
-					t.Errorf("%s: the helper did not report it", p.name)
-					continue
-				}
-				accepted := false
-				for _, w := range want {
-					accepted = accepted || e == w
-				}
-				if !accepted {
-					note := ""
-					if p.without != "" {
-						note = " (without a filter: " + p.without + ")"
+				t.Run(p.name, func(t *testing.T) {
+					e, reported := got[p.name]
+					if !reported {
+						t.Fatal("the helper did not report it")
 					}
-					t.Errorf("%s: errno %d (%s), want %s%s", p.name, int(e), errnoName(e), errnoNames(want), note)
-				}
+					b, ran := before[p.name]
+					if !ran {
+						t.Fatal("the helper did not report the answer without a filter")
+					}
+					if !errnoIn(e, want) {
+						t.Fatalf("errno %d (%s) with the filter, want %s (without it: %s; expected without: %s)", int(e), errnoName(e), errnoNames(want), errnoName(b), p.without)
+					}
+					// The answer is right. It proves the filter acted only
+					// if the kernel would have answered differently.
+					if p.without != "" && !passThrough && errnoIn(b, want) {
+						msg := fmt.Sprintf("the kernel answers %s without a filter, which is what the filter is expected to give: this host cannot show that the filter acted", errnoName(b))
+						if requiredByEnv("probes") {
+							t.Fatalf("%s (%s lists probes: this is a failure, not a skip)", msg, testhost.EnvRequire)
+						}
+						t.Skipf("inconclusive: %s (set %s=probes to make this a failure)", msg, testhost.EnvRequire)
+					}
+				})
 			}
 			if !sharedFiles {
 				t.Error("the helper did not confirm that its probes left the descriptor table shared")
@@ -301,6 +340,15 @@ func TestProfilesInRealKernel(t *testing.T) {
 			}
 		})
 	}
+}
+
+func errnoIn(e syscall.Errno, set []syscall.Errno) bool {
+	for _, s := range set {
+		if e == s {
+			return true
+		}
+	}
+	return false
 }
 
 func errnoName(e syscall.Errno) string {
