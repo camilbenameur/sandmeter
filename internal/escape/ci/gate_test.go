@@ -88,7 +88,7 @@ func gate(t *testing.T, env ...string) (stderr string, status int, outPath strin
 		"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"HOME=" + os.Getenv("HOME"),
 		"GOCACHE=" + goCache(t),
-		"CI=true", "SANDMETER_BIN=" + fake, "PROBE_BIN=" + probe, "ESCAPE_OUT=" + outPath,
+		"CI=true", "SANDMETER_BIN=" + filepath.Dir(fake), "PROBE_BIN=" + probe, "ESCAPE_OUT=" + outPath,
 		"SANDMETER_HOME=" + dir,
 	}, env...)
 	var errOut strings.Builder
@@ -227,5 +227,21 @@ func TestGateFailsWhenTheExpectationFileIsNotThere(t *testing.T) {
 	stderr, status, _ := gate(t, "FAKE_REPORT="+r, "ESCAPE_EXPECT="+missing, "ESCAPE_BACKENDS=native")
 	if status != 1 || !strings.Contains(stderr, "does not exist") {
 		t.Errorf("a typo in ESCAPE_EXPECT: status %d, stderr:\n%s", status, stderr)
+	}
+}
+
+// TestGateTakesTheDirectoryOfTheCommands holds the gate to the meaning the
+// other jobs of the workflow give SANDMETER_BIN: the directory of the built
+// commands. A path to the binary itself, the meaning it once had, finds no
+// sandmeter in it and says so instead of running anything.
+func TestGateTakesTheDirectoryOfTheCommands(t *testing.T) {
+	r := report(t, verdicts(escape.OutcomeBlocked))
+	fakeBinary := filepath.Join(t.TempDir(), "sandmeter")
+	if err := os.WriteFile(fakeBinary, []byte(fakeSandmeter), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stderr, status, _ := gate(t, "FAKE_REPORT="+r, "SANDMETER_BIN="+fakeBinary)
+	if status != 1 || !strings.Contains(stderr, fakeBinary+"/sandmeter is not built") {
+		t.Errorf("SANDMETER_BIN naming the binary: status %d, want 1 and a message that the command is not built; stderr:\n%s", status, stderr)
 	}
 }

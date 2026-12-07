@@ -22,8 +22,9 @@
 #	                it is not, internal/escape/expected.json is used if it
 #	                exists, and the report is only checked for escapes and
 #	                errors otherwise
-#	SANDMETER_BIN   the sandmeter binary, default bin/sandmeter
-#	PROBE_BIN       the probe binary, default bin/sandmeter-probe
+#	SANDMETER_BIN   the directory of the built commands, default bin (as for
+#	                the other jobs of the workflow)
+#	PROBE_BIN       the probe binary, default $SANDMETER_BIN/sandmeter-probe
 #	SANDMETER_HOME  the state directory, default /var/lib/sandmeter
 #
 # Exit status: 0 clean, 5 an escape, an instrument error or a deviation from
@@ -38,8 +39,9 @@ if [ "${CI:-}" != true ]; then
 	exit 1
 fi
 
-sandmeter=${SANDMETER_BIN:-bin/sandmeter}
-probe=${PROBE_BIN:-bin/sandmeter-probe}
+bindir=${SANDMETER_BIN:-bin}
+sandmeter=$bindir/sandmeter
+probe=${PROBE_BIN:-$bindir/sandmeter-probe}
 backends=${ESCAPE_BACKENDS:-native,gvisor}
 expect=${ESCAPE_EXPECT:-}
 if [ -n "$expect" ]; then
@@ -55,7 +57,7 @@ fi
 state=${SANDMETER_HOME:-/var/lib/sandmeter}
 
 for f in "$sandmeter" "$probe"; do
-	if [ ! -x "$f" ]; then
+	if [ ! -f "$f" ] || [ ! -x "$f" ]; then
 		echo "escape gate: $f is not built (see the top of this script)" >&2
 		exit 1
 	fi
