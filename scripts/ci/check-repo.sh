@@ -39,7 +39,9 @@ findings=0
 excused=
 
 listed() {
-  sed -e 's/#.*//' -e 's/[[:space:]]//g' "$pending" | grep -qxF -- "$1"
+  local names
+  names=$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$pending")
+  grep -qxF -- "$1" <<< "$names"
 }
 
 # report GATE FILE LINE MESSAGE: a broken rule. It fails the check unless
@@ -104,9 +106,14 @@ strip_go() {
       print out
     }' "$1"
 }
-# calls FILE REGEX: whether the code of the file matches.
+# calls FILE REGEX: whether the code of the file matches. The code is
+# captured first: "strip_go | grep -q" under pipefail ends grep at the first
+# match, awk then dies of SIGPIPE, and the pipeline reads as a failure for a
+# call that is present.
 calls() {
-  strip_go "$1" | grep -qE "$2"
+  local code
+  code=$(strip_go "$1")
+  grep -qE "$2" <<< "$code"
 }
 
 tagged=$(find . -type d \( -name '.?*' -o -name testdata \) -prune -o -type f -name '*_test.go' -print0 \

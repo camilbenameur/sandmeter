@@ -45,7 +45,12 @@ events() {
 # line of the package and not of a test. A test, or a helper it runs, may
 # print any phrase, a "go test" run on a fixture included.
 package_says() {
-  jq -Rr --arg phrase "$2" '(fromjson? | objects) | select(.Action == "output" and .Test == null and ((.Output // "") | contains($phrase))) | .Package // "?"' "$1" | grep -q .
+  # The packages are captured first: "jq | grep -q" under pipefail reads as a
+  # failure when grep stops at the first match and jq dies of SIGPIPE, which
+  # turns a phrase that is there into one that is not.
+  local packages
+  packages=$(jq -Rr --arg phrase "$2" '(fromjson? | objects) | select(.Action == "output" and .Test == null and ((.Output // "") | contains($phrase))) | .Package // "?"' "$1")
+  [ -n "$packages" ]
 }
 
 # root_only NAMES: keeps, of the tests on standard input, those whose
@@ -82,7 +87,9 @@ check() {
   fi
   # A package-level failure with no failed test: a build error, a TestMain
   # that returned non-zero (the host was left changed), a timeout.
-  if jq -Rr '(fromjson? | objects) | select(.Action == "fail" and .Test == null) | .Package // "?"' "$stream" | grep -q . && [ -z "$failed" ]; then
+  local package_failures
+  package_failures=$(jq -Rr '(fromjson? | objects) | select(.Action == "fail" and .Test == null) | .Package // "?"' "$stream")
+  if [ -n "$package_failures" ] && [ -z "$failed" ]; then
     problem "the test binary failed outside any test (build, TestMain, timeout): see the output above"
   fi
   if package_says "$stream" 'no tests to run'; then

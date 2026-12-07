@@ -98,6 +98,10 @@ expect "gate: no command" 2 "usage" gate now --
 expect "gate: no separator" 2 "usage" gate now "$work/pass.sh" x
 expect "gate: a name that could not be a line of the list" 2 "not a gate name" gate "two words" -- "$work/pass.sh"
 expect "gate: an unreadable list is an error, not an empty list" 2 "cannot read" env PENDING_FILE="$work/no-list" "$here/gate.sh" now -- "$work/pass.sh"
+# A gate at the top of a long list is listed: the list is read whole, so that
+# grep stopping at the first match cannot end sed with a broken pipe.
+{ echo "first  # at the top"; seq 1 50000 | sed 's|.*|gate&  # padding|'; } > "$work/long-pending.txt"
+expect "gate: a gate at the top of a long list is listed" 0 "::warning::pending gate first: failed" env PENDING_FILE="$work/long-pending.txt" "$here/gate.sh" first -- "$work/fail.sh"
 
 # ------------------------------------------------------------ roottest.sh
 
@@ -134,6 +138,19 @@ expect "roottest: a status of go test that is not 0 fails a stream that looks fi
 expect "roottest: a test binary that failed after every test passed" 1 "failed outside any test" check_status package-fail 0
 expect "roottest: the same, with the status go test gives it" 1 "go test failed (status 1)" check_status package-fail 1
 expect "roottest: a status that is not a number" 2 "usage" check_status all-pass x
+# A phrase that go test says many times, and many package failures, are found:
+# the stream is read whole, so that grep stopping at the first match cannot
+# end jq with a broken pipe and make what is there read as absent.
+{
+  cat "$data/roottest/all-pass.jsonl"
+  seq 1 20000 | sed 's|.*|{"Action":"output","Package":"example.test/rootpkg","Output":"testing: warning: no tests to run\\n"}|'
+} > "$work/repeated-phrase.jsonl"
+expect "roottest: a phrase repeated many times is found" 1 'go test reports "no tests to run"' env SANDMETER_REQUIRE=all "$here/roottest.sh" --check "$work/repeated-phrase.jsonl" "$names"
+{
+  cat "$data/roottest/all-pass.jsonl"
+  seq 1 20000 | sed 's|.*|{"Action":"fail","Package":"example.test/rootpkg"}|'
+} > "$work/repeated-fail.jsonl"
+expect "roottest: many package failures are found" 1 "failed outside any test" env SANDMETER_REQUIRE=all "$here/roottest.sh" --check "$work/repeated-fail.jsonl" "$names"
 
 # The real path, on a module of its own, with a stand-in for sudo that keeps
 # the test binary unprivileged and a go that records how it was called: the
@@ -341,6 +358,17 @@ echo "leak:internal/a # until its owner adds the comparison" > "$t/pending.txt"
 expect "check-repo: a pending package does not fail the check" 0 "::warning::pending gate leak:internal/a: failed" check_repo "$t"
 printf 'package a\n\nfunc TestMain(m *testing.M) {\n\tos.Exit(testhost.Main(m))\n}\n' > "$t/internal/a/main_test.go"
 expect "check-repo: a pending package that complies reads passed" 0 "::warning::pending gate leak:internal/a: passed" check_repo "$t"
+
+# A call near the top of a long file is found: the code of the file is read
+# whole, so that grep stopping at the first match cannot end the reader with a
+# broken pipe and make a call that is there read as absent.
+t=$(tree longfile)
+mkdir -p "$t/internal/a"
+{
+  printf '//go:build integration\n\npackage a\n\nfunc TestX(t *testing.T) { testhost.AssertClean(t) }\n\n'
+  for i in $(seq 1 20000); do printf 'var v%d = %d\n' "$i" "$i"; done
+} > "$t/internal/a/a_integration_test.go"
+expect "check-repo: a call at the top of a long file is a call" 0 "holds its rules" check_repo "$t"
 
 # A call that is only named, in a comment or in a string, is not a call.
 t=$(tree named)

@@ -112,7 +112,9 @@ available '"sudo sandmeter run -- true"' sandmeter run -- true
 # workload_running: whether the command of a sandbox is running. The native
 # backend runs it as a process of the host's process table.
 workload_running() {
-  pgrep -a -x sleep | grep -q " $seconds\$"
+  local sleepers
+  sleepers=$(pgrep -a -x sleep || true)
+  grep -q " $seconds\$" <<< "$sleepers"
 }
 
 # wait_for CONDITION SECONDS WHAT

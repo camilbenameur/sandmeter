@@ -46,7 +46,11 @@ fi
 # listed NAME: whether the list names the gate. A line holds one name; what
 # follows a "#" is a comment.
 listed() {
-  sed -e 's/#.*//' -e 's/[[:space:]]//g' "$pending" | grep -qxF -- "$1"
+  # The names are captured first: "sed | grep -q" under pipefail reads as a
+  # failure when grep stops at the first match and sed dies of SIGPIPE.
+  local names
+  names=$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$pending")
+  grep -qxF -- "$1" <<< "$names"
 }
 
 # exists CMD: whether the command can be started at all.
