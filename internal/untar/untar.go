@@ -105,6 +105,12 @@ const (
 	DefaultMaxPathLen = 4096
 	// DefaultIDRange is the number of ids of a sandbox.
 	DefaultIDRange = 65536
+	// DefaultMaxWork caps the work of walking the paths of one archive, in
+	// steps: one step is one directory component that the extractor looked
+	// at through the root of the destination. About a hundred nanoseconds
+	// each, so the cap is some half a minute of one core. An ordinary tree
+	// costs a few steps an entry and stays two orders of magnitude below it.
+	DefaultMaxWork int64 = 1 << 28
 )
 
 // Nobody is the id that an id outside the range is replaced with, when the
@@ -123,6 +129,12 @@ const MaxNames = 100
 // length stays far below it; one made of a million directories with
 // four-kilobyte names does not get to hold four gigabytes of memory.
 const maxKeptNameBytes = 64 << 20
+
+// maxWalkedBytes bounds the memory of the directories the extractor has
+// verified: the length of their names and of their real paths. When it is
+// passed the cache starts again; it holds nothing that cannot be found out
+// anew.
+const maxWalkedBytes = 16 << 20
 
 // maxLinkHops is how many symbolic links one path may go through, as in the
 // kernel.
@@ -281,6 +293,22 @@ type Options struct {
 	// DefaultMaxPathLen.
 	MaxNameLen int
 	MaxPathLen int
+	// MaxWork caps the work of walking paths: each component that the
+	// extractor looks at through the root of the destination, rather than
+	// through a directory it already holds, is a step. An archive that
+	// leaves the extractor nothing it can reuse from one entry to the next
+	// costs a few hundred steps an entry; one that does it a million times
+	// goes over the cap (ErrLimit). Zero means DefaultMaxWork.
+	MaxWork int64
+	// Reserve, when it is set, is called before the extractor creates
+	// anything on disk, with the bytes of file content and the number of
+	// inodes that it is about to take: the size the header announces for a
+	// regular file, which a sparse entry expands to at no cost in the
+	// stream, and one inode for every entry, directory created for an entry
+	// and whiteout. An error it returns stops the extraction and is
+	// returned, wrapped. It is how a caller keeps a floor of free space and
+	// inodes, which no cap of this package can know about.
+	Reserve func(bytes int64, inodes int) error
 	// OnEntry, when it is set, is called once for everything the extraction
 	// puts in the destination, in the order of the archive: each entry that
 	// was extracted, after it is complete, and each directory created
@@ -383,16 +411,24 @@ type extractor struct {
 	mask     uint32
 	isRoot   bool
 	stats    Stats
-	// cur is the directory of the entry at hand, kept open while the
-	// entries that follow go to the same one.
-	cur *place
-	// walked remembers how the directory of the previous entry was reached:
-	// its components as the archive names them, and the real path after
-	// each one. An archive lists a tree branch after branch, so the next
-	// directory mostly starts with the same components. It is forgotten
-	// whenever the archive removes something.
-	walkedIn   []string
-	walkedReal []string
+	// places holds the directories that entries were put in last, open,
+	// the one of the entry at hand at the end: an archive that goes back
+	// and forth between a few directories does not have each of them opened
+	// again from the destination.
+	places []*place
+	// walked remembers the directories that were reached and verified: for
+	// each one, as the archive names it, the real path, without a symbolic
+	// link on the way. An archive can go back and forth between two
+	// directories as deep as the caps allow, so what is known about a
+	// directory is kept, not only what the previous entry used. It is
+	// forgotten whenever the archive removes a directory or a link, which
+	// are the only things that can make it untrue (a file that goes was
+	// never on the way), and when it grows past maxWalkedBytes.
+	walked      map[string]string
+	walkedBytes int
+	// work and maxWork count the steps of walking paths (see MaxWork).
+	work    int64
+	maxWork int64
 	// dirs holds one record per directory entry, by real path. removed
 	// holds, for each directory the archive removed again, when it last
 	// did: a record older than the removal of its directory, or of a
@@ -451,6 +487,8 @@ func extract(ctx context.Context, r io.Reader, dst string, opt Options, maxKept 
 		maxPath:  opt.MaxPathLen,
 		idRange:  uint64(opt.IDRange),
 		isRoot:   os.Geteuid() == 0,
+		walked:   map[string]string{},
+		maxWork:  opt.MaxWork,
 		dirs:     map[string]dirMeta{},
 		removed:  map[string]uint64{},
 		hidden:   map[string]uint64{},
@@ -471,6 +509,9 @@ func extract(ctx context.Context, r io.Reader, dst string, opt Options, maxKept 
 	}
 	if e.maxPath <= 0 {
 		e.maxPath = DefaultMaxPathLen
+	}
+	if e.maxWork <= 0 {
+		e.maxWork = DefaultMaxWork
 	}
 	if e.idRange == 0 {
 		e.idRange = DefaultIDRange
@@ -567,6 +608,33 @@ func (e *extractor) count() error {
 	e.stats.Entries++
 	if e.stats.Entries > e.maxEntry {
 		return fmt.Errorf("the archive holds more than %d entries: %w", e.maxEntry, ErrLimit)
+	}
+	return nil
+}
+
+// charge puts the walk of the path p, through the root of the destination,
+// on the account of the extraction.
+//
+// Invariant: the work an archive makes the extractor do in walking paths has
+// a cap of its own. The caps on entries and on depth bound the walk of one
+// path, and what stops an archive from making every walk start from the
+// destination is the cache of verified directories; an archive that
+// defeats the cache, by removing a link between two entries, still pays here.
+func (e *extractor) charge(p string) error {
+	e.work += int64(depth(p)) + 1
+	if e.work > e.maxWork {
+		return fmt.Errorf("walking the paths of the archive took more than %d steps: %w", e.maxWork, ErrLimit)
+	}
+	return nil
+}
+
+// reserve tells the caller what is about to be created.
+func (e *extractor) reserve(bytes int64, inodes int) error {
+	if e.opt.Reserve == nil {
+		return nil
+	}
+	if err := e.opt.Reserve(bytes, inodes); err != nil {
+		return fmt.Errorf("reserve space: %w", err)
 	}
 	return nil
 }
@@ -791,12 +859,22 @@ func (e *extractor) entry(hdr *tar.Header, body io.Reader) error {
 	}
 }
 
-// leave closes the directory of the previous entry.
-func (e *extractor) leave() {
-	if e.cur != nil && e.cur.root != e.root {
-		e.cur.root.Close()
+// maxPlaces is how many directories the extractor keeps open.
+const maxPlaces = 8
+
+// closePlace closes the root of a place, unless it is the destination's.
+func (e *extractor) closePlace(p *place) {
+	if p.root != e.root {
+		p.root.Close()
 	}
-	e.cur = nil
+}
+
+// leave closes the directories that were kept open.
+func (e *extractor) leave() {
+	for _, p := range e.places {
+		e.closePlace(p)
+	}
+	e.places = nil
 }
 
 // enter returns the directory dir of the destination, creating what is
@@ -807,71 +885,169 @@ func (e *extractor) leave() {
 // reached from the root of the destination. Neither step can leave the
 // destination, whatever the archive planted on the way.
 func (e *extractor) enter(dir string) (*place, error) {
-	if e.cur != nil && e.cur.in == dir {
-		return e.cur, nil
+	last := len(e.places) - 1
+	for i := last; i >= 0; i-- {
+		if p := e.places[i]; p.in == dir {
+			copy(e.places[i:], e.places[i+1:])
+			e.places[last] = p
+			return p, nil
+		}
 	}
-	e.leave()
-	real, err := e.resolve(dir)
+	real, h, err := e.resolve(dir)
 	if err != nil {
 		return nil, err
 	}
-	p := &place{in: dir, real: real, root: e.root}
-	if real != "." {
-		p.root, err = e.root.OpenRoot(real)
+	if h == nil {
+		h, err = e.open(real)
 		if err != nil {
-			return nil, fmt.Errorf("open the directory %s: %w", quote(real), err)
+			return nil, err
 		}
 	}
-	e.cur = p
+	p := &place{in: dir, real: real, root: h}
+	if len(e.places) >= maxPlaces {
+		e.closePlace(e.places[0])
+		e.places = append(e.places[:0], e.places[1:]...)
+	}
+	e.places = append(e.places, p)
 	return p, nil
+}
+
+// open returns a root on the real directory real, walking it from the
+// destination.
+func (e *extractor) open(real string) (*os.Root, error) {
+	if real == "." {
+		return e.root, nil
+	}
+	if err := e.charge(real); err != nil {
+		return nil, err
+	}
+	h, err := e.root.OpenRoot(real)
+	if err != nil {
+		return nil, fmt.Errorf("open the directory %s: %w", quote(real), err)
+	}
+	return h, nil
 }
 
 // resolve turns the directory dir, as the archive names it, into the path of
 // the same directory without a symbolic link on the way, creating the
-// directories that are missing.
+// directories that are missing. When it had to walk, it also returns a root
+// opened on that directory: the walk goes down one directory handle at a
+// time, so that a path costs as many steps as it has components and not the
+// square of that.
 //
 // A link is read as a process whose root is the destination would read it.
 // The path that comes out holds no link, so the extractor can use it as the
 // one name of the directory: for the records it keeps, and to open it. What
 // it opens it still opens through os.Root, which refuses to leave the
 // destination whatever this function concluded.
-func (e *extractor) resolve(dir string) (string, error) {
+func (e *extractor) resolve(dir string) (string, *os.Root, error) {
 	if dir == "." {
-		return ".", nil
+		return ".", e.root, nil
 	}
-	parts := strings.Split(dir, "/")
-	// Start from what the previous directory has in common with this one.
-	common := 0
-	for common < len(parts) && common < len(e.walkedIn) && parts[common] == e.walkedIn[common] {
-		common++
+	if real, ok := e.walked[dir]; ok {
+		return real, nil, nil
 	}
-	real := "."
-	if common > 0 {
-		real = e.walkedReal[common-1]
-	}
-	e.walkedIn = append(e.walkedIn[:common], parts[common:]...)
-	e.walkedReal = e.walkedReal[:common]
-
-	for i := common; i < len(parts); i++ {
-		next, err := e.step(real, parts[i])
-		if err != nil {
-			e.forgetWalk()
-			return "", err
+	// Start from the longest prefix that was verified before.
+	real, pos := ".", 0
+	for end := strings.LastIndexByte(dir, '/'); end > 0; end = strings.LastIndexByte(dir[:end], '/') {
+		if r, ok := e.walked[dir[:end]]; ok {
+			real, pos = r, end+1
+			break
 		}
-		real = next
-		e.walkedReal = append(e.walkedReal, real)
 	}
-	return real, nil
+	// h is open on real when it is not nil, and is the extractor's own
+	// unless it is the root of the destination.
+	var h *os.Root
+	release := func() {
+		if h != nil && h != e.root {
+			h.Close()
+		}
+	}
+	for rest := dir[pos:]; rest != ""; {
+		c, tail, _ := strings.Cut(rest, "/")
+		rest = tail
+		if h == nil {
+			var err error
+			if h, err = e.open(real); err != nil {
+				return "", nil, err
+			}
+		}
+		next, nh, err := e.step(real, h, c)
+		release()
+		if err != nil {
+			return "", nil, err
+		}
+		real, h = next, nh
+		pos += len(c)
+		e.keepWalked(dir[:pos], real)
+		pos++
+	}
+	return real, h, nil
 }
 
+// keepWalked records that the directory the archive calls in is the
+// directory real.
+func (e *extractor) keepWalked(in, real string) {
+	e.walkedBytes += len(in) + len(real)
+	if e.walkedBytes > maxWalkedBytes {
+		e.forgetWalk()
+		e.walkedBytes = len(in) + len(real)
+	}
+	e.walked[in] = real
+}
+
+// forgetWalk drops what was verified about directories and closes the
+// directories that were kept open, apart from the one entries are being put
+// in: that one is not what the archive removed.
 func (e *extractor) forgetWalk() {
-	e.walkedIn, e.walkedReal = e.walkedIn[:0], e.walkedReal[:0]
+	clear(e.walked)
+	e.walkedBytes = 0
+	if n := len(e.places); n > 1 {
+		for _, p := range e.places[:n-1] {
+			e.closePlace(p)
+		}
+		e.places = append(e.places[:0], e.places[n-1])
+	}
 }
 
-// step goes from the real directory at into its entry name, which must be,
-// become or lead to a directory, and returns the real path of that
+// step goes from the real directory at, of which h is a root, into its entry
+// name, which must be, become or lead to a directory. It returns the real
+// path of that directory, and a root on it when the way there was a plain
 // directory.
-func (e *extractor) step(at, name string) (string, error) {
+func (e *extractor) step(at string, h *os.Root, name string) (string, *os.Root, error) {
+	// The common way: a directory that is there, or is made, reached with
+	// the handle on its parent and no walk from the destination.
+	if name != "" && name != "." && name != ".." {
+		if err := e.charge("."); err != nil {
+			return "", nil, err
+		}
+		fi, err := h.Lstat(name)
+		p := join(at, name)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			if err := e.implicit(h, name, p); err != nil {
+				return "", nil, err
+			}
+		case err == nil && fi.IsDir():
+		default:
+			p = ""
+		}
+		if p != "" {
+			nh, err := h.OpenRoot(name)
+			if err != nil {
+				return "", nil, fmt.Errorf("open the directory %s: %w", quote(p), err)
+			}
+			return p, nh, nil
+		}
+	}
+	real, err := e.stepWalk(at, name)
+	return real, nil, err
+}
+
+// stepWalk is step for what is not a plain directory: a link, a file that a
+// change set replaces, a whiteout. Every path goes through the root of the
+// destination.
+func (e *extractor) stepWalk(at, name string) (string, error) {
 	hops := 0
 	// todo holds the components still to walk: one, unless a link is met.
 	todo := []string{name}
@@ -889,10 +1065,13 @@ func (e *extractor) step(at, name string) (string, error) {
 			continue
 		}
 		p := join(at, c)
+		if err := e.charge(p); err != nil {
+			return "", err
+		}
 		fi, err := e.root.Lstat(p)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
-			if err := e.implicit(p); err != nil {
+			if err := e.implicit(e.root, p, p); err != nil {
 				return "", err
 			}
 			at = p
@@ -903,6 +1082,9 @@ func (e *extractor) step(at, name string) (string, error) {
 		case fi.Mode()&fs.ModeSymlink != 0:
 			if hops++; hops > maxLinkHops {
 				return "", fmt.Errorf("%s: too many levels of symbolic links", quote(p))
+			}
+			if err := e.charge(p); err != nil {
+				return "", err
 			}
 			target, err := e.root.Readlink(p)
 			if err != nil {
@@ -921,7 +1103,7 @@ func (e *extractor) step(at, name string) (string, error) {
 			if err := e.remove(e.root, p, p); err != nil {
 				return "", err
 			}
-			if err := e.implicit(p); err != nil {
+			if err := e.implicit(e.root, p, p); err != nil {
 				return "", err
 			}
 			at = p
@@ -931,7 +1113,7 @@ func (e *extractor) step(at, name string) (string, error) {
 			if err := e.remove(e.root, p, p); err != nil {
 				return "", err
 			}
-			if err := e.implicit(p); err != nil {
+			if err := e.implicit(e.root, p, p); err != nil {
 				return "", err
 			}
 			at = p
@@ -942,9 +1124,10 @@ func (e *extractor) step(at, name string) (string, error) {
 	return at, nil
 }
 
-// implicit creates the directory p, which the archive needs and does not
-// list, and gives it the owner and the mode of such a directory.
-func (e *extractor) implicit(p string) error {
+// implicit creates the directory name of root, which the archive needs and
+// does not list, and gives it the owner and the mode of such a directory. p
+// is its path in the destination.
+func (e *extractor) implicit(root *os.Root, name, p string) error {
 	// Invariant: a directory nobody listed still costs an inode, so it
 	// counts as an entry and falls under the caps.
 	if err := e.count(); err != nil {
@@ -953,10 +1136,21 @@ func (e *extractor) implicit(p string) error {
 	if err := e.checkName(p); err != nil {
 		return err
 	}
-	if err := e.root.Mkdir(p, 0o755); err != nil {
+	if root == e.root {
+		// Mkdir, chown and chmod each walk the path from the destination.
+		for range 3 {
+			if err := e.charge(p); err != nil {
+				return err
+			}
+		}
+	}
+	if err := e.reserve(0, 1); err != nil {
+		return err
+	}
+	if err := root.Mkdir(name, 0o755); err != nil {
 		return fmt.Errorf("create the directory %s: %w", quote(p), err)
 	}
-	if err := e.own(e.root, p); err != nil {
+	if err := e.own(root, name); err != nil {
 		return err
 	}
 	e.stats.ImplicitDirs++
@@ -1061,6 +1255,9 @@ func (e *extractor) remove(root *os.Root, name, full string) error {
 		return root.Remove(name)
 	}
 	e.forgetWalk()
+	if err := e.charge(full); err != nil {
+		return err
+	}
 	if err := root.RemoveAll(name); err != nil {
 		return err
 	}
@@ -1138,6 +1335,9 @@ func (e *extractor) markOpaque(full string) error {
 	if e.opt.Whiteouts == WhiteoutOverlay {
 		// The xattr API has no root-relative form, so go through a
 		// descriptor that os.Root resolved for us.
+		if err := e.charge(full); err != nil {
+			return err
+		}
 		f, err := e.root.OpenFile(full, os.O_RDONLY|syscall.O_DIRECTORY, 0)
 		if err != nil {
 			return fmt.Errorf("open the opaque directory %s: %w", quote(full), err)
@@ -1190,6 +1390,9 @@ func (e *extractor) whiteout(p *place, victim string, hdr *tar.Header) error {
 // device creates the character device 0:0 that overlayfs reads as "this
 // name is deleted".
 func (e *extractor) device(p *place, victim string, hdr *tar.Header) error {
+	if err := e.reserve(0, 1); err != nil {
+		return err
+	}
 	dir, err := p.root.Open(".")
 	if err != nil {
 		return fmt.Errorf("open the directory of the whiteout: %w", err)
@@ -1230,6 +1433,9 @@ func (e *extractor) record(full string, hdr *tar.Header) error {
 }
 
 func (e *extractor) dir(p *place, base, full string, hdr *tar.Header) error {
+	if err := e.reserve(0, 1); err != nil {
+		return err
+	}
 	err := p.root.Mkdir(base, 0o755)
 	if errors.Is(err, fs.ErrExist) {
 		fi, lerr := p.root.Lstat(base)
@@ -1264,6 +1470,12 @@ func (e *extractor) dir(p *place, base, full string, hdr *tar.Header) error {
 func (e *extractor) file(p *place, base, full string, hdr *tar.Header, body io.Reader) error {
 	if hdr.Size < 0 || hdr.Size > e.maxBytes-e.stats.Bytes {
 		return fmt.Errorf("the archive holds more than %d bytes of file content: %w", e.maxBytes, ErrLimit)
+	}
+	// The size is the one the header announces, which a sparse entry has no
+	// bytes in the stream for: the caller learns of it before a byte is
+	// written.
+	if err := e.reserve(hdr.Size, 1); err != nil {
+		return err
 	}
 	// O_EXCL: the file is always a new one. What stood under the name is
 	// removed, never opened and written into.
@@ -1378,6 +1590,9 @@ func (e *extractor) symlink(p *place, base, full string, hdr *tar.Header) error 
 	if len(hdr.Linkname) > e.maxPath {
 		return fmt.Errorf("the target of the link is %d bytes long, more than %d: %w", len(hdr.Linkname), e.maxPath, ErrLimit)
 	}
+	if err := e.reserve(0, 1); err != nil {
+		return err
+	}
 	// The target is stored verbatim and never resolved here. A symlink that
 	// points outside is harmless until something follows it, and nothing in
 	// this package follows one out of the destination.
@@ -1413,7 +1628,16 @@ func (e *extractor) hardlink(p *place, base, full string, hdr *tar.Header) error
 	if err := e.checkName(target); err != nil {
 		return err
 	}
+	if err := e.reserve(0, 1); err != nil {
+		return err
+	}
 	if err := e.remove(p.root, base, full); err != nil {
+		return err
+	}
+	if err := e.charge(target); err != nil {
+		return err
+	}
+	if err := e.charge(full); err != nil {
 		return err
 	}
 	// Both names go through the root of the destination: the link is to
@@ -1450,6 +1674,9 @@ func (e *extractor) finish() error {
 			}
 		}
 		d := e.dirs[name]
+		if err := e.charge(name); err != nil {
+			return err
+		}
 		f, err := e.root.OpenFile(name, os.O_RDONLY|syscall.O_DIRECTORY, 0)
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			// Gone by a way the records do not follow. There is nothing to
