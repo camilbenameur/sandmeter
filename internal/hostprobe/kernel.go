@@ -9,15 +9,11 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/camilbenameur/sandmeter/internal/layout"
-	"github.com/camilbenameur/sandmeter/policy"
 )
 
 // The checks about the kernel itself: its release, the privilege of the
 // probing process, the namespaces, the seccomp filter, the security modules
-// and the core dump handler. The egress listener is here too, because it is
-// concluded from the release.
+// and the core dump handler.
 
 // version is the part of a kernel release the probe decides on.
 type version struct{ major, minor int }
@@ -276,36 +272,4 @@ func (p *probe) checkCorePattern(context.Context) Check {
 		return unknown("", "crashes are piped to a handler (%s), which runs on the host when a process of a sandbox crashes; every sandbox sets a core limit of 1, which keeps the kernel from starting it", printable(handler))
 	}
 	return yes("core dumps go to a file (%s): no handler runs on the host", strconv.Quote(pattern))
-}
-
-// checkProxyListener concludes, from the checks that ran, whether the egress
-// proxy can be served. The mechanism (a listener created on the loopback of
-// a sandbox's network namespace and served from outside it) is not tried
-// here: that would take a child in a new network namespace on every run. It
-// was tried by the root tests of the project (the kernel fact
-// "egress-listener") on the kernel lines of testedKernels, and the answer is
-// yes only on one of those.
-func (p *probe) checkProxyListener(r Report) Check {
-	c := Check{ID: CheckProxyListener}
-	set := func(o Outcome, fix, format string, args ...any) Check {
-		c.Outcome, c.Fix, c.Detail = o, fix, fmt.Sprintf(format, args...)
-		return c
-	}
-	if !p.enabled(policy.BackendNative) {
-		return set(Unknown, "", "not checked: the native backend is not enabled")
-	}
-	for _, id := range []CheckID{CheckKernel, CheckNamespaces, CheckIDRange} {
-		if dep := r.Lookup(id); dep.Outcome != Yes {
-			return set(dep.Outcome, dep.Fix, "the proxy needs the check %s, which did not pass: %s", id, dep.Detail)
-		}
-	}
-	v, ok := parseRelease(r.Kernel)
-	if !ok || !tested(v) {
-		return set(Unknown, "", "untested kernel: a listener on a sandbox's loopback was served from outside it on %s in continuous integration, and was not tried on %s", testedList(), printable(r.Kernel))
-	}
-	_, egress, err := layout.ServiceIDs(p.opts.IDBase)
-	if err != nil {
-		return set(Unknown, "", "the id base cannot hold the service ids: %v", err)
-	}
-	return set(Yes, "", "concluded from continuous integration, not tried on this host: a listener on a sandbox's loopback was served from outside it on kernel %s (the kernel fact egress-listener); the proxy runs as uid %d, which is free", v, egress)
 }

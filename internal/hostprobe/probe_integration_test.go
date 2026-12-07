@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -56,7 +55,6 @@ func rootInstallation(t *testing.T) (o Options, state string) {
 		MinFreeBytes:  64 << 20,
 		MinFreeInodes: 1000,
 		Mounts:        mountsForced,
-		UsernsTrial:   reexec,
 	}, state
 }
 
@@ -114,7 +112,7 @@ func TestProbeOnARealHost(t *testing.T) {
 	for _, id := range []CheckID{
 		CheckPrivilege, CheckKernel,
 		CheckCgroupV2, CheckCgroupCPU, CheckCgroupMemory, CheckCgroupSwap, CheckCgroupPIDs, CheckCgroupCounters,
-		CheckNamespaces, CheckUsernsLimit, CheckIDRange,
+		CheckNamespaces, CheckIDRange,
 		CheckStateSpace, CheckOverlay, CheckTmpfsUpper, CheckSeccomp,
 	} {
 		if c := r.Lookup(id); c.Outcome != Yes {
@@ -135,15 +133,19 @@ func TestProbeOnARealHost(t *testing.T) {
 	if !strings.Contains(overlay.Detail, "nosuid and nodev") {
 		t.Errorf("the detail of the overlay check does not account for the mount flags: %s", overlay.Detail)
 	}
-	if userns := r.Lookup(CheckUsernsLimit); !strings.Contains(userns.Detail, "ENOSPC") {
-		t.Errorf("the detail of the user-namespace trial does not name the errno of the limit: %s", userns.Detail)
+	// The two checks that a backend's trial answers read Unknown here: the
+	// probe starts no child of its own, and none was supplied.
+	for _, id := range []CheckID{CheckUsernsLimit, CheckProxyListener} {
+		if c := r.Lookup(id); c.Outcome != Unknown || !strings.Contains(c.Detail, "no trial of it was run") {
+			t.Errorf("%s without a trial is %s: %s", id, c.Outcome, c.Detail)
+		}
 	}
 	// On a host where those passed, the controls that rest on them hold.
 	for _, id := range []policy.ControlID{
 		policy.ControlCPU, policy.ControlMemory, policy.ControlPIDs, policy.ControlWall,
 		policy.ControlTmpfsUpper, policy.ControlDiskFloor, policy.ControlNetworkNone,
 		policy.ControlReadOnlyRoot, policy.ControlSyscallDefault, policy.ControlSyscallCompat,
-		policy.ControlNoNestedUserns, policy.ControlWorkspace, policy.ControlSnapshot,
+		policy.ControlWorkspace, policy.ControlSnapshot,
 	} {
 		if c := r.Control(id, policy.BackendNative); !c.Enforced {
 			t.Errorf("%s is not enforced on this host: %s", id, c.Reason)
@@ -173,7 +175,7 @@ func TestProbeMountsNothingOnTheHost(t *testing.T) {
 	}
 	r := Run(context.Background(), o)
 	logReport(t, r)
-	for _, id := range []CheckID{CheckOverlay, CheckTmpfsUpper, CheckUsernsLimit} {
+	for _, id := range []CheckID{CheckOverlay, CheckTmpfsUpper} {
 		c := r.Lookup(id)
 		if own == host {
 			if c.Outcome != Unknown || !strings.Contains(c.Detail, "the mount namespace of the host") {
@@ -230,29 +232,6 @@ func TestOverlappingIDRangeOnARealHost(t *testing.T) {
 	// The other checks read the real host through the same file system.
 	if c := r.Lookup(CheckCgroupV2); c.Outcome != Yes {
 		t.Errorf("with one file replaced, the cgroup check reads %s: %s", c.Outcome, c.Detail)
-	}
-}
-
-// TestTrialChildRefusesAForeignMountNamespace starts the child of the
-// user-namespace trial in a user and a pid namespace of its own, but in the
-// mount namespace of the test. A procfs mounted there would land on the
-// host, so the child must refuse before it mounts: the comparison of the
-// host shows that it did.
-func TestTrialChildRefusesAForeignMountNamespace(t *testing.T) {
-	testhost.Require(t, testhost.Root)
-	testhost.AssertClean(t)
-
-	attr := usernsTrialAttr(int(layout.DefaultIDBase), layout.IDCount)
-	attr.Cloneflags = syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID
-	r, err := answer(t, attr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(r.Refused, "mount namespace") {
-		t.Errorf("in the mount namespace of the test, the child answered %+v", r)
-	}
-	if r.Write != "" || r.Create != "" || r.Failed != "" {
-		t.Errorf("the child went on after refusing: %+v", r)
 	}
 }
 

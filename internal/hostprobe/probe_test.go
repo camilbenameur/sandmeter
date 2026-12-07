@@ -46,8 +46,8 @@ func TestFullHostPassesEveryCheck(t *testing.T) {
 			t.Errorf("%s is not enforced on a host that passes: %s", id, c.Reason)
 		}
 	}
-	if f.overlayCalls.Load() != 1 || f.tmpfsCalls.Load() != 1 || f.trialCalls.Load() != 1 {
-		t.Errorf("the trials ran %d, %d and %d times, want once each", f.overlayCalls.Load(), f.tmpfsCalls.Load(), f.trialCalls.Load())
+	if f.overlayCalls.Load() != 1 || f.tmpfsCalls.Load() != 1 || f.trialCalls.Load() != 2 {
+		t.Errorf("the mounts ran %d and %d times and the trials of the backends %d, want once each and twice", f.overlayCalls.Load(), f.tmpfsCalls.Load(), f.trialCalls.Load())
 	}
 }
 
@@ -77,6 +77,7 @@ func TestReportShape(t *testing.T) {
 	f.stats, f.links, f.statfs = nil, nil, nil
 	o := f.options()
 	o.host.SeccompAction = func(uint32) error { return unix.ENOSYS }
+	o.Trials = nil // a stub trial would answer for a host that cannot be read
 	r := runOptions(t, o)
 	sameShape(t, r)
 	for _, c := range r.Checks {
@@ -158,11 +159,10 @@ func TestBlockedCheckIsCutAtItsDeadline(t *testing.T) {
 	}
 	want(t, r, CheckKernel, Unknown, "did not finish within 1s")
 	want(t, r, CheckSeccomp, Unknown, "did not finish within")
-	// The others are not held up, except the one that is concluded from the
-	// kernel release.
+	// The others are not held up.
 	want(t, r, CheckCgroupCPU, Yes)
 	want(t, r, CheckIDRange, Yes)
-	want(t, r, CheckProxyListener, Unknown)
+	want(t, r, CheckProxyListener, Yes)
 	if len(r.Problems(policy.BackendNative)) == 0 {
 		t.Error("a check that did not finish is not a problem of the backend")
 	}
@@ -221,9 +221,13 @@ func TestRunOnThisHost(t *testing.T) {
 		}
 	}
 	want(t, r, CheckPrivilege, No)
-	// Without root nothing is mounted and no child is started.
-	for _, id := range []CheckID{CheckOverlay, CheckTmpfsUpper, CheckUsernsLimit} {
+	// Without root nothing is mounted, and without trials from a backend no
+	// child is started.
+	for _, id := range []CheckID{CheckOverlay, CheckTmpfsUpper} {
 		want(t, r, id, Unknown, needsService)
+	}
+	for _, id := range []CheckID{CheckUsernsLimit, CheckProxyListener} {
+		want(t, r, id, Unknown, "no trial of it was run")
 	}
 	if r.Kernel == "" {
 		t.Error("the report does not name the kernel")
@@ -232,10 +236,11 @@ func TestRunOnThisHost(t *testing.T) {
 
 // TestNothingOutsideCanForceTheMounts: the rule that the probe never changes
 // the mount table of a host has no switch a caller can reach. The type of
-// Options.Mounts is a MountPolicy, a struct with no exported field, so a caller can build
-// only MountsAuto (the zero value) and MountsNever; and the exported fields
-// of Options are the plain values and the one trial runner, none of them a
-// seam that answers who the process is or what the mount table says.
+// Options.Mounts is a MountPolicy, a struct with no exported field, so a
+// caller can build only MountsAuto (the zero value) and MountsNever; and the
+// exported fields of Options are plain values and the trials of the
+// backends, which run in children of their own, none of them a seam that
+// answers who the process is or what the mount table says.
 func TestNothingOutsideCanForceTheMounts(t *testing.T) {
 	tt := reflect.TypeOf(MountPolicy{})
 	if tt.Kind() != reflect.Struct {
@@ -258,9 +263,9 @@ func TestNothingOutsideCanForceTheMounts(t *testing.T) {
 		}
 	}
 	wantFields := []string{"Home", "State", "IDBase", "CgroupParent", "Backends", "RunscPath", "RunscMinimum",
-		"MinFreeBytes", "MinFreeInodes", "Mounts", "PrivateMountNamespace", "UsernsTrial"}
+		"MinFreeBytes", "MinFreeInodes", "Mounts", "Trials", "PrivateMountNamespace"}
 	if !slices.Equal(exported, wantFields) {
-		t.Errorf("the exported fields of Options are %v, want %v: a new one must be a plain value, never a function that answers for the machine", exported, wantFields)
+		t.Errorf("the exported fields of Options are %v, want %v: a new one must be a plain value, or a trial that a backend runs in a child of its own, never a function that answers for the machine", exported, wantFields)
 	}
 }
 
@@ -293,16 +298,11 @@ func TestUnknownOfARequiredCheckHasAFix(t *testing.T) {
 		f.euid = 1000
 		check(t, f.run(t))
 	})
-	t.Run("a trial runner that is not wired", func(t *testing.T) {
+	t.Run("no trials supplied", func(t *testing.T) {
 		f := newFake()
 		o := f.options()
-		o.UsernsTrial = nil
-		r := runOptions(t, o)
-		c := want(t, r, CheckUsernsLimit, Unknown, "no trial runner is wired")
-		if strings.Contains(c.Detail, "carried out by the root service") {
-			t.Errorf("the detail blames a service that does not exist: %s", c.Detail)
-		}
-		check(t, r)
+		o.Trials = nil
+		check(t, runOptions(t, o))
 	})
 	t.Run("checks that break or run out of time", func(t *testing.T) {
 		f := newFake()

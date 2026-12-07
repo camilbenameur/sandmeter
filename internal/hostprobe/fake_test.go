@@ -2,13 +2,11 @@ package hostprobe
 
 import (
 	"context"
-	"encoding/json"
 	"io/fs"
 	"maps"
 	"os"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -19,16 +17,7 @@ import (
 	"github.com/camilbenameur/sandmeter/policy"
 )
 
-// trialArg turns the test binary into the child of the user-namespace
-// trial: see TestMain and reexec.
-const trialArg = "__hostprobe_trial_child"
-
-func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == trialArg {
-		os.Exit(UsernsTrialMain(os.Stdout))
-	}
-	os.Exit(testhost.Main(m))
-}
+func TestMain(m *testing.M) { os.Exit(testhost.Main(m)) }
 
 // fake is a host that passes every check, for a test to break in one place.
 // The functions of the machine it builds read the maps at the time of the
@@ -44,7 +33,6 @@ type fake struct {
 	exe      string
 	runscOut string
 	readBack MountReadBack
-	trial    TrialResult
 
 	overlayCalls, tmpfsCalls, trialCalls, commandCalls atomic.Int32
 }
@@ -69,7 +57,6 @@ func newFake() *fake {
 			SuperOptions: "rw,lowerdir=/s/l1:/s/l2,upperdir=/s/u,workdir=/s/w,redirect_dir=nofollow,uuid=on,nouserxattr",
 			Defaults:     map[string]string{"index": "N", "metacopy": "N", "redirect_dir": "N", "redirect_always_follow": "Y", "xino_auto": "Y"},
 		},
-		trial: TrialResult{Before: "2147483647", Write: "ok", After: "0", Create: "ENOSPC", Raise: "EACCES", AfterRaise: "0", CreateBare: "ENOSPC"},
 	}
 	f.files = fstest.MapFS{
 		"proc/self/uid_map": file("         0          0 4294967295\n"),
@@ -182,12 +169,20 @@ func (f *fake) machine() machine {
 	}
 }
 
-// usernsTrial is the trial runner of the fake: it answers with f.trial and
-// counts its calls.
-func (f *fake) usernsTrial(context.Context, *syscall.SysProcAttr) ([]byte, error) {
-	f.trialCalls.Add(1)
-	b, err := json.Marshal(f.trial)
-	return append(b, '\n'), err
+// trials is what a backend supplies, as a stub: each trial of the table
+// answers yes and counts its call.
+func (f *fake) trials() Trials {
+	ts := Trials{}
+	for _, s := range Checks {
+		if !s.Trial {
+			continue
+		}
+		ts[s.ID] = func(context.Context) Check {
+			f.trialCalls.Add(1)
+			return Check{ID: s.ID, Outcome: Yes, Detail: "the stub trial of " + string(s.ID) + " passed"}
+		}
+	}
+	return ts
 }
 
 // options returns the options of an installation with both backends on.
@@ -198,7 +193,7 @@ func (f *fake) options() Options {
 		RunscMinimum:  "release-20261019.0",
 		MinFreeBytes:  1 << 30,
 		MinFreeInodes: 10000,
-		UsernsTrial:   f.usernsTrial,
+		Trials:        f.trials(),
 		host:          f.machine(),
 		// Long enough that a loaded machine never cuts a check that does
 		// not block; the tests about the deadline set their own.

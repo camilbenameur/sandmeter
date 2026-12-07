@@ -91,12 +91,13 @@ func TestStateSpaceWithoutAFloor(t *testing.T) {
 	}
 }
 
-// TestTrialsAreGated is the rule that keeps the probe from creating
-// anything on a host: the functions that mount, and the one that starts a
-// child in new namespaces, are called only for root in a mount namespace
-// that is not the host's.
-func TestTrialsAreGated(t *testing.T) {
-	trials := []CheckID{CheckOverlay, CheckTmpfsUpper, CheckUsernsLimit}
+// TestMountsAreGated is the rule that keeps the probe from creating
+// anything on a host: the functions that mount are called only for root in
+// a mount namespace that is not the host's. The trials of the backends are
+// not behind that gate (they run in children of their own), and a gate that
+// is shut leaves them as they are.
+func TestMountsAreGated(t *testing.T) {
+	trials := []CheckID{CheckOverlay, CheckTmpfsUpper}
 	for _, tc := range []struct {
 		name   string
 		change func(f *fake, o *Options)
@@ -150,21 +151,24 @@ func TestTrialsAreGated(t *testing.T) {
 			o := f.options()
 			tc.change(f, &o)
 			r := runOptions(t, o)
-			calls := [3]int32{f.overlayCalls.Load(), f.tmpfsCalls.Load(), f.trialCalls.Load()}
+			calls := [2]int32{f.overlayCalls.Load(), f.tmpfsCalls.Load()}
 			if tc.runs {
 				for _, id := range trials {
 					want(t, r, id, Yes)
 				}
-				if calls != [3]int32{1, 1, 1} {
-					t.Errorf("the trials were called %v times, want once each", calls)
+				if calls != [2]int32{1, 1} {
+					t.Errorf("the mounts were made %v times, want once each", calls)
 				}
 				return
 			}
 			for _, id := range trials {
 				want(t, r, id, Unknown, tc.says)
 			}
-			if calls != [3]int32{} {
-				t.Errorf("the trials were called %v times where nothing may be created", calls)
+			if calls != [2]int32{} {
+				t.Errorf("the mounts were made %v times where nothing may be created", calls)
+			}
+			if got := f.trialCalls.Load(); got != 2 {
+				t.Errorf("the trials of the backends ran %d times, want 2: the mount gate does not hold them", got)
 			}
 			// What was not tried is not enforced, and the backend that
 			// needs it does not run.
@@ -220,8 +224,8 @@ func TestNoMountBelowASharedMount(t *testing.T) {
 			if mounted != 0 {
 				t.Errorf("%d trials mounted below a shared mount", mounted)
 			}
-			// The child of the user-namespace trial mounts in a namespace of
-			// its own making, whatever the state directory is on.
+			// The trials of the backends run in children of their own,
+			// whatever the state directory is on.
 			want(t, r, CheckUsernsLimit, Yes)
 		})
 	}

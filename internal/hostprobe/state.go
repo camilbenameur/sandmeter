@@ -107,8 +107,8 @@ const needsService = "needs the root service"
 // namespace of its own. That statement is not taken on trust: it is a claim
 // that every mount of the namespace was made a slave, which the mount table
 // shows, so a table with any mount that still shares its events refuses it.
-// Every other caller gets Unknown, and the functions that mount or start a
-// child are not called at all.
+// Every other caller gets Unknown, and the functions that mount are not
+// called at all.
 func (p *probe) mayTry() (ok bool, reason string) {
 	if p.opts.Mounts == MountsNever {
 		return false, "not tried: this run was told to create nothing"

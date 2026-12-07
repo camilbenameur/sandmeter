@@ -96,7 +96,7 @@ func TestRealState(t *testing.T) {
 func TestStatementOfAPrivateNamespaceIsShownByTheTable(t *testing.T) {
 	const slaves = "25 1 8:1 / / rw,relatime master:1 - ext4 /dev/sda1 rw\n" +
 		"30 25 0:26 / /sys/fs/cgroup rw,nosuid master:5 - cgroup2 cgroup2 rw\n"
-	trials := []CheckID{CheckOverlay, CheckTmpfsUpper, CheckUsernsLimit}
+	trials := []CheckID{CheckOverlay, CheckTmpfsUpper}
 	for _, tc := range []struct {
 		name  string
 		table string // empty: the table cannot be read
@@ -128,7 +128,7 @@ func TestStatementOfAPrivateNamespaceIsShownByTheTable(t *testing.T) {
 				delete(f.links, "/proc/1/ns/mnt")
 			}
 			r := runOptions(t, o)
-			calls := f.overlayCalls.Load() + f.tmpfsCalls.Load() + f.trialCalls.Load()
+			calls := f.overlayCalls.Load() + f.tmpfsCalls.Load()
 			if tc.runs {
 				for _, id := range trials {
 					want(t, r, id, Yes)

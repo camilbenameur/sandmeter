@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/camilbenameur/sandmeter/internal/layout"
@@ -34,10 +33,10 @@ const grace = 250 * time.Millisecond
 // mount trial that was abandoned at its deadline to finish undoing itself.
 const drainTimeout = time.Second
 
-// Trials says whether a run may carry out the checks that create something
-// on the machine: the two that mount an overlay in a scratch directory, and
-// the one that starts a child in namespaces of its own. Every other check
-// only reads.
+// MountPolicy says whether a run may carry out the checks that create
+// something on the machine: the two that mount an overlay in a scratch
+// directory. Every other check only reads, or is answered by a trial that a
+// backend supplies (see Options.Trials).
 //
 // It is a value with no field a caller can set: the only ones outside this
 // package are MountsAuto, which the zero value is, and MountsNever. The rule
@@ -59,7 +58,7 @@ var (
 	// MountsAuto runs them only where they cannot reach the host: the
 	// process is root and its mount namespace is not the one of process 1
 	// (or it says it made one, see Options.PrivateMountNamespace). That is
-	// the worker of the root service. Anywhere else the three checks answer
+	// the worker of the root service. Anywhere else the two checks answer
 	// Unknown and nothing is created.
 	MountsAuto = MountPolicy{mountsModeAuto}
 	// MountsNever runs none of them.
@@ -103,9 +102,18 @@ type Options struct {
 	// was given no floor says so instead of passing.
 	MinFreeBytes  int64
 	MinFreeInodes int64
-	// Mounts says whether the checks that create something may run. The
+	// Mounts says whether the checks that mount something may run. The
 	// zero value is MountsAuto.
 	Mounts MountPolicy
+	// Trials holds the trials of the enabled backends, one for each check
+	// the table marks as answered by a trial (userns.limit and
+	// network.listener). The probe starts no child itself: a check without a
+	// trial reads Unknown, so a caller that has none, such as an
+	// unprivileged client probing its own host, gets that answer and nothing
+	// is created. A trial is trusted to touch nothing of the host (see
+	// Trial), which is why the mount policy does not gate it. The nil map is
+	// valid and holds none.
+	Trials Trials
 	// PrivateMountNamespace says that the caller entered a mount namespace
 	// of its own and made every mount in it a slave, so that what it mounts
 	// is seen by nobody else. The worker of the root service sets it after it
@@ -121,16 +129,6 @@ type Options struct {
 	// it, since a namespace whose every mount was made a slave has none. The
 	// mount that holds the state directory is looked at in any case.
 	PrivateMountNamespace bool
-	// UsernsTrial starts this program again as a child with the attributes
-	// given, so that the child runs UsernsTrialMain, and returns what the
-	// child wrote to its standard output. It has no real answer of its own:
-	// only a program that has a way into itself can give one, and a run
-	// without it reports the check userns.limit as Unknown, which keeps the
-	// native backend from starting. It is called only where Mounts allows
-	// the trials and the process is where they belong (see
-	// Options.PrivateMountNamespace), and it is the only function a caller
-	// supplies: the machine the other checks look at is the real one.
-	UsernsTrial func(ctx context.Context, attr *syscall.SysProcAttr) ([]byte, error)
 
 	// host is the machine: the real one unless a test of this package
 	// replaces what it needs.
@@ -221,12 +219,13 @@ func Run(ctx context.Context, o Options) Report {
 		{CheckCgroupPIDs, p.checkController("pids")},
 		{CheckCgroupCounters, p.checkCounters},
 		{CheckNamespaces, p.checkNamespaces},
-		{CheckUsernsLimit, p.checkUsernsLimit},
+		{CheckUsernsLimit, p.trial(CheckUsernsLimit)},
 		{CheckIDRange, p.checkIDRange},
 		{CheckStateSpace, p.checkStateSpace},
 		{CheckOverlay, p.checkOverlay},
 		{CheckTmpfsUpper, p.checkTmpfsUpper},
 		{CheckSeccomp, p.checkSeccomp},
+		{CheckProxyListener, p.trial(CheckProxyListener)},
 		{CheckRunsc, p.checkRunsc},
 		{CheckLSM, p.checkLSM},
 		{CheckCorePattern, p.checkCorePattern},
@@ -244,11 +243,20 @@ func Run(ctx context.Context, o Options) Report {
 	p.mu.Lock()
 	report.Kernel = p.release
 	p.mu.Unlock()
-
-	// The one check that is concluded from the others and looks at nothing
-	// itself.
-	report.Set(p.checkProxyListener(report))
 	return report
+}
+
+// trial returns the check that a backend's trial answers, run under the
+// deadline of the check (the context it is called with). A check of a
+// backend that is not enabled is not tried: its trial, if one was given,
+// is not called.
+func (p *probe) trial(id CheckID) func(context.Context) Check {
+	return func(ctx context.Context) Check {
+		if spec, ok := SpecOf(id); ok && spec.Backend != "" && !p.enabled(spec.Backend) {
+			return unknown("", "not checked: the %s backend is not enabled", spec.Backend)
+		}
+		return p.opts.Trials.Answer(ctx, id)
+	}
 }
 
 // bounded runs one check under its deadline and returns its result under
@@ -306,6 +314,10 @@ func (p *probe) bounded(ctx context.Context, id CheckID, fn func(context.Context
 	return c
 }
 
+// noTrial is how the detail of a check begins when it is answered by a trial
+// and the run was given none (see Trials.Answer).
+const noTrial = "no trial of it was run"
+
 // unknownFix is the line an Unknown check that no backend can run without
 // gets when it has none of its own: such a check becomes a Problem, and a
 // Problem with nothing to do is of no use to the person who reads it. The
@@ -316,6 +328,8 @@ func unknownFix(detail string) string {
 		return "give the state directory a path that root owns from / down, with no directory on it that group or others can write (chown root:root and chmod 755 the directories above it), or move it with paths.state in the operator file"
 	case strings.HasPrefix(detail, needsService):
 		return "ask the root service: run sandmeter doctor, which reads the answer of the service's worker, the only process that tries what needs a mount namespace of its own"
+	case strings.HasPrefix(detail, noTrial):
+		return "run sandmeter doctor, which reads the answer of the root service: its worker supplies the trials of the backend, and a probe that was given none cannot tell"
 	case strings.Contains(detail, "did not finish within"), strings.Contains(detail, "did not answer in time"), strings.Contains(detail, "did not finish in time"):
 		return "run the check again; if it keeps timing out, the host or the filesystem it reads is too busy to answer within " + CheckTimeout.String() + ", so wait for the load to drop"
 	}

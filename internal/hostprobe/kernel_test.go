@@ -56,43 +56,6 @@ func TestKernelRelease(t *testing.T) {
 	want(t, runOptions(t, o), CheckKernel, Unknown, "no uname")
 }
 
-// TestEgressListenerFollowsTheKernel: the listener behind the egress proxy
-// is not tried on each run. It is taken as working only on a kernel line
-// the root tests ran, and only when the ids of the proxy are free.
-func TestEgressListenerFollowsTheKernel(t *testing.T) {
-	f := newFake()
-	c := want(t, f.run(t), CheckProxyListener, Yes, "concluded from continuous integration, not tried on this host", "egress-listener", "uid 1879113729")
-	if c.Fix != "" {
-		t.Errorf("fix line on a passing check: %q", c.Fix)
-	}
-
-	f = newFake()
-	f.uname = "6.5.0-44-generic"
-	r := f.run(t)
-	want(t, r, CheckKernel, Yes)
-	want(t, r, CheckProxyListener, Unknown, "untested kernel", "6.5.0-44-generic")
-	if c := r.Control(policy.ControlNetworkProxy, policy.BackendNative); c.Enforced || !strings.HasPrefix(c.Reason, "could not be verified") {
-		t.Errorf("network.proxy on an untested kernel: %+v", c)
-	}
-	// Nothing else falls with it: the proxy is one control, not the backend.
-	if ps := r.Problems(policy.BackendNative); len(ps) != 0 {
-		t.Errorf("an untested kernel is a problem of the backend: %+v", ps)
-	}
-
-	f = newFake()
-	f.uname = "5.15.0"
-	want(t, f.run(t), CheckProxyListener, No, "kernels below 6.1 are refused")
-
-	f = newFake()
-	f.files["etc/subuid"] = file("svc:1879113729:1\n")
-	want(t, f.run(t), CheckProxyListener, No, "ids.range")
-
-	f = newFake()
-	o := f.options()
-	o.Backends = []string{policy.BackendGVisor}
-	want(t, runOptions(t, o), CheckProxyListener, Unknown, "native backend is not enabled")
-}
-
 func TestPrivilege(t *testing.T) {
 	f := newFake()
 	want(t, f.run(t), CheckPrivilege, Yes, "CAP_SYS_ADMIN")

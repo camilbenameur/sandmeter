@@ -25,8 +25,8 @@ import (
 // probe may mount (the effective uid, the mount namespaces, the mount
 // table, the functions that mount), and the rule that the probe never
 // changes the mount table of a host would then depend on every caller
-// leaving them alone. The one function that cannot have a real answer in
-// this package, Options.UsernsTrial, is a field of Options.
+// leaving them alone. The checks that need a child process in namespaces of
+// its own are answered by trials that a backend supplies in Options.Trials.
 type machine struct {
 	// FS reads the files of the host: /proc, /sys and /etc, named from the
 	// root without a leading slash.
