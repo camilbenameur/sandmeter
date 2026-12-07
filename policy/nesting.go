@@ -11,28 +11,50 @@ import (
 // inline table in it.
 const MaxNesting = 8
 
+// MaxKeyParts is the most parts that a dotted key, or the name in the header
+// of a table, may have. A real file needs three at most, as a path of the
+// schema is that long.
+const MaxKeyParts = 16
+
 // CheckNesting reports a document whose arrays and inline tables nest more
-// than MaxNesting deep. It is made to be called before the document is given
-// to the TOML decoder, which costs memory quadratic in the depth: measured, a
-// 24 KB document of nested inline tables took 2.4 GB, and one a little
-// longer exhausts a host. A document longer than MaxFileBytes is refused
-// before this check, so what is spent here and in the decoder is bounded by
-// the length and the depth together.
+// than MaxNesting deep, or that has a dotted key or a table header of more
+// than MaxKeyParts parts. It is made to be called before the document is
+// given to the TOML decoder, which costs memory quadratic in the depth and in
+// the number of parts of a key: measured, a 24 KB document of nested inline
+// tables took 2.4 GB, a 16 KB key of the form a.a.a. ... took 2.5 GB, and a
+// little more of either exhausts a host. A document longer than MaxFileBytes
+// is refused before this check, so what is spent here and in the decoder is
+// bounded by the length, the depth and the parts together.
 //
 // Invariant: the scan understands strings (basic, literal, and the
-// multi-line forms of both) and comments, so that a bracket inside them is
-// not counted, and a document that hides depth in a string is not let through
-// by it. It does not otherwise validate the document: a document that passes
-// may still not be TOML.
+// multi-line forms of both) and comments, so that a bracket or a dot inside
+// them is not counted, and a document that hides depth in a string is not let
+// through by it. A quoted key is one part, whatever dots it holds. A dot
+// outside a string is counted until the key it may belong to ends, at the end
+// of the line, at "=" or "," or at a bracket or a brace; a dot in a number is
+// counted as well, which is harmless as a number does not have sixteen. The
+// scan does not otherwise validate the document: a document that passes may
+// still not be TOML.
 func CheckNesting(data []byte) error {
-	depth := 0
+	depth, dots := 0, 0
 	for i := 0; i < len(data); {
 		switch c := data[i]; c {
 		case '#':
 			i = skipLine(data, i)
 		case '"', '\'':
 			i = skipString(data, i)
+		case '.':
+			dots++
+			if dots >= MaxKeyParts {
+				line := 1 + bytes.Count(data[:i], []byte{'\n'})
+				return fmt.Errorf("line %d has a key or a table name of more than %d parts: a policy needs three at most, so the file is refused before it is read", line, MaxKeyParts)
+			}
+			i++
+		case '\n', '=', ',':
+			dots = 0
+			i++
 		case '[', '{':
+			dots = 0
 			depth++
 			if depth > MaxNesting {
 				line := 1 + bytes.Count(data[:i], []byte{'\n'})
@@ -40,6 +62,7 @@ func CheckNesting(data []byte) error {
 			}
 			i++
 		case ']', '}':
+			dots = 0
 			if depth > 0 {
 				depth--
 			}

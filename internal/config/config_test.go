@@ -320,6 +320,32 @@ func TestParseRefuses(t *testing.T) {
 	}
 }
 
+// TestParseRefusesLongKeys: the decoder costs memory quadratic in the number
+// of parts of a dotted key or of a table name, so a document with a key of
+// too many parts is refused before it is decoded, and without much memory.
+func TestParseRefusesLongKeys(t *testing.T) {
+	dotted := strings.Repeat("a.", 1999) + "a"
+	for name, doc := range map[string]string{
+		"a dotted key":       dotted + " = 1\n",
+		"a header":           "[" + dotted + "]\n",
+		"an array of tables": "[[" + dotted + "]]\n",
+		"an inline table":    "[budgets]\nx = {" + dotted + " = 1}\n",
+		"the longest key":    strings.Repeat("a.", (policy.MaxFileBytes-8)/2) + "a = 1\n",
+	} {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		_, err := Parse([]byte(doc))
+		runtime.ReadMemStats(&after)
+		if err == nil || !strings.Contains(err.Error(), "parts") {
+			t.Errorf("%s: %v, want a refusal for the parts of a key", name, err)
+		}
+		if used := after.TotalAlloc - before.TotalAlloc; used > 4<<20 {
+			t.Errorf("%s: %d bytes allocated", name, used)
+		}
+	}
+}
+
 // TestParseRefusesDeepNesting: the decoder costs memory quadratic in the
 // depth of a document, so one that nests too deep is refused before it is
 // decoded, and without much memory.
