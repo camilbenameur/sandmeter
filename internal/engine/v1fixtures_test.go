@@ -362,11 +362,15 @@ func (s *standInSandbox) DiffBase() string { return "image" }
 const v1FixtureImage = "registry.example/sandmeter/v1-fixture:1"
 
 // newFixtureStore lays out an image store that already holds
-// v1FixtureImage, the way image.Store.Pull leaves it.
+// v1FixtureImage, in the layout image.Store reads (the package comment of
+// internal/image gives the recipe): a format file, the layer under its id
+// base next to the marker that says how it was extracted, the image file
+// with its diff ids, and the references.
 func newFixtureStore(t *testing.T, root string) *image.Store {
 	t.Helper()
 	sum := sha256.Sum256([]byte("sandmeter v1 fixture image layer"))
-	layer := filepath.Join(root, "layers", "sha256", hex.EncodeToString(sum[:]))
+	diff := hex.EncodeToString(sum[:])
+	layer := filepath.Join(root, "layers", "0", "sha256", diff)
 	w := tree{t, layer}
 	w.file("bin/sh", "#!stand-in\n", 0o755)
 	w.file("etc/motd", "Welcome!\n", 0o644)
@@ -376,23 +380,23 @@ func newFixtureStore(t *testing.T, root string) *image.Store {
 	w.dir("usr/local/bin", 0o755)
 	w.file("var/cache/apk/APKINDEX.00000000.tar.gz", "stale index\n", 0o644)
 	w.symlink("var/run", "/run")
-	w.check(os.WriteFile(layer+".complete", []byte(`{"id_shift":0,"overlay_whiteouts":false}`), 0o644))
+	w.check(os.WriteFile(layer+".complete", []byte(`{"format":1,"id_base":0,"id_range":65536,"overlay_whiteouts":true}`), 0o600))
 
 	sum = sha256.Sum256([]byte("sandmeter v1 fixture image"))
 	digest := hex.EncodeToString(sum[:])
-	meta, err := json.Marshal(image.Image{
-		Ref:      v1FixtureImage,
-		Digest:   "sha256:" + digest,
-		Platform: "linux/" + runtime.GOARCH,
-		Layers:   []string{layer},
-		Config:   image.Config{Env: []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}},
+	meta, err := json.Marshal(map[string]any{
+		"digest":   "sha256:" + digest,
+		"diff_ids": []string{"sha256:" + diff},
+		"platform": "linux/" + runtime.GOARCH,
+		"config":   image.Config{Env: []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}},
 	})
 	w.check(err)
-	w.check(os.MkdirAll(filepath.Join(root, "images"), 0o755))
-	w.check(os.WriteFile(filepath.Join(root, "images", digest+".json"), meta, 0o644))
+	w.check(os.MkdirAll(filepath.Join(root, "images"), 0o700))
+	w.check(os.WriteFile(filepath.Join(root, "images", digest+".json"), meta, 0o600))
 	refs, err := json.Marshal(map[string]string{v1FixtureImage: "sha256:" + digest})
 	w.check(err)
-	w.check(os.WriteFile(filepath.Join(root, "refs.json"), refs, 0o644))
+	w.check(os.WriteFile(filepath.Join(root, "refs.json"), refs, 0o600))
+	w.check(os.WriteFile(filepath.Join(root, "format"), []byte("images 1\n"), 0o600))
 	return &image.Store{Root: root}
 }
 
