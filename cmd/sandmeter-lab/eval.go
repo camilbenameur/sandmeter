@@ -85,8 +85,10 @@ func cmdEvalAgent(ctx context.Context, args []string, stdout io.Writer, sur *sur
 
 	// The command line is judged first, and in full, before anything is
 	// asked of the machine.
-	if *budget <= 0 || *budget > maxBudgetUSD {
-		return usageError{fmt.Errorf("eval-agent: budget must be in (0, %.0f]", maxBudgetUSD)}
+	// Written so that NaN fails it: a budget no comparison can be made
+	// against would never stop the campaign.
+	if !(*budget > 0 && *budget <= maxBudgetUSD) {
+		return usageError{fmt.Errorf("eval-agent: budget must be in (0, %.0f], got %v", maxBudgetUSD, *budget)}
 	}
 	cacheSet := false
 	fs.Visit(func(f *flag.Flag) { cacheSet = cacheSet || f.Name == "cache-read-price" })

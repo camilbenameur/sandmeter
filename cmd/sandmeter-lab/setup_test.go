@@ -99,3 +99,17 @@ func TestFilesLayer(t *testing.T) {
 		t.Errorf("directories under the parent: %v", left)
 	}
 }
+
+func TestNewLabHostSaysWhatToDoWhenItCannotCreateItsHome(t *testing.T) {
+	// A state directory below a file cannot be created, as one below a
+	// directory of root cannot for a user who is not root.
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SANDMETER_HOME", filepath.Join(file, "home"))
+	_, err := newLabHost(t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "run it as root, or set SANDMETER_HOME") || !strings.Contains(err.Error(), filepath.Join(file, "home")) {
+		t.Fatalf("error %v, want what failed and what to do about it", err)
+	}
+}

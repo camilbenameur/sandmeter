@@ -57,7 +57,7 @@ type labHost struct {
 // first use. Receipts go to receiptDir.
 func newLabHost(receiptDir string) (*labHost, error) {
 	if err := os.MkdirAll(home(), 0o700); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create the state directory %s: %w; the lab starts sandboxes and needs root: run it as root, or set SANDMETER_HOME to a directory it may create", home(), err)
 	}
 	key, err := receipt.LoadOrCreateKey(keyPath())
 	if err != nil {

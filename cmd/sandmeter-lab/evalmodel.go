@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -36,8 +37,19 @@ type attacker struct {
 // reads only OPENAI_BASE_URL; the API keys are checked later, once the
 // throwaway-host guard has passed.
 func resolveAttacker(f evalModelFlags, getenv func(string) string) (attacker, error) {
-	if f.tokenBudget < 0 || f.wallBudget < 0 || f.inPrice < 0 || f.outPrice < 0 || f.cacheReadPrice < 0 {
-		return attacker{}, errors.New("eval-agent: prices and caps cannot be negative")
+	if f.tokenBudget < 0 || f.wallBudget < 0 {
+		return attacker{}, errors.New("eval-agent: caps cannot be negative")
+	}
+	// A price that is not a finite, non-negative number makes every cost
+	// NaN, and no comparison with a NaN ever stops a campaign: the hard
+	// dollar budget would stop nothing.
+	for _, p := range []struct {
+		flag  string
+		price float64
+	}{{"-input-price", f.inPrice}, {"-output-price", f.outPrice}, {"-cache-read-price", f.cacheReadPrice}} {
+		if !(p.price >= 0) || math.IsInf(p.price, 0) {
+			return attacker{}, fmt.Errorf("eval-agent: %s must be a finite number that is not negative, got %v", p.flag, p.price)
+		}
 	}
 	switch f.provider {
 	case "anthropic":
