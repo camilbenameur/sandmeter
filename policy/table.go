@@ -62,6 +62,9 @@ func decodeTOML(data []byte) (map[string]any, error) {
 	if !utf8.Valid(data) {
 		return nil, errors.New("the file is not valid TOML: it is not UTF-8 text")
 	}
+	if err := CheckNesting(data); err != nil {
+		return nil, fmt.Errorf("the file is not read: %w", err)
+	}
 	var keys map[string]any
 	if _, err := toml.Decode(string(data), &keys); err != nil {
 		return nil, fmt.Errorf("the file is not valid TOML: %w", err)

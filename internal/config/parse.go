@@ -41,6 +41,9 @@ func parse(data []byte) (Config, Problems) {
 	if !utf8.Valid(data) {
 		return fail("it is not valid TOML: it is not UTF-8 text")
 	}
+	if err := policy.CheckNesting(data); err != nil {
+		return fail("it is not read: " + err.Error())
+	}
 	var keys map[string]any
 	if _, err := toml.Decode(string(data), &keys); err != nil {
 		return fail("it is not valid TOML: " + err.Error())

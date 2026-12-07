@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -316,6 +317,28 @@ func TestParseRefuses(t *testing.T) {
 	}
 	if _, err := Parse(long); err == nil || !strings.Contains(err.Error(), "the most that is read") {
 		t.Errorf("a long file: %v", err)
+	}
+}
+
+// TestParseRefusesDeepNesting: the decoder costs memory quadratic in the
+// depth of a document, so one that nests too deep is refused before it is
+// decoded, and without much memory.
+func TestParseRefusesDeepNesting(t *testing.T) {
+	for name, doc := range map[string]string{
+		"arrays":        "x = " + strings.Repeat("[", policy.MaxFileBytes-8),
+		"inline tables": "[budgets]\nx = " + strings.Repeat("{a=", (policy.MaxFileBytes-32)/3),
+	} {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		_, err := Parse([]byte(doc))
+		runtime.ReadMemStats(&after)
+		if err == nil || !strings.Contains(err.Error(), "levels deep") {
+			t.Errorf("%s: %v, want a refusal for the depth", name, err)
+		}
+		if used := after.TotalAlloc - before.TotalAlloc; used > 16<<20 {
+			t.Errorf("%s: %d bytes allocated", name, used)
+		}
 	}
 }
 
