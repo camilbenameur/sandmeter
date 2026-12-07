@@ -327,6 +327,9 @@ func TestTheTransportSpeaksOnlyHTTPS(t *testing.T) {
 	pool.AddCert(secure.Certificate())
 
 	tr := newTransport(time.Second, time.Second, false)
+	// The servers of the test are on the loopback, which only the registry
+	// may be.
+	tr.setRegistry(secure.Listener.Addr().String())
 	tr.base.TLSClientConfig = &cryptotls.Config{RootCAs: pool}
 	client := &http.Client{Transport: tr}
 	resp, err := client.Get(secure.URL + "/v2/x/manifests/latest")
@@ -345,6 +348,7 @@ func TestTheTransportSpeaksOnlyHTTPS(t *testing.T) {
 	ok := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) }))
 	defer ok.Close()
 	pool.AddCert(ok.Certificate())
+	tr.setRegistry(ok.Listener.Addr().String())
 	resp, err = client.Get(ok.URL)
 	if err != nil {
 		t.Fatalf("a request over https: %v", err)

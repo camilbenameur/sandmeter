@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -256,6 +257,7 @@ func runFetch(ctl io.Reader, out io.Writer, h hooks) error {
 		return fmt.Errorf("%s would be fetched over plain HTTP, which is refused", ref.Context().RegistryStr())
 	}
 	tr := newTransport(durationMS(req.HeaderTimeoutMS, 30*time.Second), durationMS(req.IdleTimeoutMS, 60*time.Second), req.PlainHTTP)
+	tr.setRegistry(registryAddr(ref.Context().Registry))
 	opts := []remote.Option{
 		remote.WithContext(ctx),
 		remote.WithAuth(authn.Anonymous),
@@ -375,43 +377,176 @@ func streamLayer(out io.Writer, i int, l v1.Layer) error {
 	}
 }
 
+// maxAuxBody bounds every response body that is not a manifest, a
+// configuration or a layer: the answers of a token endpoint, of a ping, and
+// the error pages of a registry. They are small documents, and the client
+// reads them whole.
+const maxAuxBody = 1 << 20
+
 // transport is the HTTP transport of the fetcher: no proxy from the
-// environment, timeouts on the headers and on every body, and a cap on the
-// documents that are read whole.
+// environment, timeouts on the headers and on every body, a cap on every
+// body that is read whole, and a refusal to speak to addresses of the
+// machine's own networks other than the registry's.
 type transport struct {
 	base *http.Transport
-	// plainHTTP lets a request go out without TLS. It is true in tests only.
+	// plainHTTP lets a request go out without TLS, and to any address. It is
+	// true in tests only.
 	plainHTTP bool
 	idle      time.Duration
-	manCap    atomic.Int64
-	blobCap   atomic.Int64
+	// registry is the host and port of the registry that was asked for:
+	// the one address of an internal network that may be spoken to.
+	registry string
+	manCap   atomic.Int64
+	blobCap  atomic.Int64
 }
 
 func newTransport(header, idle time.Duration, plainHTTP bool) *transport {
-	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-	return &transport{
-		idle:      idle,
-		plainHTTP: plainHTTP,
-		base: &http.Transport{
-			// Invariant: no proxy. The environment of the fetcher is empty,
-			// and a transport that is not told otherwise would look there.
-			Proxy:                 nil,
-			DialContext:           d.DialContext,
-			ForceAttemptHTTP2:     true,
-			TLSHandshakeTimeout:   15 * time.Second,
-			ResponseHeaderTimeout: header,
-			ExpectContinueTimeout: time.Second,
-			MaxIdleConns:          4,
-			IdleConnTimeout:       30 * time.Second,
+	t := &transport{idle: idle, plainHTTP: plainHTTP}
+	d := net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	guarded := d
+	guarded.Control = refuseInternal
+	t.manCap.Store(maxDocFrame)
+	t.blobCap.Store(maxDocFrame)
+	t.base = &http.Transport{
+		// Invariant: no proxy. The environment of the fetcher is empty,
+		// and a transport that is not told otherwise would look there.
+		Proxy: nil,
+		// Invariant: the registry is the one host of the machine's own
+		// networks that the fetcher speaks to. A redirect, or the realm of
+		// a token service, that names another host is followed only if that
+		// host answers from a public address: the address is checked where
+		// the connection is made, so a name that resolves to an internal
+		// address, or changes its answer, does not get through.
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if t.plainHTTP || strings.EqualFold(addr, t.registry) {
+				return d.DialContext(ctx, network, addr)
+			}
+			return guarded.DialContext(ctx, network, addr)
 		},
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: header,
+		ExpectContinueTimeout: time.Second,
+		MaxIdleConns:          4,
+		IdleConnTimeout:       30 * time.Second,
 	}
+	return t
+}
+
+// setRegistry tells the transport which address is the registry's.
+func (t *transport) setRegistry(hostPort string) { t.registry = hostPort }
+
+// registryAddr is the host and port that the client connects to for a
+// registry.
+func registryAddr(r name.Registry) string {
+	host := r.RegistryStr()
+	if _, _, err := net.SplitHostPort(host); err == nil {
+		return host
+	}
+	if r.Scheme() == "http" {
+		return net.JoinHostPort(host, "80")
+	}
+	return net.JoinHostPort(host, "443")
+}
+
+// refuseInternal is the Control function of the dialer for every host but
+// the registry: it sees the address that is about to be connected to, after
+// the name was resolved, and refuses one that belongs to the machine or to
+// a network around it.
+func refuseInternal(network, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("refusing to connect to %q: not an address", address)
+	}
+	if isInternal(ip) {
+		return fmt.Errorf("refusing to connect to %s: it is an address of this machine or of a private network, and only the registry's own host may be one; a redirect or a token service of a registry cannot send a pull there", ip)
+	}
+	return nil
+}
+
+// Prefixes of the address space that is not the public internet and that the
+// standard library's predicates do not cover.
+var internalPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),     // "this" network
+	netip.MustParsePrefix("100.64.0.0/10"), // carrier-grade NAT
+	netip.MustParsePrefix("192.0.0.0/24"),  // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"), // benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),   // reserved
+	netip.MustParsePrefix("fec0::/10"),     // site-local, deprecated
+	netip.MustParsePrefix("100::/64"),      // discard
+	netip.MustParsePrefix("2001:db8::/32"), // documentation
+	netip.MustParsePrefix("2001::/32"),     // Teredo
+}
+
+// isInternal reports whether ip is not an address of the public internet:
+// loopback, private, link-local (the metadata service of a cloud among
+// them), multicast, unspecified, and the ranges set aside for other uses. An
+// IPv6 address that wraps an IPv4 one is judged by the IPv4 address.
+func isInternal(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	for _, p := range internalPrefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	if ip.Is6() {
+		b := ip.As16()
+		switch {
+		case b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b: // 64:ff9b::/96
+			return isInternal(netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}))
+		case b[0] == 0x20 && b[1] == 0x02: // 2002::/16
+			return isInternal(netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}))
+		}
+	}
+	return false
 }
 
 // capManifests bounds the body of every manifest request, in bytes; zero
-// lifts the bound. capBlobs does the same for blobs, which the fetcher
-// reads whole only for the configuration.
+// lifts the bound. capBlobs does the same for blobs: it is the size of a
+// configuration until the fetcher starts to stream layers, and then zero,
+// because a layer is passed on as it arrives and never read whole.
 func (t *transport) capManifests(n int64) { t.manCap.Store(n) }
 func (t *transport) capBlobs(n int64)     { t.blobCap.Store(n) }
+
+// limitFor is the cap of the body that answers req.
+//
+// Invariant: no body is read without a cap unless it is a layer. A body is
+// a manifest or a blob when the request, or the request it is a redirect
+// from, is for a path of one: the registry sends a blob from another host
+// by a redirect, to an address with no trace of the word "blobs" in it. Any
+// other body, the answer of a token service, a ping or an error page, has
+// the small cap of maxAuxBody, which the registry client reads whole and a
+// hostile service could otherwise fill without end.
+func (t *transport) limitFor(req *http.Request) int64 {
+	manifest, blob := false, false
+	for r := req; r != nil; {
+		switch {
+		case strings.Contains(r.URL.Path, "/manifests/"):
+			manifest = true
+		case strings.Contains(r.URL.Path, "/blobs/"):
+			blob = true
+		}
+		if r.Response == nil {
+			break
+		}
+		r = r.Response.Request
+	}
+	switch {
+	case manifest:
+		return t.manCap.Load()
+	case blob:
+		return t.blobCap.Load()
+	}
+	return maxAuxBody
+}
 
 // RoundTrip sends the request and wraps its body: a body that stays silent
 // for the idle time is cut, and one that outgrows its cap is an error.
@@ -432,13 +567,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		cancel()
 		return nil, err
 	}
-	limit := int64(0)
-	switch {
-	case strings.Contains(req.URL.Path, "/manifests/"):
-		limit = t.manCap.Load()
-	case strings.Contains(req.URL.Path, "/blobs/"):
-		limit = t.blobCap.Load()
-	}
+	limit := t.limitFor(req)
 	if limit > 0 && resp.ContentLength > limit {
 		resp.Body.Close()
 		cancel()
