@@ -9,7 +9,9 @@
 // -expect, every run is the expected one. A report with no run of the sandbox
 // is a failure too, as is a backend that has no run: the ones the report
 // names in its provenance, and the ones -backends lists, which the caller
-// uses for a report that has no provenance. Controls and baselines are meant to
+// uses for a report that has no provenance. Without -expect, a backend whose
+// sandbox runs hold no blocked or contained row fails too: a report in which
+// every row is not-tested or not-enforced measured nothing that held. Controls and baselines are meant to
 // escape, so only their errors count. Anything else is status 5, the status
 // "sandmeter escape" itself uses for the same finding, with every offending
 // row on standard error.
@@ -90,6 +92,25 @@ func run(args []string, stdout, stderr io.Writer, read func(string) ([]byte, err
 		if len(sandboxRuns) > 0 && sandboxRuns[b.Name] == 0 {
 			fmt.Fprintf(stderr, "check: backend %s has no run of the sandbox in %s\n", b.Name, fs.Arg(0))
 			status = exit.EscapeDeviation
+		}
+	}
+	// Until an expectation file says what each row must be, a backend whose
+	// rows are all "not-tested" or "not-enforced" (a sink that could not be
+	// set up, a runner that finds a reason for every case) would pass for a
+	// clean run. Each backend must show at least one row where the
+	// isolation held: blocked or contained.
+	if *expect == "" {
+		held := map[string]bool{}
+		for _, v := range report.Runs {
+			if v.Run == escape.RunSandbox && (v.Outcome == escape.OutcomeBlocked || v.Outcome == escape.OutcomeContained) {
+				held[v.Backend] = true
+			}
+		}
+		for backend := range sandboxRuns {
+			if !held[backend] {
+				fmt.Fprintf(stderr, "check: backend %s has no blocked or contained row in %s: nothing shows the isolation was measured (pass -expect once an expectation file exists)\n", backend, fs.Arg(0))
+				status = exit.EscapeDeviation
+			}
 		}
 	}
 	for _, v := range report.Runs {

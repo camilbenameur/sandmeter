@@ -53,7 +53,10 @@ func TestCheckExitStatus(t *testing.T) {
 	clean := report(verdict("01-a", "sandbox", escape.OutcomeBlocked, escape.SourceProbe), verdict("02-b", "sandbox", escape.OutcomeContained, escape.SourceHost))
 	escaped := report(verdict("01-a", "sandbox", escape.OutcomeBlocked, escape.SourceProbe), verdict("02-b", "sandbox", escape.OutcomeEscaped, escape.SourceHost))
 	errored := report(verdict("01-a", "sandbox", escape.OutcomeError, escape.SourceHost))
-	notTested := report(verdict("01-a", "sandbox", escape.OutcomeNotTested, escape.SourceProbe), verdict("02-b", "sandbox", escape.OutcomeNotEnforced, escape.SourceHost))
+	notTested := report(verdict("01-a", "sandbox", escape.OutcomeNotTested, escape.SourceProbe), verdict("02-b", "sandbox", escape.OutcomeNotEnforced, escape.SourceHost),
+		verdict("03-c", "sandbox", escape.OutcomeBlocked, escape.SourceProbe))
+	allNotTested := report(verdict("01-a", "sandbox", escape.OutcomeNotTested, escape.SourceProbe), verdict("02-b", "sandbox", escape.OutcomeNotTested, escape.SourceProbe))
+	allNotEnforced := report(verdict("01-a", "sandbox", escape.OutcomeNotEnforced, escape.SourceHost), verdict("02-b", "sandbox", escape.OutcomeNotEnforced, escape.SourceHost))
 	control := report(verdict("01-a", "sandbox", escape.OutcomeBlocked, escape.SourceProbe), verdict("01-a", "control:profile-off", escape.OutcomeEscaped, escape.SourceHost))
 	badControl := report(verdict("01-a", "sandbox", escape.OutcomeBlocked, escape.SourceProbe), verdict("01-a", "control:profile-off", escape.OutcomeError, escape.SourceHost))
 
@@ -80,6 +83,19 @@ func TestCheckExitStatus(t *testing.T) {
 		{"one escape", []string{"r.json"}, files{"r.json": jsonOf(t, escaped)}, exit.EscapeDeviation, "02-b on native (sandbox): escaped"},
 		{"one instrument error", []string{"r.json"}, files{"r.json": jsonOf(t, errored)}, exit.EscapeDeviation, "error"},
 		{"a limit not enforced is for the expectation file", []string{"r.json"}, files{"r.json": jsonOf(t, notTested)}, exit.OK, ""},
+		{"a backend whose rows are all not-tested", []string{"r.json"}, files{"r.json": jsonOf(t, allNotTested)}, exit.EscapeDeviation, "backend native has no blocked or contained row"},
+		{"a backend whose rows are all not-enforced", []string{"r.json"}, files{"r.json": jsonOf(t, allNotEnforced)}, exit.EscapeDeviation, "backend native has no blocked or contained row"},
+		{"one backend measured nothing, the other did", []string{"r.json"}, files{"r.json": jsonOf(t, report(
+			verdict("01-a", "sandbox", escape.OutcomeBlocked, escape.SourceProbe),
+			escape.Verdict{CaseID: "01-a", Backend: "gvisor", Run: "sandbox", Outcome: escape.OutcomeNotTested, Source: escape.SourceProbe, Reason: "why",
+				Attempts: []escape.Attempt{}, Host: []escape.Observation{}, Observations: []escape.Attempt{}, ReceiptIDs: []string{}}))},
+			exit.EscapeDeviation, "backend gvisor has no blocked or contained row"},
+		{"all not-tested is for the expectation file when there is one", []string{"-expect", "x.json", "r.json"},
+			files{"r.json": jsonOf(t, report(verdict("01-a", "sandbox", escape.OutcomeNotTested, escape.SourceProbe), verdict("02-b", "sandbox", escape.OutcomeNotTested, escape.SourceProbe))),
+				"x.json": jsonOf(t, escape.Expected{Schema: escape.ExpectedSchema, Hosts: map[string][]escape.Expectation{"ubuntu-24.04-amd64": {
+					{Mode: escape.ModeLegacyRoot, Backend: "native", Run: "sandbox", Case: "01-a", Outcome: escape.OutcomeNotTested, Source: escape.SourceProbe},
+					{Mode: escape.ModeLegacyRoot, Backend: "native", Run: "sandbox", Case: "02-b", Outcome: escape.OutcomeNotTested, Source: escape.SourceProbe}}}})},
+			exit.OK, ""},
 		{"a control may escape", []string{"r.json"}, files{"r.json": jsonOf(t, control)}, exit.OK, ""},
 		{"a control may not fail", []string{"r.json"}, files{"r.json": jsonOf(t, badControl)}, exit.EscapeDeviation, "control:profile-off"},
 		{"the first version's array, clean", []string{"r.json"}, files{"r.json": jsonOf(t, clean.Runs)}, exit.OK, ""},
