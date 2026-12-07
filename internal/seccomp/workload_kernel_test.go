@@ -318,58 +318,7 @@ func corpusHelper(string) int {
 // the checks that need a feature of the host must not be skipped for the lack
 // of it: SANDMETER_REQUIRE lists "corpus", or says "all".
 func corpusRequired() bool {
-	return requiredByEnv("corpus")
-}
-
-// requiredByEnv reports whether SANDMETER_REQUIRE lists word, or says "all".
-// The variable is read here and not through testhost.Require, because the
-// list of prerequisites that function knows is closed and does not have the
-// words of this package ("corpus" and "probes"): with them in the variable,
-// a test that called testhost.Require or testhost.Main would stop with "not a
-// prerequisite". Until testhost knows them, no test in a binary that has
-// this file may call either.
-func requiredByEnv(word string) bool {
-	for _, name := range strings.Split(os.Getenv(testhost.EnvRequire), ",") {
-		if name = strings.TrimSpace(name); name == word || name == "all" {
-			return true
-		}
-	}
-	return false
-}
-
-func TestCorpusRequired(t *testing.T) {
-	for value, want := range map[string]bool{
-		"":                false,
-		"root":            false,
-		"root,cgroup2":    false,
-		"corpus":          true,
-		"root,corpus":     true,
-		" corpus , root ": true,
-		"all":             true,
-		"corpuses":        false,
-	} {
-		t.Setenv(testhost.EnvRequire, value)
-		if got := corpusRequired(); got != want {
-			t.Errorf("%s=%q: corpus required = %v, want %v", testhost.EnvRequire, value, got, want)
-		}
-	}
-}
-
-func TestRequiredByEnv(t *testing.T) {
-	for value, want := range map[string]bool{
-		"":                false,
-		"corpus":          false,
-		"probes":          true,
-		"root,probes":     true,
-		" probes , root ": true,
-		"all":             true,
-		"probe":           false,
-	} {
-		t.Setenv(testhost.EnvRequire, value)
-		if got := requiredByEnv("probes"); got != want {
-			t.Errorf("%s=%q: probes required = %v, want %v", testhost.EnvRequire, value, got, want)
-		}
-	}
+	return testhost.Required(testhost.Corpus)
 }
 
 // TestCorpusUnderDefaultProfile runs every entry of the corpus under the

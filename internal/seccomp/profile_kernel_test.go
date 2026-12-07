@@ -325,7 +325,7 @@ func TestProfilesInRealKernel(t *testing.T) {
 					// if the kernel would have answered differently.
 					if p.without != "" && !passThrough && errnoIn(b, want) {
 						msg := fmt.Sprintf("the kernel answers %s without a filter, which is what the filter is expected to give: this host cannot show that the filter acted", errnoName(b))
-						if requiredByEnv("probes") {
+						if testhost.Required(testhost.Probes) {
 							t.Fatalf("%s (%s lists probes: this is a failure, not a skip)", msg, testhost.EnvRequire)
 						}
 						t.Skipf("inconclusive: %s (set %s=probes to make this a failure)", msg, testhost.EnvRequire)

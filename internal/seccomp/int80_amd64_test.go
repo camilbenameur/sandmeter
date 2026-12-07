@@ -63,7 +63,7 @@ func TestForeignCallingConventionIsKilledByTheKernel(t *testing.T) {
 			}
 			if before == enosys32 {
 				msg := "this kernel has no 32-bit emulation: int $0x80 answers ENOSYS without a filter, so the filter cannot be shown to kill it"
-				if requiredByEnv("probes") {
+				if testhost.Required(testhost.Probes) {
 					t.Fatalf("%s (%s lists probes: this is a failure, not a skip)", msg, testhost.EnvRequire)
 				}
 				t.Skipf("%s (set %s=probes to make this a failure)", msg, testhost.EnvRequire)
