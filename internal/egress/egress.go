@@ -34,10 +34,16 @@
 //     the address about to be connected to and refuses the special-purpose
 //     blocks, the host's own addresses and the operator's deny_extra (see
 //     the guard). An answer that holds such an address ends the request.
+//     The host's own addresses are those assigned to its interfaces: an
+//     address that the host answers on without holding it (the public
+//     address of a virtual machine behind the NAT of a cloud) is not
+//     detected, and the operator lists it in deny_extra.
 //  7. Bytes are relayed and counted. A plain HTTP request is sent on a
 //     connection of its own, to the host of its URL whatever its Host
 //     header says; the proxy follows no redirect and consults no proxy
 //     setting of its own environment.
+//
+// A connection that sends no byte is not a request and leaves no record.
 //
 // Every request ends in one record (sandbox.Flow), handed to the Sink when
 // the request ends. The account lists the records in the order the requests
@@ -75,6 +81,21 @@
 //     server name. The proxy is already relaying and does not see it: a
 //     front end that takes the site from the second message and does not
 //     compare it with the first serves that site.
+//   - Every handshake message after the first ClientHello is unseen, not
+//     only the second ClientHello of a HelloRetryRequest: a TLS 1.2
+//     renegotiation, which carries a new ClientHello inside the tunnel
+//     once the handshake is over, is the same case.
+//   - An allowed wildcard entry lets every name below it reach the
+//     resolver of the host, and so the name server of the zone: a
+//     sandbox can put data in a label of a name that matches the entry,
+//     with a valid server name, and the zone's authority receives the
+//     query. The filter keeps a name that no entry matches away from the
+//     resolver; it cannot keep away one that a wildcard matches.
+//   - An allowed entry that is an IPv4 address has no name to bind: the
+//     tunnel to it on a port that requires TLS must open with a ClientHello
+//     that carries no server name. Nothing binds the tunnel to a name, so the
+//     entry grants whatever that address serves, on a shared front end
+//     every site of it. The address still goes through the guard.
 //   - A tunnel to any port that is not checked (everything but 443 and
 //     the entries marked "/tls") is relayed as it is, whatever it
 //     carries. A client that opens one to an allowed name on port 80 can

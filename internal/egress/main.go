@@ -478,10 +478,19 @@ func readOnlyDescriptor(info string) bool {
 // expects: a listening stream socket of the IPv4 family bound to
 // ListenAddr.
 //
-// Invariant: the proxy accepts connections on the loopback of a sandbox
-// and nowhere else. A listener bound to another address, such as one of
-// the host, would make it an open proxy for whoever can reach that
-// address; the descriptor is checked, not trusted.
+// Invariant: the listener is a listening IPv4 stream socket bound to
+// 127.0.0.1:3128 and alone on that address (no SO_REUSEPORT). A listener
+// bound to another address, such as one of the host, would make it an open
+// proxy for whoever can reach that address; the descriptor is checked, not
+// trusted.
+//
+// What the check cannot tell is the network namespace of the socket: a
+// listener on 127.0.0.1:3128 in the namespace of the sandbox and one on
+// the host's loopback look the same from here, and asking for the
+// namespace needs a capability the process has not got. That the socket
+// belongs to the sandbox's namespace is the starter's to guarantee, and the
+// integration test of the starter checks it from the host: the address must
+// refuse connections for as long as the session runs.
 func checkListener(fd int) error {
 	want := netip.MustParseAddrPort(ListenAddr)
 	bad := func(format string, args ...any) error {

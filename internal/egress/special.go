@@ -154,6 +154,12 @@ func (g *guard) control(network, address string, _ syscall.RawConn) error {
 // systemHostAddrs returns the addresses assigned to the interfaces of the
 // host, loopback included, as the kernel lists them now.
 //
+// Limit: an address the host answers on without holding it is not in this
+// list. On a cloud with a NAT in front of the machine, the public address
+// is on no interface, and a name that resolves to it reaches the services
+// of the host that listen on every address. The operator lists such an
+// address in deny_extra.
+//
 // It is called before every connection, in the confined process. The
 // standard library reads the list over a netlink route socket
 // (socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), then sendto and recvmsg on
