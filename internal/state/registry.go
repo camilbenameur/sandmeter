@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -140,7 +141,8 @@ func refuseForeign(root string) error {
 func (r *Registry) Root() string { return r.root }
 
 // Close releases the registry's descriptor of the state directory. Sessions
-// created through it stay as they are.
+// created through it stay as they are and stay usable, Remove included: each
+// holds a descriptor of the state directory of its own.
 func (r *Registry) Close() error { return r.dir.Close() }
 
 // lockRegistry takes the registry lock, shared or exclusive, waiting for
@@ -152,7 +154,13 @@ func (r *Registry) Close() error { return r.dir.Close() }
 // never sees a session that is half made or half removed, and never takes
 // one for abandoned.
 func (r *Registry) lockRegistry(how int) (unlock func(), err error) {
-	fd, err := unix.Openat(int(r.dir.Fd()), registryLockFile, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	return r.lockRegistryAt(r.dir, how)
+}
+
+// lockRegistryAt is lockRegistry through the open state directory dir: the
+// registry's own, or the copy of it that a session holds.
+func (r *Registry) lockRegistryAt(dir *os.File, how int) (unlock func(), err error) {
+	fd, err := unix.Openat(int(dir.Fd()), registryLockFile, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open the lock of the state directory %s: %w", strconv.Quote(r.root), err)
 	}
@@ -201,7 +209,14 @@ type Session struct {
 	created time.Time
 	// lock is the open, locked lock file. The kernel releases the lock when
 	// the descriptor is closed, which it does itself when the process dies.
+	// The descriptor is closed by Close, or by the garbage collector once the
+	// Session is unreachable: whoever owns the session keeps the Session for
+	// as long as it does.
 	lock *os.File
+	// state is this session's own descriptor of the state directory, a copy
+	// of the registry's, so that removing the session does not depend on the
+	// registry being open. Close closes it.
+	state *os.File
 }
 
 // CreateOptions are the options of Create.
@@ -212,10 +227,16 @@ type CreateOptions struct {
 	// TraverseGID, when set, lets the members of that group search the
 	// directory of the session, and nothing more: it is then created with
 	// mode 0710 and that group, not 0700. It is for a runtime that runs as
-	// the sandbox's own uid and reaches its root by path. The state directory
-	// above it stays closed, so the group gets in only where every directory
-	// on the way allows it: the caller walks the path and says so. Nil keeps
-	// the directory root's alone.
+	// the sandbox's own uid and reaches its root by path.
+	//
+	// The option changes this directory alone. The state directory above it
+	// is closed to everybody but its owner (mode 0700), and Create does not
+	// open it: a group member reaches the session only if the caller also
+	// makes every directory on the way searchable by the group, or hands the
+	// runtime an open descriptor instead of a path. Without that, setting
+	// the option changes nothing a group member can do. The group must be a
+	// real one: 0xFFFFFFFF, which chown reads as "leave as it is", is
+	// refused. Nil keeps the directory root's alone.
 	//
 	// Use it only with a group that belongs to this one sandbox and to no
 	// other. Sandboxes share the group of the common id base, and with it a
@@ -244,9 +265,22 @@ func (r *Registry) Create(opts CreateOptions) (s *Session, err error) {
 	if err != nil {
 		return nil, err
 	}
+	stateFd, err := unix.FcntlInt(r.dir.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("create a session: copy the descriptor of the state directory: %w", err)
+	}
+	state := os.NewFile(uintptr(stateFd), r.root)
+	defer func() {
+		if err != nil {
+			state.Close()
+		}
+	}()
 	dir := filepath.Join(r.root, id.String())
 	mode, gid := layout.DirMode, -1
 	if opts.TraverseGID != nil {
+		if *opts.TraverseGID == math.MaxUint32 {
+			return nil, fmt.Errorf("create a session: group %d is not a group id: the system reads it as \"no change\", and the directory would stay root's alone", *opts.TraverseGID)
+		}
 		// Search permission for the group and no other: it can enter the
 		// directory by a name it knows, never list it.
 		mode, gid = 0o710, int(*opts.TraverseGID)
@@ -295,7 +329,7 @@ func (r *Registry) Create(opts CreateOptions) (s *Session, err error) {
 	if err := fsx.WriteFileAtomic(d, ownerFile, append(b, '\n'), layout.FileMode); err != nil {
 		return nil, fmt.Errorf("create a session: %w", err)
 	}
-	return &Session{r: r, id: id, dir: dir, owner: opts.Owner, created: created, lock: lock}, nil
+	return &Session{r: r, id: id, dir: dir, owner: opts.Owner, created: created, lock: lock, state: state}, nil
 }
 
 // ID returns the identifier of the session.
@@ -315,8 +349,10 @@ func (s *Session) Created() time.Time { return s.created }
 // Close lets go of the session without removing it: the lock is released
 // and the directory stays. From then on the session has no owner, and the
 // next sweep treats it as one whose owner died. A session that ended in
-// order is removed with Remove instead. Close is idempotent.
+// order is removed with Remove instead. Close is idempotent. A closed
+// session cannot be removed through its Session: the sweep does it.
 func (s *Session) Close() error {
+	s.state.Close()
 	err := s.lock.Close()
 	if errors.Is(err, os.ErrClosed) {
 		return nil
@@ -344,6 +380,10 @@ func (s *Session) Close() error {
 // in flight, and the sweep must report it. Nothing may be mounted inside the
 // directory: the removal does not cross onto another filesystem and reports
 // the mount point instead.
+//
+// Remove does not need the Registry the session came from to be open. It
+// does need the session itself: after Close the lock is gone, and the
+// removal of a directory that anybody may be sweeping is left to the sweep.
 func (s *Session) Remove(ctx context.Context) error {
 	d, err := os.Open(s.dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -353,6 +393,9 @@ func (s *Session) Remove(ctx context.Context) error {
 		return fmt.Errorf("remove session %s: %w", s.id, err)
 	}
 	defer d.Close()
+	if _, err := s.state.Stat(); errors.Is(err, os.ErrClosed) {
+		return fmt.Errorf("remove session %s: it was closed, which gave up its lock: the next sweep removes it", s.id)
+	}
 	stamped := false
 	b, err := json.Marshal(stamp{At: s.r.now().UTC(), Released: true})
 	if err == nil {
@@ -363,7 +406,7 @@ func (s *Session) Remove(ctx context.Context) error {
 	} else {
 		stamped = true
 	}
-	ownStarted, err := s.r.removeSession(ctx, s.id)
+	ownStarted, err := s.r.removeSession(ctx, s.state, s.id)
 	if err != nil {
 		if stamped && !ownStarted {
 			if uerr := unix.Unlinkat(int(d.Fd()), stampFile, 0); uerr != nil && !errors.Is(uerr, unix.ENOENT) {
@@ -376,7 +419,7 @@ func (s *Session) Remove(ctx context.Context) error {
 }
 
 // removeSession removes the directory of a session whose lock the caller
-// holds. ownStarted says that it got as far as the registry's own files,
+// holds, by name in the open state directory state. ownStarted says that it got as far as the registry's own files,
 // which is when the session no longer looks like one that a command may be
 // running in.
 //
@@ -385,10 +428,10 @@ func (s *Session) Remove(ctx context.Context) error {
 // registry lock: once the lock file is gone the directory looks like one
 // nobody owns, and the sweep must not see it then. They go in the order of
 // ownFiles, the stamp last, and ctx is looked at before each.
-func (r *Registry) removeSession(ctx context.Context, id ids.ID) (ownStarted bool, err error) {
+func (r *Registry) removeSession(ctx context.Context, state *os.File, id ids.ID) (ownStarted bool, err error) {
 	name := id.String()
 	fail := func(err error) error { return fmt.Errorf("remove session %s: %w", name, err) }
-	fd, err := unix.Openat(int(r.dir.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := unix.Openat(int(state.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if errors.Is(err, unix.ENOENT) {
 		return false, nil
 	}
@@ -417,7 +460,7 @@ func (r *Registry) removeSession(ctx context.Context, id ids.ID) (ownStarted boo
 			return false, fail(rerr)
 		}
 	}
-	unlock, err := r.lockRegistry(unix.LOCK_SH)
+	unlock, err := r.lockRegistryAt(state, unix.LOCK_SH)
 	if err != nil {
 		return false, fail(err)
 	}
@@ -435,7 +478,7 @@ func (r *Registry) removeSession(ctx context.Context, id ids.ID) (ownStarted boo
 		}
 	}
 	// Whatever appeared meanwhile goes with the directory.
-	if err := fsx.RemoveTree(ctx, r.dir, name); err != nil {
+	if err := fsx.RemoveTree(ctx, state, name); err != nil {
 		return ownStarted, fail(err)
 	}
 	return ownStarted, nil

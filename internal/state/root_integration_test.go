@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -130,8 +131,16 @@ func ownerHelper() int {
 	fmt.Println("child", sleeper.Process.Pid)
 	fmt.Println("ready")
 	_, _ = io.Copy(io.Discard, os.Stdin) // until killed
+	// The session's lock closes when the Session is collected: it must be
+	// held until the process is killed, which is what the test is about.
+	runtime.KeepAlive(s)
+	runtime.KeepAlive(r)
 	return 0
 }
+
+// inheritedFile keeps the descriptor of the "inherit" mode from being
+// closed by its finalizer.
+var inheritedFile *os.File
 
 // enterHelper is run by the tests of EnterPrivateMountNS in the mount
 // namespace of the host, through nsenter. SANDMETER_STATE_ROOT_TEST_MODE
@@ -141,9 +150,27 @@ func ownerHelper() int {
 //	echo    prints where it is, reads a line from its standard input and
 //	        prints it back
 //	wait    prints its process id and "ready", then waits to be signalled
+//	inherit prints what the new process inherited: a descriptor that was
+//	        not close-on-exec, and the guard variable, which is gone
 func enterHelper() int {
 	before := InPrivateMountNS()
 	fmt.Printf("%d private=%v\n", os.Getpid(), before)
+	if os.Getenv("SANDMETER_STATE_ROOT_TEST_MODE") == "inherit" && os.Getenv(guardEnv) == "" {
+		// The first process hands a descriptor that is not close-on-exec to
+		// the program that EnterPrivateMountNS starts, as a launcher hands
+		// a handshake descriptor to a child.
+		f, err := os.Open(os.DevNull)
+		if err != nil {
+			fmt.Println("open:", err)
+			return 1
+		}
+		if _, err := unix.FcntlInt(f.Fd(), unix.F_SETFD, 0); err != nil {
+			fmt.Println("clear close-on-exec:", err)
+			return 1
+		}
+		os.Setenv("SANDMETER_STATE_ROOT_TEST_FD", strconv.Itoa(int(f.Fd())))
+		inheritedFile = f // kept open until the process ends
+	}
 	if err := EnterPrivateMountNS(); err != nil {
 		fmt.Println("enter:", err)
 		return 1
@@ -151,6 +178,16 @@ func enterHelper() int {
 	// Only the process in the new namespace gets here.
 	fmt.Printf("%d private=%v\n", os.Getpid(), InPrivateMountNS())
 	switch os.Getenv("SANDMETER_STATE_ROOT_TEST_MODE") {
+	case "inherit":
+		// Descriptors that are not close-on-exec and the environment pass
+		// to the new process; the guard variable does not outlive the
+		// function.
+		target, err := os.Readlink("/proc/self/fd/" + os.Getenv("SANDMETER_STATE_ROOT_TEST_FD"))
+		fmt.Printf("inherit fd=%q guard=%q\n", target, os.Getenv(guardEnv))
+		if err != nil {
+			return 1
+		}
+		return 0
 	case "exit7":
 		return 7
 	case "echo":

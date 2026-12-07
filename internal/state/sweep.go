@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"time"
 
@@ -41,7 +42,9 @@ type Orphan struct {
 // SweepOptions say what a sweep does with what it finds.
 type SweepOptions struct {
 	// Cgroups reclaims the cgroups of an orphan. Nil reclaims none: the
-	// caller then knows that no process of a dead owner can be left.
+	// caller then knows that no process of a dead owner can be left. A nil
+	// pointer inside the interface, such as a *cgroup.Parent that was never
+	// set, is an error of the caller and is refused by Sweep.
 	Cgroups Reclaimer
 	// OnOrphan is called for each orphan, after its cgroups were reclaimed
 	// and before its directory is removed: it is where the engine signs the
@@ -107,7 +110,7 @@ type SweepReport struct {
 	Entries []SweepEntry
 }
 
-// candidate is an orphan between the two phases of a sweep.
+// candidate is an orphan found by the sweep, with its lock held.
 type candidate struct {
 	entry *SweepEntry
 	// lock is the orphan's lock file, held by the sweep; nil in a dry run.
@@ -144,86 +147,127 @@ type candidate struct {
 // removes trees with fsx.RemoveTree, which follows no link and does not
 // leave the filesystem.
 //
-// The sweep holds the lock of each orphan while it works on it, so two
-// sweeps never handle the same one, and it works without the registry lock,
-// so a slow removal delays nobody. The error joins everything that failed,
-// each failure is also logged, and what failed for one entry does not stop
-// the others. ctx bounds the whole sweep: what it did not get to is left for
-// the next one.
+// The sweep takes one entry at a time. It holds the registry lock only to
+// look at an entry and to take its lock, and gives it back before it works
+// on an orphan, so a slow removal delays nobody. It holds the lock of one
+// orphan at a time: a sweep over thousands of orphans uses one descriptor
+// more than usual, not thousands, and only the session it is working on
+// looks live to Live, Held and Busy. Two sweeps never handle the same
+// session, since each holds its lock. The error joins everything that
+// failed, each failure is also logged, and what failed for one entry does
+// not stop the others. ctx bounds the whole sweep: what it did not get to is
+// left for the next one.
+//
+// opts.Cgroups must be nil or a usable value. A nil pointer inside a non-nil
+// interface is refused: the call on it would panic.
 func (r *Registry) Sweep(ctx context.Context, opts SweepOptions) (SweepReport, error) {
-	report, orphans, err := r.probe(opts.DryRun)
-	if err != nil {
-		return report, err
+	if isNilReclaimer(opts.Cgroups) {
+		return SweepReport{}, fmt.Errorf("sweep: SweepOptions.Cgroups holds a nil %T: pass a nil interface to reclaim no cgroups", opts.Cgroups)
 	}
+	names, err := r.list()
+	if err != nil {
+		return SweepReport{}, err
+	}
+	report := SweepReport{Entries: make([]SweepEntry, 0, len(names))}
 	var errs []error
-	for _, c := range orphans {
-		if err := r.reclaim(ctx, opts, c); err != nil {
-			c.entry.Err = err.Error()
-			r.log.Warn("sweep: a session without an owner could not be reclaimed", "session", c.entry.Name, "err", err)
-			errs = append(errs, fmt.Errorf("session %s: %w", c.entry.Name, err))
+	for _, name := range names {
+		entry, c, err := r.examine(name, opts.DryRun)
+		if err != nil {
+			return report, errors.Join(append(errs, err)...)
 		}
-		if c.lock != nil {
-			c.lock.Close()
+		if entry == nil {
+			continue // removed since the listing
 		}
+		if c != nil {
+			if err := r.reclaim(ctx, opts, c); err != nil {
+				entry.Err = err.Error()
+				r.log.Warn("sweep: a session without an owner could not be reclaimed", "session", entry.Name, "err", err)
+				errs = append(errs, fmt.Errorf("session %s: %w", entry.Name, err))
+			}
+			if c.lock != nil {
+				c.lock.Close()
+			}
+		}
+		report.Entries = append(report.Entries, *entry)
 	}
 	return report, errors.Join(errs...)
 }
 
-// probe sorts the entries of the state directory, under the registry lock,
-// and returns the orphans with their locks held.
-func (r *Registry) probe(dryRun bool) (SweepReport, []candidate, error) {
+// isNilReclaimer says whether c is an interface that holds a nil pointer.
+func isNilReclaimer(c Reclaimer) bool {
+	if c == nil {
+		return false
+	}
+	v := reflect.ValueOf(c)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return v.IsNil()
+	}
+	return false
+}
+
+// list returns the names in the state directory that the sweep looks at,
+// sorted: everything but the registry's own two files.
+func (r *Registry) list() ([]string, error) {
+	// Under the registry lock, so that no session is listed in the middle of
+	// its creation or removal.
 	unlock, err := r.lockRegistry(unix.LOCK_EX)
 	if err != nil {
-		return SweepReport{}, nil, err
+		return nil, err
 	}
 	defer unlock()
 	entries, err := os.ReadDir(r.root)
 	if err != nil {
-		return SweepReport{}, nil, fmt.Errorf("list the state directory %s: %w", strconv.Quote(r.root), err)
+		return nil, fmt.Errorf("list the state directory %s: %w", strconv.Quote(r.root), err)
 	}
-	report := SweepReport{Entries: make([]SweepEntry, 0, len(entries))}
-	var orphans []int
-	var locks []*os.File
+	names := make([]string, 0, len(entries))
 	for _, e := range entries {
-		name := e.Name()
-		if name == layout.FormatFile || name == registryLockFile {
-			continue
+		if name := e.Name(); name != layout.FormatFile && name != registryLockFile {
+			names = append(names, name)
 		}
-		entry := SweepEntry{Name: name, Kind: EntryForeign}
-		// Invariant: only a real directory whose name is an identifier is
-		// ever taken for a session. e.IsDir is false for a symbolic link.
-		id, perr := ids.Parse(name)
-		if perr != nil || !e.IsDir() {
-			report.Entries = append(report.Entries, entry)
-			continue
-		}
-		dir := filepath.Join(r.root, name)
-		entry.ID = id
-		if rec, ok := readRecord(dir, id); ok {
-			entry.Owner, entry.OwnerKnown = rec.Owner, true
-		}
-		lock, taken, err := tryLock(dir, dryRun)
-		switch {
-		case err != nil:
-			// Not known to be abandoned: left alone, and said.
-			entry.Kind, entry.Err = EntryLive, err.Error()
-			r.log.Warn("sweep: the lock of a session could not be examined", "session", name, "err", err)
-		case !taken:
-			entry.Kind = EntryLive
-		default:
-			entry.Kind = EntryOrphan
-			orphans = append(orphans, len(report.Entries))
-			locks = append(locks, lock)
-		}
-		report.Entries = append(report.Entries, entry)
 	}
-	// os.ReadDir sorts by name, so the report is sorted too. The pointers
-	// are taken only now that the list no longer grows.
-	out := make([]candidate, len(orphans))
-	for i, idx := range orphans {
-		out[i] = candidate{entry: &report.Entries[idx], lock: locks[i]}
+	return names, nil // os.ReadDir sorts by name
+}
+
+// examine sorts one entry of the state directory, under the registry lock.
+// The candidate is non-nil for an orphan, with its lock held unless the
+// sweep is a dry run. A nil entry says that the name is gone.
+func (r *Registry) examine(name string, dryRun bool) (*SweepEntry, *candidate, error) {
+	unlock, err := r.lockRegistry(unix.LOCK_EX)
+	if err != nil {
+		return nil, nil, err
 	}
-	return report, out, nil
+	defer unlock()
+	entry := &SweepEntry{Name: name, Kind: EntryForeign}
+	dir := filepath.Join(r.root, name)
+	var st unix.Stat_t
+	if err := unix.Lstat(dir, &st); errors.Is(err, unix.ENOENT) {
+		return nil, nil, nil
+	}
+	// Invariant: only a real directory whose name is an identifier is ever
+	// taken for a session. Lstat does not follow a symbolic link, whose mode
+	// is not a directory's.
+	id, perr := ids.Parse(name)
+	if perr != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return entry, nil, nil
+	}
+	entry.ID = id
+	if rec, ok := readRecord(dir, id); ok {
+		entry.Owner, entry.OwnerKnown = rec.Owner, true
+	}
+	lock, taken, err := tryLock(dir, dryRun)
+	switch {
+	case err != nil:
+		// Not known to be abandoned: left alone, and said.
+		entry.Kind, entry.Err = EntryLive, err.Error()
+		r.log.Warn("sweep: the lock of a session could not be examined", "session", name, "err", err)
+	case !taken:
+		entry.Kind = EntryLive
+	default:
+		entry.Kind = EntryOrphan
+		return entry, &candidate{entry: entry, lock: lock}, nil
+	}
+	return entry, nil, nil
 }
 
 // tryLock tries to take the lock of the session directory dir. taken says
@@ -260,7 +304,7 @@ func tryLock(dir string, dryRun bool) (lock *os.File, taken bool, err error) {
 }
 
 // reclaim handles one orphan and fills its entry.
-func (r *Registry) reclaim(ctx context.Context, opts SweepOptions, c candidate) error {
+func (r *Registry) reclaim(ctx context.Context, opts SweepOptions, c *candidate) error {
 	e := c.entry
 	dir := filepath.Join(r.root, e.Name)
 	if err := ctx.Err(); err != nil {
@@ -326,7 +370,7 @@ func (r *Registry) reclaim(ctx context.Context, opts SweepOptions, c candidate) 
 		e.Kept = keep
 		return nil
 	}
-	if _, err := r.removeSession(ctx, e.ID); err != nil {
+	if _, err := r.removeSession(ctx, r.dir, e.ID); err != nil {
 		e.Kept = "its directory could not be removed"
 		return err
 	}
