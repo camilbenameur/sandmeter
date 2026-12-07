@@ -14,8 +14,8 @@ import (
 	"github.com/camilbenameur/sandmeter/internal/layout"
 )
 
-// The two trials that mount: the real answers of Host.MountOverlay and
-// Host.MountTmpfsUpper. They need root, and the checks call them only where
+// The two trials that mount: the real answers of machine.MountOverlay and
+// machine.MountTmpfsUpper. They need root, and the checks call them only where
 // mayMount allows it. Everything they create is inside one scratch
 // directory under the state directory, and is undone on every way out.
 

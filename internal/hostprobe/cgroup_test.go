@@ -115,9 +115,20 @@ func TestCgroupParent(t *testing.T) {
 	for _, bad := range []string{"../escape", "/sandmeter", "a//b", "."} {
 		o.CgroupParent = bad
 		r = runOptions(t, o)
-		want(t, r, CheckCgroupV2, Unknown, "not a path below the cgroup root")
-		want(t, r, CheckCgroupCPU, Unknown)
+		// The value is wrong, which is a fact and not a failure to read:
+		// the answer is no, and the fix names what to change.
+		c := want(t, r, CheckCgroupV2, No, "not a path below the cgroup root")
+		if !strings.Contains(c.Fix, "without a leading or trailing slash") {
+			t.Errorf("cgroup.v2 for %q: the fix %q does not say how to write the parent", bad, c.Fix)
+		}
+		for _, id := range []CheckID{CheckCgroupCPU, CheckCgroupMemory, CheckCgroupPIDs} {
+			if c := want(t, r, id, No, "not a path below the cgroup root"); c.Fix == "" {
+				t.Errorf("%s for %q has no fix", id, bad)
+			}
+		}
 	}
+	o.CgroupParent = "sandmeter/"
+	want(t, runOptions(t, o), CheckCgroupV2, No, "not a path below the cgroup root")
 }
 
 func TestCgroupThatCannotHoldASubtree(t *testing.T) {

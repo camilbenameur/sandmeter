@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -74,7 +75,7 @@ func TestStateSpaceOfADirectoryNotCreatedYet(t *testing.T) {
 
 	f = newFake()
 	o := f.options()
-	o.Host.Statfs = func(path string) (FSStat, error) {
+	o.host.Statfs = func(path string) (FSStat, error) {
 		return FSStat{}, &fs.PathError{Op: "statfs", Path: path, Err: unix.EACCES}
 	}
 	want(t, runOptions(t, o), CheckStateSpace, Unknown, "permission denied")
@@ -321,7 +322,7 @@ func TestOverlayReadBack(t *testing.T) {
 			Unknown, []string{"no value for index"}, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := judgeOverlay(tc.rb)
+			c := JudgeOverlay(tc.rb)
 			if c.Outcome != tc.outcome {
 				t.Errorf("%s: %s", c.Outcome, c.Detail)
 			}
@@ -355,10 +356,10 @@ func TestOverlayReadBack(t *testing.T) {
 func TestMountTrialsThatFail(t *testing.T) {
 	f := newFake()
 	o := f.options()
-	o.Host.MountOverlay = func(context.Context, string) (MountReadBack, error) {
+	o.host.MountOverlay = func(context.Context, string) (MountReadBack, error) {
 		return MountReadBack{}, errors.New("mount overlay: EINVAL (invalid argument)")
 	}
-	o.Host.MountTmpfsUpper = func(_ context.Context, dir string) error {
+	o.host.MountTmpfsUpper = func(_ context.Context, dir string) error {
 		if dir != stateDir {
 			t.Errorf("the trial was sent to %s", dir)
 		}
@@ -382,10 +383,10 @@ func TestMountTrialsThatFail(t *testing.T) {
 	// A store that is not set up yet, and a trial that ran out of time, are
 	// not facts about the host.
 	o = f.options()
-	o.Host.MountOverlay = func(context.Context, string) (MountReadBack, error) {
+	o.host.MountOverlay = func(context.Context, string) (MountReadBack, error) {
 		return MountReadBack{}, errNotReady
 	}
-	o.Host.MountTmpfsUpper = func(ctx context.Context, _ string) error {
+	o.host.MountTmpfsUpper = func(ctx context.Context, _ string) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -543,13 +544,13 @@ func TestLeftoverIsNotTheFilesystemsFault(t *testing.T) {
 			if tc.slow {
 				o.timeout = 50 * time.Millisecond
 			}
-			o.Host.MountOverlay = func(ctx context.Context, _ string) (MountReadBack, error) {
+			o.host.MountOverlay = func(ctx context.Context, _ string) (MountReadBack, error) {
 				if tc.slow {
 					<-ctx.Done()
 				}
 				return f.readBack, tc.overlay
 			}
-			o.Host.MountTmpfsUpper = func(ctx context.Context, _ string) error {
+			o.host.MountTmpfsUpper = func(ctx context.Context, _ string) error {
 				if tc.slow {
 					<-ctx.Done()
 				}
@@ -611,5 +612,32 @@ func TestCloseReportsWhatIsLeft(t *testing.T) {
 	var lo *leftoverError
 	if !errors.As(err, &lo) || lo.trial != trialErr {
 		t.Errorf("undo with an error returned %v", err)
+	}
+}
+
+// TestOverlayDefinitionIsPinned holds the overlay definition of the probe to
+// the literal the sessions mount with, and to the one the kernel-fact tests
+// assert, so that an edit to one place alone fails here. The package that
+// mounts the sessions' overlays has to hold the same literal in its own
+// tests, and its reader of the kernel's report to the verdicts of
+// JudgeOverlay.
+func TestOverlayDefinitionIsPinned(t *testing.T) {
+	if OverlayOptions != "index=off,metacopy=off,redirect_dir=nofollow,xino=auto" {
+		t.Errorf("OverlayOptions = %q: change it together with the options the sessions' overlays are mounted with, and with the kernel-fact tests", OverlayOptions)
+	}
+	if OverlayFlags != unix.MS_NOSUID|unix.MS_NODEV {
+		t.Errorf("OverlayFlags = %#x, want nosuid and nodev", uintptr(OverlayFlags))
+	}
+
+	src, err := os.ReadFile("../kernelfacts/overlay_test.go")
+	if err != nil {
+		t.Skipf("the kernel-fact tests are not beside this package: %v", err)
+	}
+	m := regexp.MustCompile(`const overlayOpts = "([^"]*)"`).FindSubmatch(src)
+	if m == nil {
+		t.Fatal("internal/kernelfacts/overlay_test.go no longer declares overlayOpts: point this test at where the kernel facts keep the overlay options")
+	}
+	if string(m[1]) != OverlayOptions {
+		t.Errorf("the kernel facts were measured with %q and the probe mounts with %q", m[1], OverlayOptions)
 	}
 }

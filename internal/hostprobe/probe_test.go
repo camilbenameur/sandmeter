@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -74,7 +76,7 @@ func TestReportShape(t *testing.T) {
 	f.files = fstest.MapFS{}
 	f.stats, f.links, f.statfs = nil, nil, nil
 	o := f.options()
-	o.Host.SeccompAction = func(uint32) error { return unix.ENOSYS }
+	o.host.SeccompAction = func(uint32) error { return unix.ENOSYS }
 	r := runOptions(t, o)
 	sameShape(t, r)
 	for _, c := range r.Checks {
@@ -97,7 +99,7 @@ func TestReportShape(t *testing.T) {
 
 	// The zero options, with only the host replaced: every default applies
 	// and the report is whole.
-	sameShape(t, runOptions(t, Options{Host: o.Host}))
+	sameShape(t, runOptions(t, Options{host: o.host}))
 }
 
 // TestControlNeedsEveryBackingCheck reads the report the way the consumers
@@ -137,11 +139,11 @@ func TestBlockedCheckIsCutAtItsDeadline(t *testing.T) {
 	o.timeout = time.Second
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
-	o.Host.Uname = func() (string, error) {
+	o.host.Uname = func() (string, error) {
 		<-release
 		return "6.8.0", nil
 	}
-	o.Host.SeccompAction = func(uint32) error {
+	o.host.SeccompAction = func(uint32) error {
 		<-release
 		return nil
 	}
@@ -169,7 +171,7 @@ func TestBlockedCheckIsCutAtItsDeadline(t *testing.T) {
 func TestBrokenCheckIsUnknown(t *testing.T) {
 	f := newFake()
 	o := f.options()
-	o.Host.Statfs = func(string) (FSStat, error) { panic("statfs fell over") }
+	o.host.Statfs = func(string) (FSStat, error) { panic("statfs fell over") }
 	r := runOptions(t, o)
 	want(t, r, CheckStateSpace, Unknown, "the check broke", "statfs fell over")
 	want(t, r, CheckKernel, Yes)
@@ -182,7 +184,7 @@ func TestCancelledRun(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
-	o.Host.Uname = func() (string, error) {
+	o.host.Uname = func() (string, error) {
 		cancel()
 		<-release
 		return "", errors.New("unreachable")
@@ -226,4 +228,94 @@ func TestRunOnThisHost(t *testing.T) {
 	if r.Kernel == "" {
 		t.Error("the report does not name the kernel")
 	}
+}
+
+// TestNothingOutsideCanForceTheTrials: the rule that the probe never changes
+// the mount table of a host has no switch a caller can reach. The type of
+// Options.Trials is a struct with no exported field, so a caller can build
+// only TrialsAuto (the zero value) and TrialsNever; and the exported fields
+// of Options are the plain values and the one trial runner, none of them a
+// seam that answers who the process is or what the mount table says.
+func TestNothingOutsideCanForceTheTrials(t *testing.T) {
+	tt := reflect.TypeOf(Trials{})
+	if tt.Kind() != reflect.Struct {
+		t.Fatalf("Trials is a %s: a caller could convert a number into it", tt.Kind())
+	}
+	for i := range tt.NumField() {
+		if tt.Field(i).IsExported() {
+			t.Errorf("Trials has the exported field %s", tt.Field(i).Name)
+		}
+	}
+	if (Trials{}) != TrialsAuto || TrialsAuto == TrialsNever || TrialsAuto == trialsForced || TrialsNever == trialsForced {
+		t.Error("the zero Trials is not TrialsAuto, or two modes are the same value")
+	}
+
+	var exported []string
+	ot := reflect.TypeOf(Options{})
+	for i := range ot.NumField() {
+		if f := ot.Field(i); f.IsExported() {
+			exported = append(exported, f.Name)
+		}
+	}
+	wantFields := []string{"Home", "State", "IDBase", "CgroupParent", "Backends", "RunscPath", "RunscMinimum",
+		"MinFreeBytes", "MinFreeInodes", "Trials", "PrivateMountNamespace", "UsernsTrial"}
+	if !slices.Equal(exported, wantFields) {
+		t.Errorf("the exported fields of Options are %v, want %v: a new one must be a plain value, never a function that answers for the machine", exported, wantFields)
+	}
+}
+
+// TestUnknownOfARequiredCheckHasAFix: an Unknown on a check no backend runs
+// without becomes a Problem, and a Problem with nothing to do is no help.
+// Every Required check that cannot tell says what to do, whatever the reason
+// (an empty host, a refused trial, a deadline, a check that breaks).
+func TestUnknownOfARequiredCheckHasAFix(t *testing.T) {
+	check := func(t *testing.T, r Report) {
+		t.Helper()
+		seen := 0
+		for _, s := range Checks {
+			if c := r.Lookup(s.ID); s.Required && c.Outcome == Unknown {
+				seen++
+				if c.Fix == "" {
+					t.Errorf("%s is unknown (%s) and has no fix line", s.ID, c.Detail)
+				}
+			}
+		}
+		if seen == 0 {
+			t.Error("no required check was unknown: the case tests nothing")
+		}
+	}
+
+	t.Run("an empty host, not root", func(t *testing.T) {
+		check(t, runOptions(t, Options{Backends: []string{policy.BackendNative, policy.BackendGVisor}, RunscPath: goodRunsc, RunscMinimum: "release-20261019.0"}))
+	})
+	t.Run("trials refused", func(t *testing.T) {
+		f := newFake()
+		f.euid = 1000
+		check(t, f.run(t))
+	})
+	t.Run("a trial runner that is not wired", func(t *testing.T) {
+		f := newFake()
+		o := f.options()
+		o.UsernsTrial = nil
+		r := runOptions(t, o)
+		c := want(t, r, CheckUsernsLimit, Unknown, "no trial runner is wired")
+		if strings.Contains(c.Detail, "carried out by the root service") {
+			t.Errorf("the detail blames a service that does not exist: %s", c.Detail)
+		}
+		check(t, r)
+	})
+	t.Run("checks that break or run out of time", func(t *testing.T) {
+		f := newFake()
+		o := f.options()
+		o.timeout = 50 * time.Millisecond
+		o.host.Statfs = func(string) (FSStat, error) { panic("statfs fell over") }
+		o.host.Uname = func() (string, error) {
+			time.Sleep(2 * time.Second)
+			return "6.8.0", nil
+		}
+		r := runOptions(t, o)
+		want(t, r, CheckStateSpace, Unknown, "the check broke")
+		want(t, r, CheckKernel, Unknown, "did not finish within")
+		check(t, r)
+	})
 }

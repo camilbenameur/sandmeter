@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/camilbenameur/sandmeter/internal/layout"
@@ -37,25 +38,37 @@ const drainTimeout = time.Second
 // on the machine: the two that mount an overlay in a scratch directory, and
 // the one that starts a child in namespaces of its own. Every other check
 // only reads.
-type Trials int
+//
+// It is a value with no field a caller can set: the only ones outside this
+// package are TrialsAuto, which the zero value is, and TrialsNever. The rule
+// that the probe never changes the mount table of a host has no switch that
+// a caller could reach, whether it comes from a flag, the operator file or a
+// later code path. The root tests of this package, which run on a machine
+// that is thrown away, have a third value of their own.
+type Trials struct{ mode trialMode }
+
+type trialMode uint8
 
 const (
+	modeAuto trialMode = iota
+	modeForced
+	modeNever
+)
+
+var (
 	// TrialsAuto runs them only where they cannot reach the host: the
 	// process is root and its mount namespace is not the one of process 1
 	// (or it says it made one, see Options.PrivateMountNamespace). That is
 	// the worker of the root service. Anywhere else the three checks answer
 	// Unknown and nothing is created.
-	TrialsAuto Trials = iota
-	// trialsForced runs them as soon as the process is root, in whatever
-	// mount namespace it is. It is for the root tests of this package, on a
-	// machine that is thrown away afterwards: the mounts appear in the host's
-	// mount table for the time of the check. It is not exported on purpose:
-	// the rule that the probe never changes the mount table of a host has no
-	// switch that a caller outside the package could reach, whether it comes
-	// from a flag, the operator file or a later code path.
-	trialsForced
+	TrialsAuto = Trials{modeAuto}
 	// TrialsNever runs none of them.
-	TrialsNever
+	TrialsNever = Trials{modeNever}
+
+	// trialsForced runs them as soon as the process is root, in whatever
+	// mount namespace it is: the mounts appear in the host's mount table for
+	// the time of the check. It is for the root tests of this package.
+	trialsForced = Trials{modeForced}
 )
 
 // Options is what one run of the probe is told about the installation. The
@@ -90,7 +103,8 @@ type Options struct {
 	// was given no floor says so instead of passing.
 	MinFreeBytes  int64
 	MinFreeInodes int64
-	// Trials says whether the checks that create something may run.
+	// Trials says whether the checks that create something may run. The
+	// zero value is TrialsAuto.
 	Trials Trials
 	// PrivateMountNamespace says that the caller entered a mount namespace
 	// of its own and made every mount in it a slave, so that what it mounts
@@ -101,13 +115,26 @@ type Options struct {
 	// compare the namespace with that of process 1, which a service that
 	// dropped CAP_SYS_PTRACE is not allowed to read. The statement only
 	// stands in for an answer that cannot be had. Where the probe can read
-	// both namespaces and finds them the same, the statement is not believed;
-	// and the mount that holds the state directory is looked at in any case.
+	// both namespaces and finds them the same, the statement is not believed.
+	// Where it is relied on, it is held against the mount table: a table in
+	// which any mount still shares its events with another namespace refuses
+	// it, since a namespace whose every mount was made a slave has none. The
+	// mount that holds the state directory is looked at in any case.
 	PrivateMountNamespace bool
-	// Host is the machine. The zero value is the real one; tests replace
-	// the functions they need. One function has no real answer and is set
-	// by the program that probes: Host.UsernsTrial.
-	Host Host
+	// UsernsTrial starts this program again as a child with the attributes
+	// given, so that the child runs UsernsTrialMain, and returns what the
+	// child wrote to its standard output. It has no real answer of its own:
+	// only a program that has a way into itself can give one, and a run
+	// without it reports the check userns.limit as Unknown, which keeps the
+	// native backend from starting. It is called only where Trials allows
+	// the trials and the process is where they belong (see
+	// Options.PrivateMountNamespace), and it is the only function a caller
+	// supplies: the machine the other checks look at is the real one.
+	UsernsTrial func(ctx context.Context, attr *syscall.SysProcAttr) ([]byte, error)
+
+	// host is the machine: the real one unless a test of this package
+	// replaces what it needs.
+	host machine
 
 	// timeout replaces CheckTimeout, and drain replaces drainTimeout, in the
 	// tests of this package.
@@ -119,7 +146,7 @@ type Options struct {
 // several checks share.
 type probe struct {
 	opts    Options
-	host    Host
+	host    machine
 	timeout time.Duration
 	drain   time.Duration
 	// home is the directory tree, and homeErr why the two paths cannot be
@@ -149,7 +176,7 @@ func newProbe(o Options) *probe {
 	if len(o.Backends) == 0 {
 		o.Backends = []string{policy.BackendNative}
 	}
-	p := &probe{opts: o, host: o.Host.withDefaults(), timeout: o.timeout}
+	p := &probe{opts: o, host: o.host.withDefaults(), timeout: o.timeout}
 	if p.timeout <= 0 {
 		p.timeout = CheckTimeout
 	}
@@ -273,7 +300,26 @@ func (p *probe) bounded(ctx context.Context, id CheckID, fn func(context.Context
 	default:
 		c = Check{ID: id, Outcome: Unknown, Detail: fmt.Sprintf("the check returned the outcome %q", c.Outcome)}
 	}
+	if spec, ok := SpecOf(id); ok && spec.Required && c.Outcome == Unknown && c.Fix == "" {
+		c.Fix = unknownFix(c.Detail)
+	}
 	return c
+}
+
+// unknownFix is the line an Unknown check that no backend can run without
+// gets when it has none of its own: such a check becomes a Problem, and a
+// Problem with nothing to do is of no use to the person who reads it. The
+// line follows from the reason the check gives.
+func unknownFix(detail string) string {
+	switch {
+	case strings.HasPrefix(detail, errUntrustedState):
+		return "give the state directory a path that root owns from / down, with no directory on it that group or others can write (chown root:root and chmod 755 the directories above it), or move it with paths.state in the operator file"
+	case strings.HasPrefix(detail, needsService):
+		return "ask the root service: run sandmeter doctor, which reads the answer of the service's worker, the only process that tries what needs a mount namespace of its own"
+	case strings.Contains(detail, "did not finish within"), strings.Contains(detail, "did not answer in time"), strings.Contains(detail, "did not finish in time"):
+		return "run the check again; if it keeps timing out, the host or the filesystem it reads is too busy to answer within " + CheckTimeout.String() + ", so wait for the load to drop"
+	}
+	return "run the check again: the detail names what could not be read or tried, and the answer stays unknown until it can be"
 }
 
 // mountTrials are the checks that create a scratch directory and mount in

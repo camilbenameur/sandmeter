@@ -56,7 +56,7 @@ func rootInstallation(t *testing.T) (o Options, state string) {
 		MinFreeBytes:  64 << 20,
 		MinFreeInodes: 1000,
 		Trials:        trialsForced,
-		Host:          Host{UsernsTrial: reexec},
+		UsernsTrial:   reexec,
 	}, state
 }
 
@@ -210,7 +210,7 @@ func TestOverlappingIDRangeOnARealHost(t *testing.T) {
 	o, state := rootInstallation(t)
 	testhost.AssertClean(t, testhost.Scope{StateRoots: []string{state}})
 
-	o.Host.FS = replaced{host: os.DirFS("/"), files: fstest.MapFS{
+	o.host.FS = replaced{host: os.DirFS("/"), files: fstest.MapFS{
 		"etc/subuid": {Data: []byte("builder:1879048000:1000\n")},
 	}}
 	r := Run(context.Background(), o)

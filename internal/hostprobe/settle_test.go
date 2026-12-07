@@ -24,7 +24,7 @@ func TestRunWaitsForAnAbandonedTrialToUndoItself(t *testing.T) {
 		time.Sleep(grace + 150*time.Millisecond)
 		cleaned.Store(true)
 	}
-	o.Host.MountOverlay = func(ctx context.Context, _ string) (MountReadBack, error) {
+	o.host.MountOverlay = func(ctx context.Context, _ string) (MountReadBack, error) {
 		slow(ctx)
 		return MountReadBack{}, ctx.Err()
 	}
@@ -48,13 +48,13 @@ func TestAbandonedTrialThatNeverEndsIsSaid(t *testing.T) {
 	o.drain = 100 * time.Millisecond
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
-	o.Host.MountTmpfsUpper = func(context.Context, string) error {
+	o.host.MountTmpfsUpper = func(context.Context, string) error {
 		<-release
 		return nil
 	}
 	// A read-only check that is stuck is not a mount trial: nothing waits
 	// for it and nothing is said about a scratch directory.
-	o.Host.SeccompAction = func(uint32) error {
+	o.host.SeccompAction = func(uint32) error {
 		<-release
 		return nil
 	}

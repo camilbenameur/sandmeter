@@ -31,7 +31,7 @@ func TestMain(m *testing.M) {
 }
 
 // fake is a host that passes every check, for a test to break in one place.
-// The functions of the Host it builds read the maps at the time of the
+// The functions of the machine it builds read the maps at the time of the
 // call, so a test changes a map and runs.
 type fake struct {
 	files    fstest.MapFS
@@ -134,9 +134,9 @@ func notExist(op, path string) error {
 	return &fs.PathError{Op: op, Path: path, Err: fs.ErrNotExist}
 }
 
-// host builds the Host of the fake.
-func (f *fake) host() Host {
-	return Host{
+// machine builds the machine of the fake.
+func (f *fake) machine() machine {
+	return machine{
 		FS:         f.files,
 		Uname:      func() (string, error) { return f.uname, nil },
 		Geteuid:    func() int { return f.euid },
@@ -179,12 +179,15 @@ func (f *fake) host() Host {
 			f.tmpfsCalls.Add(1)
 			return nil
 		},
-		UsernsTrial: func(context.Context, *syscall.SysProcAttr) ([]byte, error) {
-			f.trialCalls.Add(1)
-			b, err := json.Marshal(f.trial)
-			return append(b, '\n'), err
-		},
 	}
+}
+
+// usernsTrial is the trial runner of the fake: it answers with f.trial and
+// counts its calls.
+func (f *fake) usernsTrial(context.Context, *syscall.SysProcAttr) ([]byte, error) {
+	f.trialCalls.Add(1)
+	b, err := json.Marshal(f.trial)
+	return append(b, '\n'), err
 }
 
 // options returns the options of an installation with both backends on.
@@ -195,7 +198,8 @@ func (f *fake) options() Options {
 		RunscMinimum:  "release-20261019.0",
 		MinFreeBytes:  1 << 30,
 		MinFreeInodes: 10000,
-		Host:          f.host(),
+		UsernsTrial:   f.usernsTrial,
+		host:          f.machine(),
 		// Long enough that a loaded machine never cuts a check that does
 		// not block; the tests about the deadline set their own.
 		timeout: 5 * time.Second,

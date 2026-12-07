@@ -52,7 +52,7 @@ func TestKernelRelease(t *testing.T) {
 
 	f := newFake()
 	o := f.options()
-	o.Host.Uname = func() (string, error) { return "", errors.New("no uname") }
+	o.host.Uname = func() (string, error) { return "", errors.New("no uname") }
 	want(t, runOptions(t, o), CheckKernel, Unknown, "no uname")
 }
 
@@ -169,7 +169,7 @@ func TestSeccomp(t *testing.T) {
 
 	var asked []uint32
 	o := f.options()
-	o.Host.SeccompAction = func(action uint32) error {
+	o.host.SeccompAction = func(action uint32) error {
 		asked = append(asked, action)
 		if action == unix.SECCOMP_RET_KILL_PROCESS {
 			return unix.EOPNOTSUPP
@@ -192,7 +192,7 @@ func TestSeccomp(t *testing.T) {
 	}
 
 	o = f.options()
-	o.Host.SeccompFlag = func(flag uintptr) error {
+	o.host.SeccompFlag = func(flag uintptr) error {
 		if flag != unix.SECCOMP_FILTER_FLAG_TSYNC {
 			t.Errorf("asked about the flag %#x", flag)
 		}
@@ -203,7 +203,7 @@ func TestSeccomp(t *testing.T) {
 	// A filter on the probing process that refuses the question is not an
 	// answer.
 	o = f.options()
-	o.Host.SeccompAction = func(uint32) error { return unix.EPERM }
+	o.host.SeccompAction = func(uint32) error { return unix.EPERM }
 	want(t, runOptions(t, o), CheckSeccomp, Unknown, "EPERM")
 }
 

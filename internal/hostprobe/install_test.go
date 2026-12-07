@@ -70,8 +70,17 @@ func TestInstall(t *testing.T) {
 			if c.Fix == "" {
 				t.Error("no fix line")
 			}
-			if ps := r.Problems(policy.BackendNative); len(ps) != 1 || ps[0].ID != string(CheckInstall) {
-				t.Errorf("problems: %+v", ps)
+			// The installation is one problem. Where the state path is not
+			// root's alone, the trials that mount below it refuse too, and
+			// that is tested on its own (TestNoMountBelowAPathOthersCanChange).
+			var ids []string
+			for _, p := range r.Problems(policy.BackendNative) {
+				if p.ID != string(CheckOverlay) {
+					ids = append(ids, p.ID)
+				}
+			}
+			if len(ids) != 1 || ids[0] != string(CheckInstall) {
+				t.Errorf("problems: %v", ids)
 			}
 		})
 	}
@@ -99,8 +108,8 @@ func TestInstallThatCannotBeExamined(t *testing.T) {
 	// looked at: that is not a finding about it.
 	f := newFake()
 	o := f.options()
-	lstat := o.Host.Lstat
-	o.Host.Lstat = func(path string) (FileStat, error) {
+	lstat := o.host.Lstat
+	o.host.Lstat = func(path string) (FileStat, error) {
 		if path == "/var/lib/sandmeter/state" {
 			return FileStat{}, &fs.PathError{Op: "lstat", Path: path, Err: unix.EACCES}
 		}
@@ -109,14 +118,14 @@ func TestInstallThatCannotBeExamined(t *testing.T) {
 	want(t, runOptions(t, o), CheckInstall, Unknown, "the state directory /var/lib/sandmeter/state could not be examined (permission denied)")
 
 	o = f.options()
-	o.Host.Executable = func() (string, error) { return "", errors.New("no /proc") }
+	o.host.Executable = func() (string, error) { return "", errors.New("no /proc") }
 	want(t, runOptions(t, o), CheckInstall, Unknown, "the running executable could not be named")
 
 	// A definite finding is not hidden by something else that could not be
 	// read.
 	f.stats["/var/lib/sandmeter"] = FileStat{Mode: fs.ModeDir | 0o755}
 	o = f.options()
-	o.Host.Executable = func() (string, error) { return "", errors.New("no /proc") }
+	o.host.Executable = func() (string, error) { return "", errors.New("no /proc") }
 	want(t, runOptions(t, o), CheckInstall, No, "has mode 0755", "could not be named")
 }
 

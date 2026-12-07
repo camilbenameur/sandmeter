@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"path"
+	"strconv"
 	"strings"
 )
 
@@ -17,6 +18,7 @@ const cgroupRoot = "sys/fs/cgroup"
 
 const (
 	fixUnified  = "boot the host with the unified cgroup hierarchy (systemd.unified_cgroup_hierarchy=1 on the kernel command line)"
+	fixParent   = "give the cgroup parent as a path below /sys/fs/cgroup, written without a leading or trailing slash, an empty element, \".\" or \"..\" (for example system.slice/sandmeterd.service), or leave it empty to use the cgroup of the service"
 	fixDelegate = "run the service under the packaged unit, which sets Delegate=yes; elsewhere, enable the controller in cgroup.subtree_control of every group above the service's"
 )
 
@@ -34,6 +36,9 @@ type cgroupView struct {
 	// not be worked out.
 	parent    string
 	parentErr error
+	// parentInvalid is true when parentErr is a fact about the value given
+	// (it is not a path below the root), not a failure to read.
+	parentInvalid bool
 	// base is the nearest group at or above parent that exists, and
 	// controllers what is available to it: the controllers its own parent
 	// passes down.
@@ -100,7 +105,8 @@ func (p *probe) readCgroups() cgroupView {
 	case parent == "":
 		v.parent, v.parentErr = v.own, v.ownErr
 	case !fs.ValidPath(parent) || parent == ".":
-		v.parentErr = errors.New("the cgroup parent " + parent + " is not a path below the cgroup root")
+		v.parentErr = errors.New("the cgroup parent " + strconv.Quote(parent) + " is not a path below the cgroup root")
+		v.parentInvalid = true
 	default:
 		v.parent = parent
 	}
@@ -131,6 +137,8 @@ func (p *probe) checkCgroupV2(context.Context) Check {
 		return no(fixUnified, "no cgroup v2 hierarchy at /%s: cgroup.controllers is missing there", cgroupRoot)
 	case v.err != nil:
 		return unknown("", "/%s/cgroup.controllers could not be read (%s)", cgroupRoot, why(v.err))
+	case v.parentInvalid:
+		return no(fixParent, "%s", v.parentErr)
 	case v.parentErr != nil:
 		return unknown("", "the cgroup of the service is not known: %s", why(v.parentErr))
 	}
@@ -172,6 +180,8 @@ func (p *probe) checkController(name string) func(context.Context) Check {
 		case !v.root[name]:
 			return no("boot without cgroup_disable="+name+" and with the unified hierarchy, so that no cgroup v1 hierarchy holds the controller",
 				"the %s controller is not in /%s/cgroup.controllers: the kernel has it off, or a cgroup v1 hierarchy holds it", name, cgroupRoot)
+		case v.parentInvalid:
+			return no(fixParent, "the %s controller cannot be looked for: %s", name, v.parentErr)
 		case v.parentErr != nil:
 			return unknown("", "the cgroup of the service is not known: %s", why(v.parentErr))
 		case !v.controllers[name]:

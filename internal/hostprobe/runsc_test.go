@@ -132,8 +132,8 @@ func TestRunscOnlyWhenEnabled(t *testing.T) {
 func TestRunscThatCannotBeExaminedOrRun(t *testing.T) {
 	f := newFake()
 	o := f.options()
-	lstat := o.Host.Lstat
-	o.Host.Lstat = func(path string) (FileStat, error) {
+	lstat := o.host.Lstat
+	o.host.Lstat = func(path string) (FileStat, error) {
 		if path == goodRunsc {
 			return FileStat{}, &fs.PathError{Op: "lstat", Path: path, Err: unix.EIO}
 		}
@@ -142,7 +142,7 @@ func TestRunscThatCannotBeExaminedOrRun(t *testing.T) {
 	want(t, runOptions(t, o), CheckRunsc, Unknown, "could not be examined")
 
 	o = f.options()
-	o.Host.Command = func(context.Context, string, ...string) ([]byte, error) {
+	o.host.Command = func(context.Context, string, ...string) ([]byte, error) {
 		return nil, errors.New("exec format error")
 	}
 	want(t, runOptions(t, o), CheckRunsc, No, "--version failed: exec format error")
@@ -156,7 +156,7 @@ func TestRunscThatDoesNotAnswer(t *testing.T) {
 	o.timeout = 0 // CheckTimeout
 	var path string
 	var args []string
-	o.Host.Command = func(ctx context.Context, p string, a ...string) ([]byte, error) {
+	o.host.Command = func(ctx context.Context, p string, a ...string) ([]byte, error) {
 		path, args = p, a
 		select {
 		case <-time.After(6 * time.Second):

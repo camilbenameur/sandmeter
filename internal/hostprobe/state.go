@@ -104,8 +104,11 @@ const needsService = "needs the root service"
 // read the namespace of process 1 (the packaged unit drops CAP_SYS_PTRACE,
 // which the kernel asks for before it shows the namespace of a process that
 // holds capabilities the reader does not) says that it entered a mount
-// namespace of its own. Every other caller gets Unknown, and the functions
-// that mount or start a child are not called at all.
+// namespace of its own. That statement is not taken on trust: it is a claim
+// that every mount of the namespace was made a slave, which the mount table
+// shows, so a table with any mount that still shares its events refuses it.
+// Every other caller gets Unknown, and the functions that mount or start a
+// child are not called at all.
 func (p *probe) mayTry() (ok bool, reason string) {
 	if p.opts.Trials == TrialsNever {
 		return false, "not tried: this run was told to create nothing"
@@ -122,13 +125,21 @@ func (p *probe) mayTry() (ok bool, reason string) {
 	}
 	host, err := p.host.Readlink("/proc/1/ns/mnt")
 	if err != nil {
-		if p.opts.PrivateMountNamespace {
-			// The comparison is out of reach, and the caller says it made
-			// the namespace. The mount that holds the state directory is
-			// still looked at before anything is mounted.
-			return true, ""
+		if !p.opts.PrivateMountNamespace {
+			return false, needsService + ": the mount namespace of the host could not be read (" + why(err) + "); the root service tells the probe that it made a mount namespace of its own, and this run was not told"
 		}
-		return false, needsService + ": the mount namespace of the host could not be read (" + why(err) + "); the root service tells the probe that it made a mount namespace of its own, and this run was not told"
+		// The comparison is out of reach, and the caller says it made the
+		// namespace with every mount a slave. The table is what shows it.
+		table, err := p.read("proc/self/mountinfo")
+		if err != nil {
+			return false, needsService + ": the mount namespace of the host could not be read, and the mount table that would show the caller's statement of a private one could not be read either (" + why(err) + ")"
+		}
+		for _, m := range parseMountinfo(table) {
+			if strings.Contains(m.propagation, "shared:") {
+				return false, needsService + ": the caller says it made a mount namespace of its own with every mount a slave, and the mount at " + printable(m.point) + " is still shared with other mount namespaces"
+			}
+		}
+		return true, ""
 	}
 	if own == host {
 		return false, needsService + ": the probe ran in the mount namespace of the host, where it mounts nothing"
@@ -136,11 +147,22 @@ func (p *probe) mayTry() (ok bool, reason string) {
 	return true, ""
 }
 
+// errUntrustedState is how the detail of a mount trial begins when the path
+// of the state directory is one that somebody other than root can change.
+const errUntrustedState = "needs a root-only state path"
+
 // mayMount is mayTry for the two checks that mount inside the state
 // directory. On top of it, the mount that holds the state directory must
 // not be shared: a mount made below a shared one is copied into every mount
 // namespace of its peer group, the host's among them, however private the
 // namespace of the probe looks.
+//
+// Invariant: the trials run as root under a path the operator chose, mount
+// into it, unmount it by path and remove what is below it. Every directory
+// from the root down to the state directory is therefore root's alone to
+// change (the walk of the installation check), or no trial runs: a parent
+// that another user can write could be swapped for a link between the
+// check and the unmount, and the cleanup would follow it.
 func (p *probe) mayMount() (ok bool, reason string) {
 	if p.homeErr != nil {
 		return false, p.homeErr.Error()
@@ -151,16 +173,31 @@ func (p *probe) mayMount() (ok bool, reason string) {
 	if p.opts.Trials == trialsForced {
 		return true, ""
 	}
-	table, err := p.read("proc/self/mountinfo")
-	if err != nil {
-		return false, needsService + ": the mount table could not be read (" + why(err) + ")"
-	}
 	// The mount table names real paths: a link in the way, such as
 	// /var/lib/sandmeter pointing into a shared /data, would otherwise make
 	// the lookup stop at a private mount above it.
 	state, err := p.realState()
 	if err != nil {
 		return false, needsService + ": the real path of the state directory could not be found (" + why(err) + ")"
+	}
+	switch resolved, st, err := p.walk(state); {
+	case errors.Is(err, fs.ErrNotExist):
+		// Nothing to mount into yet: the trial says that the store is not
+		// set up.
+	case err != nil:
+		var u *errUntrusted
+		if errors.As(err, &u) {
+			return false, errUntrustedState + ": " + u.reason + ", so the probe mounts nothing below it"
+		}
+		return false, needsService + ": the path of the state directory could not be examined (" + why(err) + ")"
+	default:
+		if err := rootOnly(resolved, st); err != nil {
+			return false, errUntrustedState + ": " + err.Error() + ", so the probe mounts nothing below it"
+		}
+	}
+	table, err := p.read("proc/self/mountinfo")
+	if err != nil {
+		return false, needsService + ": the mount table could not be read (" + why(err) + ")"
 	}
 	m, found := mountHolding(parseMountinfo(table), state)
 	if !found {
@@ -283,7 +320,7 @@ func mountHolding(table []mount, path string) (mount, bool) {
 // The package that mounts the overlays of the sessions pins the same
 // strings and has its own reader of what the kernel reports; a test in a
 // package that may import both should hold the two equal, and the reader
-// there should be no stricter than judgeOverlay for the options both judge.
+// there should be no stricter than JudgeOverlay for the options both judge.
 const (
 	OverlayOptions = "index=off,metacopy=off,redirect_dir=nofollow,xino=auto"
 	OverlayFlags   = unix.MS_NOSUID | unix.MS_NODEV
@@ -326,7 +363,7 @@ func overlayDefault(option string, params map[string]string) (string, bool) {
 	return "", false
 }
 
-// judgeOverlay reads what the kernel reported for the overlay the probe
+// JudgeOverlay reads what the kernel reported for the overlay the probe
 // mounted. The answer is yes only if every pinned option that matters is in
 // force.
 //
@@ -337,7 +374,11 @@ func overlayDefault(option string, params map[string]string) (string, bool) {
 // nor readable as a default is not taken on trust. The exception is xino,
 // which is left to the kernel (see OverlayOptions): what the kernel reports
 // for it is told in the detail and never makes the answer no or unknown.
-func judgeOverlay(rb MountReadBack) Check {
+//
+// It is exported so that the package that mounts the overlays of the
+// sessions, which reads the same report of the kernel, can hold its own
+// reader to these verdicts in a test, on one table of read-backs.
+func JudgeOverlay(rb MountReadBack) Check {
 	const fix = fixOverlay
 	flags := strings.Split(rb.MountOptions, ",")
 	for _, want := range []string{"nosuid", "nodev"} {
@@ -414,7 +455,7 @@ const fixOverlay = "put the state directory (paths.state in the operator file) o
 
 func (p *probe) checkOverlay(ctx context.Context) Check {
 	if ok, reason := p.mayMount(); !ok {
-		return unknown("", "%s", reason)
+		return unknown(unknownFix(reason), "%s", reason)
 	}
 	rb, err := p.host.MountOverlay(ctx, p.home.State())
 	left, err := splitLeftover(err)
@@ -427,14 +468,14 @@ func (p *probe) checkOverlay(ctx context.Context) Check {
 	case err != nil:
 		c = no(fixOverlay, "an overlay with the options %s does not work on the state directory: %v", OverlayOptions, err)
 	default:
-		c = judgeOverlay(rb)
+		c = JudgeOverlay(rb)
 	}
 	return withLeftover(c, left)
 }
 
 func (p *probe) checkTmpfsUpper(ctx context.Context) Check {
 	if ok, reason := p.mayMount(); !ok {
-		return unknown("", "%s", reason)
+		return unknown(unknownFix(reason), "%s", reason)
 	}
 	left, err := splitLeftover(p.host.MountTmpfsUpper(ctx, p.home.State()))
 	var c Check

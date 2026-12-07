@@ -15,7 +15,7 @@ import (
 	"github.com/camilbenameur/sandmeter/policy"
 )
 
-// reexec is the Host.UsernsTrial of the tests: it starts the test binary
+// reexec is the Options.UsernsTrial of the tests: it starts the test binary
 // again as the child of the trial (see TestMain).
 func reexec(ctx context.Context, attr *syscall.SysProcAttr) ([]byte, error) {
 	// The magic link, not a path: under other ids the child may not be
@@ -90,7 +90,7 @@ func TestUsernsTrialThatGivesNoAnswer(t *testing.T) {
 	f := newFake()
 	o := f.options()
 	var got *syscall.SysProcAttr
-	o.Host.UsernsTrial = func(_ context.Context, attr *syscall.SysProcAttr) ([]byte, error) {
+	o.UsernsTrial = func(_ context.Context, attr *syscall.SysProcAttr) ([]byte, error) {
 		got = attr
 		return nil, syscall.ENOSPC
 	}
@@ -109,12 +109,12 @@ func TestUsernsTrialThatGivesNoAnswer(t *testing.T) {
 		t.Errorf("the child is not root of its namespace: %+v", got.Credential)
 	}
 
-	o.Host.UsernsTrial = func(context.Context, *syscall.SysProcAttr) ([]byte, error) {
+	o.UsernsTrial = func(context.Context, *syscall.SysProcAttr) ([]byte, error) {
 		return []byte("this is not an answer\n"), nil
 	}
 	want(t, runOptions(t, o), CheckUsernsLimit, Unknown, "no answer that can be read")
 
-	o.Host.UsernsTrial = func(ctx context.Context, _ *syscall.SysProcAttr) ([]byte, error) {
+	o.UsernsTrial = func(ctx context.Context, _ *syscall.SysProcAttr) ([]byte, error) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
@@ -123,7 +123,7 @@ func TestUsernsTrialThatGivesNoAnswer(t *testing.T) {
 
 	// A program that has no way into itself cannot try, and says so.
 	o = f.options()
-	o.Host.UsernsTrial = nil
+	o.UsernsTrial = nil
 	want(t, runOptions(t, o), CheckUsernsLimit, Unknown, "no way to start the child")
 
 	o = f.options()

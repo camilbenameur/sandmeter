@@ -16,11 +16,18 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Host is the machine as the probe asks it: each field is one kind of
-// question. The zero value of a field is the real answer; a test sets the
-// fields it wants to answer itself. Nothing in a Host is shared between
-// runs.
-type Host struct {
+// machine is the machine as the probe asks it: each field is one kind of
+// question. The zero value of a field is the real answer; a test of this
+// package sets the fields it wants to answer itself. Nothing in a machine is
+// shared between runs.
+//
+// It is not exported on purpose. Several of the answers decide whether the
+// probe may mount (the effective uid, the mount namespaces, the mount
+// table, the functions that mount), and the rule that the probe never
+// changes the mount table of a host would then depend on every caller
+// leaving them alone. The one function that cannot have a real answer in
+// this package, Options.UsernsTrial, is a field of Options.
+type machine struct {
 	// FS reads the files of the host: /proc, /sys and /etc, named from the
 	// root without a leading slash.
 	FS fs.FS
@@ -56,12 +63,6 @@ type Host struct {
 	// MountTmpfsUpper does the same with the writable layer on a small
 	// tmpfs, and writes and deletes through the overlay.
 	MountTmpfsUpper func(ctx context.Context, stateDir string) error
-	// UsernsTrial starts this program again as a child with the attributes
-	// given, so that the child runs UsernsTrialMain, and returns what the
-	// child wrote to its standard output. It has no real answer of its own:
-	// only a program that has a way into itself can give one, and a run
-	// without it reports the check as Unknown.
-	UsernsTrial func(ctx context.Context, attr *syscall.SysProcAttr) ([]byte, error)
 }
 
 // FileStat is what the probe needs to know of a file.
@@ -99,7 +100,7 @@ type MountReadBack struct {
 	Defaults map[string]string
 }
 
-func (h Host) withDefaults() Host {
+func (h machine) withDefaults() machine {
 	if h.FS == nil {
 		h.FS = os.DirFS("/")
 	}

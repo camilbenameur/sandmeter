@@ -28,7 +28,7 @@ import (
 // of its own, and the child runs UsernsTrialMain. How a program is started
 // again is its own business (the root side has a table of entry points for
 // it), which is why that step is a function the caller provides:
-// Host.UsernsTrial.
+// Options.UsernsTrial.
 
 // usernsLimit is the setting the trial is about, below the root of a
 // procfs.
@@ -84,6 +84,10 @@ func usernsTrialAttr(hostID, count int) *syscall.SysProcAttr {
 
 const fixUserns = "run the native backend on the host itself, with a kernel that honours user.max_user_namespaces; a container that hides parts of /proc keeps a new namespace from mounting its own"
 
+// fixNoTrialRunner says what to do about a program that has no trial runner:
+// nothing in an operator file or on the host changes it.
+const fixNoTrialRunner = "none on this host: the program that embeds the probe must start the trial child (hostprobe.Options.UsernsTrial), and the native backend does not start until it does"
+
 func (p *probe) checkUsernsLimit(ctx context.Context) Check {
 	if !p.enabled(policy.BackendNative) {
 		return unknown("", "not checked: the native backend is not enabled")
@@ -91,10 +95,10 @@ func (p *probe) checkUsernsLimit(ctx context.Context) Check {
 	if ok, reason := p.mayTry(); !ok {
 		return unknown("", "%s", reason)
 	}
-	if p.host.UsernsTrial == nil {
-		return unknown("", "this program has no way to start the child that tries it: the trial is carried out by the root service")
+	if p.opts.UsernsTrial == nil {
+		return unknown(fixNoTrialRunner, "no trial runner is wired: the program that runs the probe gave it no way to start the child that tries this (Options.UsernsTrial is not set), so nothing here could be tried")
 	}
-	out, err := p.host.UsernsTrial(ctx, usernsTrialAttr(int(p.opts.IDBase), layout.IDCount))
+	out, err := p.opts.UsernsTrial(ctx, usernsTrialAttr(int(p.opts.IDBase), layout.IDCount))
 	return judgeUsernsTrial(out, err, ctx.Err())
 }
 
