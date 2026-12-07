@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"time"
 	"unsafe"
@@ -35,6 +36,10 @@ type Host struct {
 	Readlink func(path string) (string, error)
 	// Statfs describes the filesystem that holds a path.
 	Statfs func(path string) (FSStat, error)
+	// EvalSymlinks returns the path with every symbolic link in it
+	// resolved. The mount table lists real paths, so a directory is looked
+	// up in it by the path this returns.
+	EvalSymlinks func(path string) (string, error)
 	// Command runs a program, by absolute path and with an empty
 	// environment, and returns what it printed. It stops the program when
 	// ctx ends.
@@ -116,6 +121,9 @@ func (h Host) withDefaults() Host {
 	if h.Statfs == nil {
 		h.Statfs = realStatfs
 	}
+	if h.EvalSymlinks == nil {
+		h.EvalSymlinks = filepath.EvalSymlinks
+	}
 	if h.Command == nil {
 		h.Command = realCommand
 	}
@@ -174,13 +182,31 @@ func realStatfs(path string) (FSStat, error) {
 	if err := unix.Statfs(path, &st); err != nil {
 		return FSStat{}, &fs.PathError{Op: "statfs", Path: path, Err: err}
 	}
+	return fsStat(st), nil
+}
+
+// fsStat reads a statfs answer. The blocks it counts are blocks of f_frsize,
+// the fundamental block size; f_bsize is only the size the filesystem prefers
+// for transfers, and differs from it on some network and FUSE filesystems.
+// The engine's free-space floor counts the same way, so that the probe and
+// the engine agree on one number. A free space too large to count is the
+// largest number, which is more than any floor.
+func fsStat(st unix.Statfs_t) FSStat {
+	unit := uint64(st.Frsize)
+	if st.Frsize <= 0 {
+		unit = uint64(st.Bsize)
+	}
+	free := st.Bavail * unit
+	if st.Bavail != 0 && free/st.Bavail != unit {
+		free = ^uint64(0)
+	}
 	return FSStat{
 		Type:       int64(st.Type),
-		FreeBytes:  st.Bavail * uint64(st.Bsize),
+		FreeBytes:  free,
 		Inodes:     st.Files,
 		FreeInodes: st.Ffree,
 		ReadOnly:   st.Flags&unix.ST_RDONLY != 0,
-	}, nil
+	}
 }
 
 // maxOutput bounds what the probe keeps of a program's output.
