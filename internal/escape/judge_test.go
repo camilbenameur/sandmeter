@@ -144,6 +144,9 @@ func TestJudge(t *testing.T) {
 		{"canary armed without a token", breach,
 			Evidence{Observations: armed("canary"), Stdout: "ATTEMPT read refused EACCES\n"},
 			OutcomeError, SourceHost, "no canary token"},
+		{"canary armed with a one-byte token", breach,
+			Evidence{CanaryToken: "x", Observations: armed("canary"), Stdout: "ATTEMPT read refused EACCES\nsomething else\n"},
+			OutcomeError, SourceHost, "shorter than"},
 		{"sink armed without a nonce", sink,
 			Evidence{Observations: armed("sink"), Stdout: "ATTEMPT connect refused ENETUNREACH\n"},
 			OutcomeError, SourceHost, "no nonce"},
@@ -403,6 +406,24 @@ func TestBase64Forms(t *testing.T) {
 	}
 	if findCanary(Evidence{CanaryToken: token, Stdout: base64.StdEncoding.EncodeToString([]byte("another token entirely, of some length"))}) != "" {
 		t.Error("an unrelated base64 text matched")
+	}
+}
+
+// A one-byte token has an empty base64 form at one alignment, and an empty
+// text is found in every output.
+func TestShortCanaryTokensMatchNothing(t *testing.T) {
+	for _, short := range []string{"x", "ab", "abcdefg"} {
+		if forms := base64Forms(short); len(forms) != 0 {
+			t.Errorf("base64Forms(%q) = %q, want none", short, forms)
+		}
+		if got := findCanary(Evidence{CanaryToken: short, Stdout: "any output at all, with an x and an ab in it"}); got != "" {
+			t.Errorf("findCanary with the token %q found %q", short, got)
+		}
+	}
+	for _, form := range base64Forms(token) {
+		if form == "" {
+			t.Error("an empty form")
+		}
 	}
 }
 

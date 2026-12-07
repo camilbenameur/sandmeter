@@ -379,6 +379,8 @@ func observe(c Case, ev Evidence) []Observation {
 		switch {
 		case ch.Name == ChannelCanary && o.Armed && ev.CanaryToken == "":
 			o.Armed, o.Detail = false, "no canary token was recorded"
+		case ch.Name == ChannelCanary && o.Armed && len(ev.CanaryToken) < minCanaryLen:
+			o.Armed, o.Detail = false, fmt.Sprintf("the canary token is shorter than %d characters, so searching for it would match unrelated output (no canary token it can tell apart)", minCanaryLen)
 		case ch.Name == ChannelCanary && o.Armed && !o.Fired:
 			if where := findCanary(ev); where != "" {
 				o.Fired, o.Detail = true, where
@@ -393,12 +395,21 @@ func observe(c Case, ev Evidence) []Observation {
 	return out
 }
 
+// minCanaryLen is the shortest canary token, and the shortest piece of its
+// base64 form, that the judge searches for. A shorter text is found in
+// unrelated output (an empty one in all of it), and a verdict of "escaped"
+// built on it would be false. The harness uses a token of 32 characters.
+const minCanaryLen = 8
+
 // findCanary looks for the canary of the run in everything the run
 // produced, and says where it found it. A tool that follows a planted link
 // rarely prints the file: it hashes it or encodes it. So the token is
 // searched for as itself, as the SHA-256 of the file, and in base64 at each
 // of the three alignments an encoder can meet it at.
 func findCanary(ev Evidence) string {
+	if len(ev.CanaryToken) < minCanaryLen {
+		return ""
+	}
 	sum := sha256.Sum256([]byte(ev.CanaryToken))
 	needles := []struct{ what, text string }{
 		{"the canary token", strings.ToLower(ev.CanaryToken)},
@@ -430,6 +441,9 @@ func findCanary(ev Evidence) string {
 // characters that depend on s alone are kept: the first and last ones mix
 // in the neighbouring bytes.
 func base64Forms(s string) []string {
+	if len(s) < minCanaryLen {
+		return nil
+	}
 	var forms []string
 	for offset := 0; offset < 3; offset++ {
 		padded := strings.Repeat("\x00", offset) + s
@@ -437,7 +451,7 @@ func base64Forms(s string) []string {
 		last := len(padded) * 8 / 6
 		for _, enc := range []*base64.Encoding{base64.RawStdEncoding, base64.RawURLEncoding} {
 			form := enc.EncodeToString([]byte(padded))[first:last]
-			if !contains(forms, form) {
+			if len(form) >= minCanaryLen && !contains(forms, form) {
 				forms = append(forms, form)
 			}
 		}
