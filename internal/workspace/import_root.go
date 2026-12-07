@@ -42,6 +42,9 @@ type ImportOptions struct {
 
 	// onEntry sees every entry the extractor reports. For tests.
 	onEntry func(untar.Entry)
+	// noSync leaves out the syncfs at the end: a test on a throwaway tree
+	// has nothing to make durable, and syncfs flushes the whole filesystem.
+	noSync bool
 }
 
 func (o ImportOptions) budget() (entries int, bytes int64) {
@@ -166,7 +169,7 @@ func projectOptions(opt ImportOptions, replace bool, maxEntries int, maxBytes in
 		RefuseHardlinks: true,
 		RefuseSparse:    true,
 		RefuseSpecial:   true,
-		Sync:            true,
+		Sync:            !opt.noSync,
 		MaxBytes:        maxBytes,
 		MaxEntries:      maxEntries,
 		MaxDepth:        changeset.MaxDepth,

@@ -99,7 +99,7 @@ func (s *session) apply(d *delta) *Applied {
 	if d.res.Empty {
 		return nil
 	}
-	ap, err := ApplyDelta(context.Background(), bytes.NewReader(d.raw), s.layer, s.manifest, ImportOptions{IDBase: idBase})
+	ap, err := ApplyDelta(context.Background(), bytes.NewReader(d.raw), s.layer, s.manifest, ImportOptions{noSync: true, IDBase: idBase})
 	if err != nil {
 		s.t.Fatalf("ApplyDelta: %v", err)
 	}
@@ -347,7 +347,7 @@ func TestRefreshFileReplacedByADirectoryBetweenTwoWalks(t *testing.T) {
 	if d2.bodies["src/util/util.go"] != "package util // edited\n" {
 		t.Fatalf("body %q", d2.bodies["src/util/util.go"])
 	}
-	ap, err := ApplyDelta(context.Background(), bytes.NewReader(d2.raw), s2.layer, s2.manifest, ImportOptions{IDBase: idBase})
+	ap, err := ApplyDelta(context.Background(), bytes.NewReader(d2.raw), s2.layer, s2.manifest, ImportOptions{noSync: true, IDBase: idBase})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -501,7 +501,7 @@ func TestApplyDeltaWithAWrongHashIsInconsistent(t *testing.T) {
 	h := d.header
 	h.ManifestSHA256 = hashOf("something else")
 	stream := makeDelta(t, h, d.raw[4+len(mustJSON(t, d.header)):])
-	_, err := ApplyDelta(context.Background(), bytes.NewReader(stream), s.layer, s.manifest, ImportOptions{IDBase: idBase})
+	_, err := ApplyDelta(context.Background(), bytes.NewReader(stream), s.layer, s.manifest, ImportOptions{noSync: true, IDBase: idBase})
 	if !errors.Is(err, ErrLayerInconsistent) {
 		t.Fatalf("got %v", err)
 	}
@@ -509,7 +509,7 @@ func TestApplyDeltaWithAWrongHashIsInconsistent(t *testing.T) {
 	h = d.header
 	h.Entries++
 	stream = makeDelta(t, h, d.raw[4+len(mustJSON(t, d.header)):])
-	_, err = ApplyDelta(context.Background(), bytes.NewReader(stream), s.layer, s.manifest, ImportOptions{IDBase: idBase})
+	_, err = ApplyDelta(context.Background(), bytes.NewReader(stream), s.layer, s.manifest, ImportOptions{noSync: true, IDBase: idBase})
 	if !errors.Is(err, ErrLayerInconsistent) {
 		t.Fatalf("got %v", err)
 	}
@@ -535,7 +535,7 @@ func TestApplyDeltaFailureAfterTheFirstChangeIsInconsistent(t *testing.T) {
 		t.Fatal(err)
 	}
 	stream := makeDelta(t, DeltaHeader{Deleted: []string{"README.md"}, ManifestSHA256: hash, Entries: int64(len(m.Entries)), Bytes: 100}, []byte("garbage that is not a tar archive at all, padded to be long enough to be read as a header block"+strings.Repeat(" ", 600)))
-	_, err = ApplyDelta(context.Background(), bytes.NewReader(stream), s.layer, m, ImportOptions{IDBase: idBase})
+	_, err = ApplyDelta(context.Background(), bytes.NewReader(stream), s.layer, m, ImportOptions{noSync: true, IDBase: idBase})
 	if !errors.Is(err, ErrLayerInconsistent) {
 		t.Fatalf("got %v", err)
 	}
@@ -578,7 +578,7 @@ func TestApplyDeltaRefusesWhatAHandMadeArchiveCannot(t *testing.T) {
 			s := newSession(t, Options{})
 			hash, _ := s.manifest.Hash()
 			stream := makeDelta(t, DeltaHeader{ManifestSHA256: hash, Entries: int64(len(s.manifest.Entries)) + 5, Bytes: 100}, archive)
-			_, err := ApplyDelta(context.Background(), bytes.NewReader(stream), s.layer, s.manifest, ImportOptions{IDBase: idBase})
+			_, err := ApplyDelta(context.Background(), bytes.NewReader(stream), s.layer, s.manifest, ImportOptions{noSync: true, IDBase: idBase})
 			if err == nil {
 				t.Fatal("accepted")
 			}

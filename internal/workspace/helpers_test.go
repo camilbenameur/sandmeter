@@ -92,7 +92,7 @@ func mustPack(t testing.TB, dir string, opt Options) (*Packed, []byte) {
 func mustImport(t testing.TB, archive []byte) (string, *Imported) {
 	t.Helper()
 	layer := t.TempDir()
-	imp, err := Import(context.Background(), bytes.NewReader(archive), layer, ImportOptions{IDBase: idBase})
+	imp, err := Import(context.Background(), bytes.NewReader(archive), layer, ImportOptions{noSync: true, IDBase: idBase})
 	if err != nil {
 		t.Fatalf("Import: %v", err)
 	}

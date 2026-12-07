@@ -100,7 +100,7 @@ func TestImportRoundTrip(t *testing.T) {
 
 	var seen []untar.Entry
 	layer := t.TempDir()
-	imp, err := Import(context.Background(), bytes.NewReader(archive), layer, ImportOptions{IDBase: idBase, onEntry: func(e untar.Entry) { seen = append(seen, e) }})
+	imp, err := Import(context.Background(), bytes.NewReader(archive), layer, ImportOptions{noSync: true, IDBase: idBase, onEntry: func(e untar.Entry) { seen = append(seen, e) }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,20 +303,20 @@ func gnuSparse(name string, realSize, offset int64, data string) []byte {
 }
 
 func TestImportRefusesSparseEntries(t *testing.T) {
-	_, err := Import(context.Background(), bytes.NewReader(gnuSparse("holes", 1<<40, 0, "x")), t.TempDir(), ImportOptions{IDBase: idBase})
+	_, err := Import(context.Background(), bytes.NewReader(gnuSparse("holes", 1<<40, 0, "x")), t.TempDir(), ImportOptions{noSync: true, IDBase: idBase})
 	if !errors.Is(err, ErrBadStream) || !strings.Contains(err.Error(), "sparse") {
 		t.Errorf("a GNU sparse entry: %v", err)
 	}
 	// The PAX form is refused too, by one reason or another: the reader or
 	// this package turns it down.
 	pax := withPAXRecords(t, "s", "abcd", map[string]string{"GNU.sparse.major": "1", "GNU.sparse.minor": "0", "GNU.sparse.name": "s", "GNU.sparse.realsize": "4"})
-	if _, err := Import(context.Background(), bytes.NewReader(pax), t.TempDir(), ImportOptions{IDBase: idBase}); err == nil {
+	if _, err := Import(context.Background(), bytes.NewReader(pax), t.TempDir(), ImportOptions{noSync: true, IDBase: idBase}); err == nil {
 		t.Error("a PAX sparse entry was imported")
 	}
 	// The same helper with a harmless record is accepted: the archive is
 	// well formed, so the refusals above are the sparse markers'.
 	ok := withPAXRecords(t, "s", "abcd", map[string]string{"comment": "hello"})
-	if _, err := Import(context.Background(), bytes.NewReader(ok), t.TempDir(), ImportOptions{IDBase: idBase}); err != nil {
+	if _, err := Import(context.Background(), bytes.NewReader(ok), t.TempDir(), ImportOptions{noSync: true, IDBase: idBase}); err != nil {
 		t.Errorf("the control archive was refused: %v", err)
 	}
 }
@@ -328,7 +328,7 @@ func TestImportDropsExtendedAttributesAndOwners(t *testing.T) {
 	)
 	var seen []untar.Entry
 	layer := t.TempDir()
-	imp, err := Import(context.Background(), bytes.NewReader(archive), layer, ImportOptions{IDBase: idBase, onEntry: func(e untar.Entry) { seen = append(seen, e) }})
+	imp, err := Import(context.Background(), bytes.NewReader(archive), layer, ImportOptions{noSync: true, IDBase: idBase, onEntry: func(e untar.Entry) { seen = append(seen, e) }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -351,7 +351,7 @@ func TestImportDropsExtendedAttributesAndOwners(t *testing.T) {
 func TestImportRefusesANonEmptyLayerAndAnIdBaseThatNamesTheHost(t *testing.T) {
 	layer := t.TempDir()
 	write(t, layer, "stray", "x", 0o644)
-	_, err := Import(context.Background(), bytes.NewReader(makeTar(t)), layer, ImportOptions{IDBase: idBase})
+	_, err := Import(context.Background(), bytes.NewReader(makeTar(t)), layer, ImportOptions{noSync: true, IDBase: idBase})
 	if err == nil || !strings.Contains(err.Error(), "not empty") {
 		t.Errorf("got %v", err)
 	}
@@ -391,7 +391,7 @@ func TestImportDoesNotFollowALinkOfTheProject(t *testing.T) {
 		te{name: "link", typ: tar.TypeSymlink, link: outside},
 		te{name: "link/pwned", body: "x"},
 	)
-	if _, err := Import(context.Background(), bytes.NewReader(archive), layer, ImportOptions{IDBase: idBase}); err == nil {
+	if _, err := Import(context.Background(), bytes.NewReader(archive), layer, ImportOptions{noSync: true, IDBase: idBase}); err == nil {
 		t.Fatal("Import accepted a file below a link")
 	}
 	if ents, _ := os.ReadDir(outside); len(ents) != 0 {
@@ -401,7 +401,7 @@ func TestImportDoesNotFollowALinkOfTheProject(t *testing.T) {
 	archive = makeTar(t, te{name: "link", typ: tar.TypeSymlink, link: outside})
 	layer2 := filepath.Join(parent, "layer2")
 	os.Mkdir(layer2, 0o755)
-	imp, err := Import(context.Background(), bytes.NewReader(archive), layer2, ImportOptions{IDBase: idBase})
+	imp, err := Import(context.Background(), bytes.NewReader(archive), layer2, ImportOptions{noSync: true, IDBase: idBase})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,7 +429,7 @@ func FuzzImport(f *testing.F) {
 		sibling := filepath.Join(parent, "sibling")
 		os.Mkdir(layer, 0o755)
 		os.Mkdir(sibling, 0o755)
-		imp, err := Import(context.Background(), bytes.NewReader(data), layer, ImportOptions{IDBase: idBase, MaxEntries: 2000, MaxBytes: 1 << 20})
+		imp, err := Import(context.Background(), bytes.NewReader(data), layer, ImportOptions{noSync: true, IDBase: idBase, MaxEntries: 2000, MaxBytes: 1 << 20})
 		if ents, _ := os.ReadDir(sibling); len(ents) != 0 {
 			t.Fatalf("something reached the sibling directory: %v", ents)
 		}
@@ -476,4 +476,14 @@ func walkMode(t *testing.T, root string) {
 		}
 		return nil
 	})
+}
+
+// TestImportWithTheFinalSync runs one import as the engine does, with the
+// syncfs at the end that the other tests leave out.
+func TestImportWithTheFinalSync(t *testing.T) {
+	_, archive := mustPack(t, sample(t), Options{})
+	layer := t.TempDir()
+	if _, err := Import(context.Background(), bytes.NewReader(archive), layer, ImportOptions{IDBase: idBase}); err != nil {
+		t.Fatal(err)
+	}
 }
