@@ -1,13 +1,25 @@
 #!/usr/bin/env bash
 # Builds a snapshot of the release (every archive and package, nothing
 # signed, nothing published) and checks what came out. It needs no
-# privilege and changes nothing outside dist/.
+# privilege and changes nothing outside dist/ (and, with --check-only,
+# nothing at all).
 #
 #   packaging/ci/snapshot.sh
+#   packaging/ci/snapshot.sh --check-only DIST
 #
-# Needs on PATH: go, goreleaser, dpkg-deb, tar, readelf; syft if the SBOMs
-# are to be built too. SNAPSHOT_PARALLELISM bounds the number of builds
-# that run at once.
+# With --check-only nothing is built: the checks below run on the files
+# that a release build left in DIST. The release workflow does that between
+# the build and the attestation, so that the bytes that get signed and
+# attested are the bytes these checks were made on.
+#
+# Needs on PATH: go, goreleaser (not with --check-only), dpkg-deb, tar,
+# readelf; syft if the SBOMs are to be built too.
+#
+# Memory: one build of the whole set needs about 3 GiB, mostly to compile
+# the model SDK of the lab, and the default is to build all eight targets
+# at once. SNAPSHOT_PARALLELISM bounds the number of builds that run at
+# once: set it to 1 on a host with less than 8 GiB. A build that is killed
+# for memory fails the script, it never passes with a part missing.
 #
 # What it holds the release to:
 #   - both architectures have their product archive, lab archive and package;
@@ -22,9 +34,30 @@
 set -euo pipefail
 export LC_ALL=C
 
+# The directory the checks read. It is resolved before the script changes
+# directory, so that a relative path means what the caller meant.
+check_only=0
+dist=dist
+case ${1:-} in
+  "") ;;
+  --check-only)
+    if [ $# -ne 2 ] || [ ! -d "$2" ]; then
+      echo "usage: snapshot.sh [--check-only DIST]" >&2
+      exit 2
+    fi
+    check_only=1
+    dist=$(cd "$2" && pwd)
+    ;;
+  *)
+    echo "usage: snapshot.sh [--check-only DIST]" >&2
+    exit 2
+    ;;
+esac
+
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 cd "$root"
+[ "$check_only" -eq 1 ] || dist=$root/dist
 
 failures=0
 fail() {
@@ -35,7 +68,9 @@ note() {
   echo "snapshot: $*"
 }
 
-for tool in go goreleaser dpkg-deb tar readelf sha256sum; do
+tools="go dpkg-deb tar readelf sha256sum"
+[ "$check_only" -eq 1 ] || tools="$tools goreleaser"
+for tool in $tools; do
   if ! command -v "$tool" >/dev/null; then
     echo "snapshot: $tool is not on PATH" >&2
     exit 1
@@ -50,18 +85,23 @@ for command in sandmeter sandmeterd sandmeter-probe sandmeter-lab; do
 done
 
 # --- build -----------------------------------------------------------------
-goreleaser check
+if [ "$check_only" -eq 0 ]; then
+  goreleaser check
 
-skip=sign,publish
-if ! command -v syft >/dev/null; then
-  skip=$skip,sbom
-  note "syft is not on PATH: the SBOMs are not built in this run"
+  skip=sign,publish
+  if ! command -v syft >/dev/null; then
+    skip=$skip,sbom
+    note "syft is not on PATH: the SBOMs are not built in this run"
+  fi
+  goreleaser release --snapshot --clean --skip="$skip" ${SNAPSHOT_PARALLELISM:+--parallelism "$SNAPSHOT_PARALLELISM"}
 fi
-goreleaser release --snapshot --clean --skip="$skip" ${SNAPSHOT_PARALLELISM:+--parallelism "$SNAPSHOT_PARALLELISM"}
 
-version=$(sed -n 's/.*"version":"\([^"]*\)".*/\1/p' dist/metadata.json)
+version=""
+if [ -f "$dist/metadata.json" ]; then
+  version=$(sed -n 's/.*"version":"\([^"]*\)".*/\1/p' "$dist/metadata.json")
+fi
 if [ -z "$version" ]; then
-  echo "snapshot: cannot read the version from dist/metadata.json" >&2
+  echo "snapshot: cannot read the version from $dist/metadata.json" >&2
   exit 1
 fi
 note "version $version"
@@ -75,17 +115,19 @@ native=$(go env GOHOSTARCH)
 # built COMMAND ARCH prints the path of the binary of that build.
 built() {
   local found
-  found=$(find dist -mindepth 2 -maxdepth 2 -type f -name "$1" -path "dist/$1_linux_$2*" | sort)
+  found=$(find "$dist" -mindepth 2 -maxdepth 2 -type f -name "$1" -path "$dist/$1_linux_$2*" | sort)
   if [ "$(printf '%s\n' "$found" | grep -c .)" -ne 1 ]; then
-    echo "snapshot: expected one binary $1 for $2 under dist/, found: ${found:-none}" >&2
+    echo "snapshot: expected one binary $1 for $2 under $dist, found: ${found:-none}" >&2
     exit 1
   fi
   printf '%s\n' "$found"
 }
 
 # stamped COMMAND: whether the command declares the variable the linker
-# sets. sandmeter and sandmeter-lab must; for the others the check starts
-# by itself on the day they do.
+# sets. sandmeter and sandmeter-lab must. sandmeterd and sandmeter-probe do
+# not yet, and their stamp is not asserted; the check starts by itself on
+# the day they declare it, and the day they do, they belong in the loop
+# below so that dropping the variable fails the build.
 stamped() {
   grep -q -E '^var version( |$)' "cmd/$1"/*.go
 }
@@ -121,7 +163,10 @@ for command in $commands; do
         fi
       fi
     else
-      note "$command declares no version variable yet: its stamp is not checked"
+      # Not a pass: the claim "released binaries report their version" holds
+      # for sandmeter and sandmeter-lab only until this command declares
+      # "var version" (see stamped, above), and from then on it is checked.
+      note "WARNING: $command declares no version variable: its stamp is not checked, and it will report no release version"
     fi
   done
 done
@@ -169,13 +214,13 @@ for command in $commands; do
 done
 for arch in $architectures; do
   # shellcheck disable=SC2086
-  check_archive "dist/sandmeter_${version}_linux_${arch}.tar.gz" "$here/expected-archive.txt" "$arch" $product
-  check_archive "dist/sandmeter-lab_${version}_linux_${arch}.tar.gz" "$here/expected-lab-archive.txt" "$arch" sandmeter-lab
+  check_archive "$dist/sandmeter_${version}_linux_${arch}.tar.gz" "$here/expected-archive.txt" "$arch" $product
+  check_archive "$dist/sandmeter-lab_${version}_linux_${arch}.tar.gz" "$here/expected-lab-archive.txt" "$arch" sandmeter-lab
 done
 
 # --- package ---------------------------------------------------------------
 for arch in $architectures; do
-  deb="dist/sandmeter_${version}_linux_${arch}.deb"
+  deb="$dist/sandmeter_${version}_linux_${arch}.deb"
   if [ ! -f "$deb" ]; then
     fail "$deb is missing"
     continue
@@ -234,26 +279,26 @@ EOF
 done
 
 # --- checksums, notices ----------------------------------------------------
-if [ ! -f dist/checksums.txt ]; then
-  fail "dist/checksums.txt is missing"
+if [ ! -f "$dist/checksums.txt" ]; then
+  fail "$dist/checksums.txt is missing"
 fi
 for arch in $architectures; do
   for file in "sandmeter_${version}_linux_${arch}.tar.gz" "sandmeter-lab_${version}_linux_${arch}.tar.gz" "sandmeter_${version}_linux_${arch}.deb"; do
-    if ! grep -q -E "^[0-9a-f]{64}  $file\$" dist/checksums.txt; then
-      fail "dist/checksums.txt does not list $file"
+    if ! grep -q -E "^[0-9a-f]{64}  $file\$" "$dist/checksums.txt"; then
+      fail "$dist/checksums.txt does not list $file"
     fi
   done
 done
 
-if ! "$root/packaging/notices/gen.sh" --check --binaries dist; then
+if ! "$root/packaging/notices/gen.sh" --check --binaries "$dist"; then
   fail "THIRD_PARTY_NOTICES does not match the binaries of this build"
 fi
-if ! "$root/packaging/verify/verify-release.sh" --snapshot dist; then
-  fail "the checksums of dist/ do not verify"
+if ! "$root/packaging/verify/verify-release.sh" --snapshot "$dist"; then
+  fail "the checksums of $dist do not verify"
 fi
 
 if [ "$failures" -ne 0 ]; then
   echo "snapshot: $failures check(s) failed" >&2
   exit 1
 fi
-note "ok: $(find dist -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.deb' \) | wc -l) archives and packages in dist/, all checks passed"
+note "ok: $(find "$dist" -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.deb' \) | wc -l) archives and packages in $dist, all checks passed"
