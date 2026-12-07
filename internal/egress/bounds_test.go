@@ -114,7 +114,7 @@ func TestTheHeaderDeadlineEndsWithTheHead(t *testing.T) {
 		h := newHarness(t)
 		site := httpSite(t, func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
-			io.WriteString(w, string(body))
+			w.Write(body)
 		})
 		h.resolve("api.example", "203.0.113.53")
 		h.route("203.0.113.53:80", site)
