@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -377,6 +376,3 @@ func within(t *testing.T, d time.Duration, what string, f func()) {
 		t.Fatalf("%s did not return within %v", what, d)
 	}
 }
-
-// lines is the text of the version line or other multi-line text, trimmed.
-func lines(s ...string) string { return strings.Join(s, "\n") }
