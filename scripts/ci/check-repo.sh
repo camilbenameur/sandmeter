@@ -120,13 +120,21 @@ tagged=$(find . -type d \( -name '.?*' -o -name testdata \) -prune -o -type f -n
   | xargs -0 -r grep -lE '^//go:build (.*[ (&|])?integration($|[ )&|])' | sed 's|^\./||' | sort || true)
 for dir in $(printf '%s\n' "$tagged" | sed '/^$/d' | xargs -r -n1 dirname | sort -u); do
   [ "$dir" = internal/kernelfacts ] && continue
-  has_main=
+  # The TestMain of the package and the call of testhost.Main may be in
+  # different files: a package that has a TestMain for its own reasons (a
+  # hidden entry point, a helper process) keeps it, and one of its root test
+  # files calls the helper where the host is compared.
+  has_test_main=
+  has_host_main=
   for file in "$dir"/*_test.go; do
-    if calls "$file" '^func TestMain\(' && calls "$file" 'testhost\.Main\('; then
-      has_main=1
+    if calls "$file" '^func TestMain\('; then
+      has_test_main=1
+    fi
+    if calls "$file" 'testhost\.Main\('; then
+      has_host_main=1
     fi
   done
-  if [ -n "$has_main" ]; then
+  if [ -n "$has_test_main" ] && [ -n "$has_host_main" ]; then
     continue
   fi
   for file in $(printf '%s\n' "$tagged" | grep -E "^$dir/[^/]+\$"); do

@@ -359,6 +359,18 @@ expect "check-repo: a pending package does not fail the check" 0 "::warning::pen
 printf 'package a\n\nfunc TestMain(m *testing.M) {\n\tos.Exit(testhost.Main(m))\n}\n' > "$t/internal/a/main_test.go"
 expect "check-repo: a pending package that complies reads passed" 0 "::warning::pending gate leak:internal/a: passed" check_repo "$t"
 
+# The TestMain of a package and its call of testhost.Main may be in two
+# files; each alone is not enough.
+t=$(tree splitmain)
+mkdir -p "$t/internal/a"
+printf '//go:build integration\n\npackage a\n\nfunc TestX(t *testing.T) {}\n' > "$t/internal/a/a_integration_test.go"
+printf 'package a\n\nfunc TestMain(m *testing.M) {\n\tos.Exit(run(m))\n}\n' > "$t/internal/a/main_test.go"
+expect "check-repo: a TestMain without the helper anywhere in the package" 1 "file=internal/a/a_integration_test.go,line=1::root tests that do not compare the host" check_repo "$t"
+printf 'package a\n\nfunc run(m *testing.M) int {\n\treturn testhost.Main(m)\n}\n' > "$t/internal/a/run_test.go"
+expect "check-repo: a TestMain in one file and testhost.Main in another" 0 "holds its rules" check_repo "$t"
+rm "$t/internal/a/main_test.go"
+expect "check-repo: testhost.Main without a TestMain is not enough" 1 "root tests that do not compare the host" check_repo "$t"
+
 # A call near the top of a long file is found: the code of the file is read
 # whole, so that grep stopping at the first match cannot end the reader with a
 # broken pipe and make a call that is there read as absent.
