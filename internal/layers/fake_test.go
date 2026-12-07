@@ -50,6 +50,13 @@ type fakeHost struct {
 	// sharedRoot says that the mounts of the namespace are still shared with
 	// the host's, as after a clone that did not make them slaves.
 	sharedRoot bool
+	// noProc1 says that process 1 cannot be looked at, as in the packaged
+	// unit without CAP_SYS_PTRACE: its namespace link and its mount table
+	// answer EACCES. proc1Reads counts the attempts.
+	noProc1    bool
+	proc1Reads int
+	// extraLines are lines added to the mount table of this process.
+	extraLines []string
 	page       int
 	// failAt maps an operation ("mount", "unmount", "mountinfo", "openTree",
 	// "mkdir", "chown", "symlink", "rename") to the number of the call that
@@ -93,7 +100,13 @@ func (f *fakeHost) step(op string) error {
 	return nil
 }
 
-func (f *fakeHost) private() (bool, error) { return !f.inHost, f.privateErr }
+func (f *fakeHost) private() (bool, error) {
+	f.proc1Reads++
+	if f.noProc1 {
+		return false, fmt.Errorf("read the mount namespace of process 1: %w", unix.EACCES)
+	}
+	return !f.inHost, f.privateErr
+}
 
 func (f *fakeHost) pageSize() int { return f.page }
 
@@ -203,11 +216,18 @@ func (f *fakeHost) mountinfo() ([]byte, error) {
 		}
 		fmt.Fprintf(&b, "%d 22 0:%d / %s %s master:1 - %s %s %s\n", 100+i, 50+i, strings.ReplaceAll(real, " ", `\040`), flags, m.fstype, m.fstype, super)
 	}
+	for _, l := range f.extraLines {
+		b.WriteString(l + "\n")
+	}
 	return []byte(b.String()), nil
 }
 
 // hostMountinfo is the table of process 1: the root of the host is shared.
 func (f *fakeHost) hostMountinfo() ([]byte, error) {
+	f.proc1Reads++
+	if f.noProc1 {
+		return nil, unix.EACCES
+	}
 	if err := f.step("hostMountinfo"); err != nil {
 		return nil, err
 	}

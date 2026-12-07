@@ -123,6 +123,23 @@ type Config struct {
 	Hostname string
 	// Upper is where the writable layer lives. Nil means Disk.
 	Upper Upper
+	// OwnMountNamespace is the statement of a process that made a mount
+	// namespace of its own and made every mount of it a slave (the worker
+	// of the service, which starts in one). It is for programs that cannot
+	// look at process 1: the packaged unit drops CAP_SYS_PTRACE, and
+	// without it the kernel refuses a process the namespace links and the
+	// mount table of process 1. When it is set the tree compares nothing
+	// with process 1: it reads its own mount table only, and refuses a
+	// mount that holds the tree's directory and still shares its events
+	// with other namespaces (ErrSharedMounts). Whether the process really
+	// is in a namespace of its own is then the caller's word; the table
+	// shows only the sharing.
+	//
+	// The caller sets it from its own knowledge of how it started, never
+	// from a file the operator edits or a request: a program that sets it
+	// in the host's mount namespace with slave mounts mounts into the
+	// host's table.
+	OwnMountNamespace bool
 }
 
 // baseDirs are the directories every sandbox root needs, created in the
@@ -429,7 +446,13 @@ func (t *Tree) mountTmpfs(tm Tmpfs) error {
 // made on a shared mount is copied to every peer. So the mount that holds
 // the tree's directory must not be in a peer group that the host's own
 // table also has.
+//
+// A caller that cannot look at process 1 says so with
+// Config.OwnMountNamespace, and then only its own table is read.
 func (t *Tree) requirePrivate() error {
+	if t.cfg.OwnMountNamespace {
+		return t.requireSlaveMounts()
+	}
 	private, err := t.h.private()
 	if err != nil {
 		return fmt.Errorf("%w (%v)", ErrHostMountNamespace, err)
@@ -457,6 +480,32 @@ func (t *Tree) requirePrivate() error {
 		if hostGroups[g] {
 			return fmt.Errorf("%w: the mount %s that holds %s is in peer group %s, which the host's mounts are in too", ErrSharedMounts, strconv.Quote(mount), strconv.Quote(t.dir), g)
 		}
+	}
+	return nil
+}
+
+// requireSlaveMounts is requirePrivate for a caller that says it made the
+// mount namespace itself (Config.OwnMountNamespace) and cannot read process
+// 1.
+//
+// Invariant: the mount that holds the tree's directory has no "shared:"
+// field in this process's own table. A mount made below a shared one is
+// copied to every peer, the host's included, however private the namespace
+// looks; without the table of process 1 no peer group can be told from the
+// host's, so any sharing is refused. What is read is the process's own
+// table and nothing of process 1, which the unit's capabilities keep it
+// from reading.
+func (t *Tree) requireSlaveMounts() error {
+	own, err := t.h.mountinfo()
+	if err != nil {
+		return fmt.Errorf("%w: read the mount table: %w", ErrSharedMounts, err)
+	}
+	mount, groups, ok := sharedGroups(string(own), t.dir)
+	if !ok {
+		return fmt.Errorf("%w: no mount of this process's table holds %s", ErrSharedMounts, strconv.Quote(t.dir))
+	}
+	if len(groups) > 0 {
+		return fmt.Errorf("%w: the mount %s that holds %s is shared (peer group %s) although the caller says every mount of its namespace is a slave", ErrSharedMounts, strconv.Quote(mount), strconv.Quote(t.dir), strings.Join(groups, ", "))
 	}
 	return nil
 }

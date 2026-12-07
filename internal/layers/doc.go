@@ -34,6 +34,14 @@
 // tree's directory is in a peer group that the host's table has too. The
 // detached copy that OpenRoot hands to a sandbox is made private as well.
 //
+// Both comparisons read process 1, which a process without CAP_SYS_PTRACE
+// may not (the packaged unit drops it). Such a process, when it made its
+// own mount namespace with every mount a slave, says so in
+// Config.OwnMountNamespace: the tree then reads only its own mount table
+// and refuses any mount that holds the tree's directory and is shared. The
+// statement is the caller's, made from how it started, and never comes from
+// the operator's file.
+//
 // The one exception is the memory-backed writable layer (Tmpfs), whose
 // filesystem stays mounted on <dir>/rw for the life of the Tree, in the same
 // private namespace. Its content is memory: it dies with the process that
