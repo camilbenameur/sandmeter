@@ -37,15 +37,19 @@ type Trials int
 
 const (
 	// TrialsAuto runs them only where they cannot reach the host: the
-	// process is root and its mount namespace is not the one of process 1.
-	// That is the worker of the root service. Anywhere else the three checks
-	// answer Unknown and nothing is created.
+	// process is root and its mount namespace is not the one of process 1
+	// (or it says it made one, see Options.PrivateMountNamespace). That is
+	// the worker of the root service. Anywhere else the three checks answer
+	// Unknown and nothing is created.
 	TrialsAuto Trials = iota
-	// TrialsForced runs them as soon as the process is root, in whatever
-	// mount namespace it is. It is for root tests on a machine that is thrown
-	// away afterwards: the mounts appear in the host's mount table for the
-	// time of the check.
-	TrialsForced
+	// trialsForced runs them as soon as the process is root, in whatever
+	// mount namespace it is. It is for the root tests of this package, on a
+	// machine that is thrown away afterwards: the mounts appear in the host's
+	// mount table for the time of the check. It is not exported on purpose:
+	// the rule that the probe never changes the mount table of a host has no
+	// switch that a caller outside the package could reach, whether it comes
+	// from a flag, the operator file or a later code path.
+	trialsForced
 	// TrialsNever runs none of them.
 	TrialsNever
 )
@@ -84,6 +88,18 @@ type Options struct {
 	MinFreeInodes int64
 	// Trials says whether the checks that create something may run.
 	Trials Trials
+	// PrivateMountNamespace says that the caller entered a mount namespace
+	// of its own and made every mount in it a slave, so that what it mounts
+	// is seen by nobody else. The worker of the root service sets it after it
+	// did that, and nothing else sets it: no operator value is mapped to it.
+	//
+	// It matters where the probe cannot see for itself: the way to tell is to
+	// compare the namespace with that of process 1, which a service that
+	// dropped CAP_SYS_PTRACE is not allowed to read. The statement only
+	// stands in for an answer that cannot be had. Where the probe can read
+	// both namespaces and finds them the same, the statement is not believed;
+	// and the mount that holds the state directory is looked at in any case.
+	PrivateMountNamespace bool
 	// Host is the machine. The zero value is the real one; tests replace
 	// the functions they need. One function has no real answer and is set
 	// by the program that probes: Host.UsernsTrial.

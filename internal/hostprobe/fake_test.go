@@ -37,6 +37,7 @@ type fake struct {
 	files    fstest.MapFS
 	stats    map[string]FileStat
 	links    map[string]string
+	resolved map[string]string // what a path resolves to, where a link is in it
 	statfs   map[string]FSStat
 	uname    string
 	euid     int
@@ -151,6 +152,12 @@ func (f *fake) host() Host {
 				return target, nil
 			}
 			return "", notExist("readlink", path)
+		},
+		EvalSymlinks: func(path string) (string, error) {
+			if target, ok := f.resolved[path]; ok {
+				return target, nil
+			}
+			return path, nil
 		},
 		Statfs: func(path string) (FSStat, error) {
 			if st, ok := f.statfs[path]; ok {

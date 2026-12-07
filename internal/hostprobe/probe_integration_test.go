@@ -55,7 +55,7 @@ func rootInstallation(t *testing.T) (o Options, state string) {
 		CgroupParent:  group,
 		MinFreeBytes:  64 << 20,
 		MinFreeInodes: 1000,
-		Trials:        TrialsForced,
+		Trials:        trialsForced,
 		Host:          Host{UsernsTrial: reexec},
 	}, state
 }
@@ -269,7 +269,7 @@ func TestMountTrialsNeedAMarkedStore(t *testing.T) {
 	r := Run(context.Background(), Options{
 		Home: filepath.Dir(state), State: state,
 		MinFreeBytes: 1, MinFreeInodes: 1,
-		Trials: TrialsForced,
+		Trials: trialsForced,
 	})
 	for _, id := range []CheckID{CheckOverlay, CheckTmpfsUpper} {
 		if c := r.Lookup(id); c.Outcome != Unknown || !strings.Contains(c.Detail, "not set up yet") {

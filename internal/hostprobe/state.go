@@ -98,10 +98,14 @@ const needsService = "needs the root service"
 // creates nothing on a machine where it was not asked to. A trial runs only
 // when the process is root and its mount namespace is not the one of
 // process 1, which is the situation of a worker of the root service: what
-// it mounts is seen by nobody else and is gone with it. The one exception
-// is a caller that forces the trials, which only the root tests do, on
-// machines that are thrown away. Every other caller gets Unknown, and the
-// functions that mount or start a child are not called at all.
+// it mounts is seen by nobody else and is gone with it. Two things stand in
+// for the comparison with process 1: the root tests of this package force
+// the trials, on machines that are thrown away; and a worker that cannot
+// read the namespace of process 1 (the packaged unit drops CAP_SYS_PTRACE,
+// which the kernel asks for before it shows the namespace of a process that
+// holds capabilities the reader does not) says that it entered a mount
+// namespace of its own. Every other caller gets Unknown, and the functions
+// that mount or start a child are not called at all.
 func (p *probe) mayTry() (ok bool, reason string) {
 	if p.opts.Trials == TrialsNever {
 		return false, "not tried: this run was told to create nothing"
@@ -109,7 +113,7 @@ func (p *probe) mayTry() (ok bool, reason string) {
 	if uid := p.host.Geteuid(); uid != 0 {
 		return false, needsService + ": the probe ran as uid " + strconv.Itoa(uid)
 	}
-	if p.opts.Trials == TrialsForced {
+	if p.opts.Trials == trialsForced {
 		return true, ""
 	}
 	own, err := p.host.Readlink("/proc/self/ns/mnt")
@@ -118,7 +122,13 @@ func (p *probe) mayTry() (ok bool, reason string) {
 	}
 	host, err := p.host.Readlink("/proc/1/ns/mnt")
 	if err != nil {
-		return false, needsService + ": the mount namespace of the host could not be read (" + why(err) + ")"
+		if p.opts.PrivateMountNamespace {
+			// The comparison is out of reach, and the caller says it made
+			// the namespace. The mount that holds the state directory is
+			// still looked at before anything is mounted.
+			return true, ""
+		}
+		return false, needsService + ": the mount namespace of the host could not be read (" + why(err) + "); the root service tells the probe that it made a mount namespace of its own, and this run was not told"
 	}
 	if own == host {
 		return false, needsService + ": the probe ran in the mount namespace of the host, where it mounts nothing"
@@ -138,14 +148,21 @@ func (p *probe) mayMount() (ok bool, reason string) {
 	if ok, reason := p.mayTry(); !ok {
 		return false, reason
 	}
-	if p.opts.Trials == TrialsForced {
+	if p.opts.Trials == trialsForced {
 		return true, ""
 	}
 	table, err := p.read("proc/self/mountinfo")
 	if err != nil {
 		return false, needsService + ": the mount table could not be read (" + why(err) + ")"
 	}
-	m, found := mountHolding(parseMountinfo(table), p.home.State())
+	// The mount table names real paths: a link in the way, such as
+	// /var/lib/sandmeter pointing into a shared /data, would otherwise make
+	// the lookup stop at a private mount above it.
+	state, err := p.realState()
+	if err != nil {
+		return false, needsService + ": the real path of the state directory could not be found (" + why(err) + ")"
+	}
+	m, found := mountHolding(parseMountinfo(table), state)
 	if !found {
 		return false, needsService + ": no mount of the mount table holds the state directory"
 	}
@@ -153,6 +170,26 @@ func (p *probe) mayMount() (ok bool, reason string) {
 		return false, needsService + ": the mount at " + printable(m.point) + ", which holds the state directory, is shared with other mount namespaces"
 	}
 	return true, ""
+}
+
+// realState returns the state directory with every symbolic link in it
+// resolved. The directory may not exist yet: the part that does is resolved
+// and the rest is added as it is written.
+func (p *probe) realState() (string, error) {
+	dir := p.home.State()
+	var rest []string
+	for {
+		real, err := p.host.EvalSymlinks(dir)
+		if err == nil {
+			slices.Reverse(rest)
+			return filepath.Join(append([]string{real}, rest...)...), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) || dir == "/" {
+			return "", err
+		}
+		rest = append(rest, filepath.Base(dir))
+		dir = filepath.Dir(dir)
+	}
 }
 
 // mount is one line of a mountinfo file, as far as the probe reads it.

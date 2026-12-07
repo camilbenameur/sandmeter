@@ -109,18 +109,39 @@ func TestTrialsAreGated(t *testing.T) {
 		{"the namespace of the host cannot be read", func(f *fake, o *Options) {
 			delete(f.links, "/proc/1/ns/mnt")
 		}, "needs the root service: the mount namespace of the host could not be read", false},
+		{"the namespace of the host cannot be read and the service was not told", func(f *fake, o *Options) {
+			delete(f.links, "/proc/1/ns/mnt")
+		}, "this run was not told", false},
+		{"the namespace of the host cannot be read and the caller says it made its own", func(f *fake, o *Options) {
+			delete(f.links, "/proc/1/ns/mnt")
+			o.PrivateMountNamespace = true
+		}, "", true},
+		{"the caller says it made its own and the namespaces are the same", func(f *fake, o *Options) {
+			f.links["/proc/self/ns/mnt"] = f.links["/proc/1/ns/mnt"]
+			o.PrivateMountNamespace = true
+		}, "needs the root service: the probe ran in the mount namespace of the host", false},
+		{"the caller says it made its own and is not root", func(f *fake, o *Options) {
+			f.euid = 1000
+			delete(f.links, "/proc/1/ns/mnt")
+			o.PrivateMountNamespace = true
+		}, "needs the root service: the probe ran as uid 1000", false},
+		{"the caller says it made its own and cannot read its own namespace", func(f *fake, o *Options) {
+			delete(f.links, "/proc/1/ns/mnt")
+			delete(f.links, "/proc/self/ns/mnt")
+			o.PrivateMountNamespace = true
+		}, "the mount namespace of the probe could not be read", false},
 		{"the namespace of the probe cannot be read", func(f *fake, o *Options) {
 			delete(f.links, "/proc/self/ns/mnt")
 		}, "needs the root service: the mount namespace of the probe could not be read", false},
 		{"told to create nothing", func(f *fake, o *Options) { o.Trials = TrialsNever }, "told to create nothing", false},
 		{"not root, forced", func(f *fake, o *Options) {
 			f.euid = 1000
-			o.Trials = TrialsForced
+			o.Trials = trialsForced
 		}, "needs the root service", false},
 		{"root in a namespace of its own", func(f *fake, o *Options) {}, "", true},
 		{"root in the namespace of the host, forced", func(f *fake, o *Options) {
 			f.links["/proc/self/ns/mnt"] = f.links["/proc/1/ns/mnt"]
-			o.Trials = TrialsForced
+			o.Trials = trialsForced
 		}, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
