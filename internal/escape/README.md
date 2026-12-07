@@ -135,7 +135,8 @@ probe is missing, a variable is not set). No script prints a verdict.
 
 It uses shell builtins only, so that a case does not depend on a tool of the
 image (a missing tool looks like a refusal); it is tested under dash and
-busybox `sh`. It offers:
+busybox `sh` (a machine without them fails those tests only where
+`SANDMETER_REQUIRE` is set, and skips them otherwise). It offers:
 
 - `attempt <leg> <probe verb> [args]` runs the probe and prints the line from
   its exit status and its first line of output. A probe that cannot run
@@ -247,7 +248,10 @@ REPORT.json`, which exits with status 5 on any deviation. Build it with
 ran as 1. The checker also fails a report that holds no run of the sandbox (an
 empty array is not a clean run) and a backend that has no run, whether the
 report names it in its provenance or `-backends` does, so that a backend
-that vanished is not a backend nobody asked for. `ci/gate.sh` runs the suite
+that vanished is not a backend nobody asked for. While no expectation file
+is given, it also fails a backend that has no `blocked` or `contained` row:
+a report made only of `not-tested` and `not-enforced` rows measured nothing
+that held. `ci/gate.sh` runs the suite
 as root on both backends on a CI runner and then the checker with
 `-backends`; it refuses to run anywhere else. `ESCAPE_EXPECT` names the
 expectation file and the gate fails when the file is not there; without it
