@@ -222,9 +222,17 @@ func TestTheProcessRefusesADescriptorItDidNotAskFor(t *testing.T) {
 }
 
 func TestCheckDescriptors(t *testing.T) {
-	dir := t.TempDir()
+	dir, info := t.TempDir(), t.TempDir()
 	link := func(fd, target string) {
 		if err := os.Symlink(target, filepath.Join(dir, fd)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// flags writes the information the kernel keeps of a descriptor, in
+	// the form of /proc/self/fdinfo: the open flags in octal.
+	flags := func(fd, octal string) {
+		text := "pos:\t0\nflags:\t" + octal + "\nmnt_id:\t29\n"
+		if err := os.WriteFile(filepath.Join(info, fd), []byte(text), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -234,28 +242,47 @@ func TestCheckDescriptors(t *testing.T) {
 	link("7", "anon_inode:[eventpoll]")
 	link("8", "anon_inode:[eventfd]")
 	link("9", "/sys/fs/cgroup/user.slice/cpu.max")
+	flags("9", "02000000") // O_RDONLY|O_CLOEXEC
 	link("10", "/nonexistent/closed-by-now")
 	if err := os.Remove(filepath.Join(dir, "10")); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkDescriptors(dir); err != nil {
+	if err := checkDescriptors(dir, info); err != nil {
 		t.Errorf("the descriptors of the runtime and of the parent's three are refused: %v", err)
 	}
-	for name, target := range map[string]string{
-		"a directory":                    "/home/someone",
-		"a socket of the supervisor":     "socket:[4242]",
-		"a file":                         "/etc/passwd",
-		"a file that looks like cpu.max": "/etc/cpu.max.d/secret",
-		"a pipe":                         "pipe:[77]",
+	for name, c := range map[string]struct{ target, flags string }{
+		"a directory":                                  {"/home/someone", "02000000"},
+		"a socket of the supervisor":                   {"socket:[4242]", "02000002"},
+		"a file":                                       {"/etc/passwd", "02000000"},
+		"a file that looks like cpu.max":               {"/etc/cpu.max.d/secret", "02000000"},
+		"a cpu.max outside the cgroups":                {"/tmp/cpu.max", "02000000"},
+		"a cpu.max of the cgroups, opened for writing": {"/sys/fs/cgroup/user.slice/cpu.max", "02000001"},
+		"a cpu.max of the cgroups, for both":           {"/sys/fs/cgroup/user.slice/cpu.max", "02000002"},
+		"a pipe":                                       {"pipe:[77]", "02000000"},
+		"a pidfd":                                      {"anon_inode:[pidfd]", "02000002"},
+		"a userfaultfd":                                {"anon_inode:[userfaultfd]", "02000002"},
+		"an io_uring":                                  {"anon_inode:[io_uring]", "02000002"},
+		"a bpf object":                                 {"anon_inode:bpf-map", "02000002"},
+		"a perf event":                                 {"anon_inode:[perf_event]", "02000002"},
+		"another eventpoll-like inode":                 {"anon_inode:[eventpoll2]", "02000002"},
 	} {
-		link("6", target)
-		err := checkDescriptors(dir)
-		if err == nil || !strings.Contains(err.Error(), "descriptor 6 is open ("+target+")") {
+		link("6", c.target)
+		flags("6", c.flags)
+		err := checkDescriptors(dir, info)
+		if err == nil || !strings.Contains(err.Error(), "descriptor 6 is open ("+c.target+")") {
 			t.Errorf("%s: %v, want a refusal that names descriptor 6 and what it is", name, err)
 		}
 		os.Remove(filepath.Join(dir, "6"))
 	}
-	if err := checkDescriptors(filepath.Join(dir, "absent")); err == nil {
+
+	// A cpu.max whose flags cannot be read is not waived.
+	link("6", "/sys/fs/cgroup/user.slice/cpu.max")
+	os.Remove(filepath.Join(info, "6"))
+	if err := checkDescriptors(dir, info); err == nil {
+		t.Errorf("a cpu.max with no information on its flags was waived")
+	}
+	os.Remove(filepath.Join(dir, "6"))
+	if err := checkDescriptors(filepath.Join(dir, "absent"), info); err == nil {
 		t.Errorf("a directory of descriptors that cannot be listed is not an error")
 	}
 }

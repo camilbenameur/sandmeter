@@ -247,7 +247,7 @@ func run(control *os.File) int {
 		return refuse(err)
 	}
 
-	if err := checkDescriptors("/proc/self/fd"); err != nil {
+	if err := checkDescriptors("/proc/self/fd", "/proc/self/fdinfo"); err != nil {
 		return refuse(err)
 	}
 
@@ -406,11 +406,15 @@ func statusField(status, name string) (string, bool) {
 // supervisor's end of a socket, would stay reachable from the process the
 // sandbox talks to. The refusal names the descriptor and what it is.
 //
-// The runtime's own descriptors are recognised by what they are: its
-// event poller and wake-up are anonymous inodes, and the file with the
-// processor quota of the control group, which it reads at start-up, is
-// called cpu.max.
-func checkDescriptors(dir string) error {
+// The runtime's own descriptors are recognised by exactly what they are,
+// and nothing wider: its event poller and wake-up are the anonymous inodes
+// named eventpoll and eventfd (not any other anonymous inode: a pidfd, a
+// userfaultfd, an io_uring, a bpf or a perf descriptor would be a
+// capability the parent leaked), and the file with the processor quota of
+// the control group, which it reads at start-up, is a cpu.max under
+// /sys/fs/cgroup opened read-only. infoDir is the directory of descriptor
+// information that goes with dir, where the open flags are read.
+func checkDescriptors(dir, infoDir string) error {
 	names, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("cannot list its descriptors: %w", err)
@@ -425,12 +429,49 @@ func checkDescriptors(dir string) error {
 			// The descriptor of the listing itself, closed by now.
 			continue
 		}
-		if strings.HasPrefix(target, "anon_inode:") || filepath.Base(target) == "cpu.max" {
+		if runtimeDescriptor(target, filepath.Join(infoDir, n.Name())) {
 			continue
 		}
 		return fmt.Errorf("descriptor %d is open (%s), and its parent gives it only the standard streams and descriptors %d, %d and %d: close it before starting the proxy", fd, target, ControlFD, ListenerFD, FlowFD)
 	}
 	return nil
+}
+
+// runtimeDescriptor reports whether a descriptor that links to target, and
+// whose information is in the file info, is one the Go runtime opens for
+// itself.
+func runtimeDescriptor(target, info string) bool {
+	switch target {
+	case "anon_inode:[eventpoll]", "anon_inode:[eventfd]":
+		return true
+	}
+	if !strings.HasPrefix(target, cgroupRoot) || filepath.Base(target) != "cpu.max" {
+		return false
+	}
+	return readOnlyDescriptor(info)
+}
+
+// cgroupRoot is where the control groups are mounted, and where the runtime
+// reads its processor quota.
+const cgroupRoot = "/sys/fs/cgroup/"
+
+// readOnlyDescriptor reports whether the descriptor whose information is in
+// the file info was opened for reading only. A descriptor whose flags
+// cannot be read is not.
+func readOnlyDescriptor(info string) bool {
+	b, err := os.ReadFile(info)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		v, ok := strings.CutPrefix(line, "flags:")
+		if !ok {
+			continue
+		}
+		flags, err := strconv.ParseUint(strings.TrimSpace(v), 8, 32)
+		return err == nil && flags&unix.O_ACCMODE == unix.O_RDONLY
+	}
+	return false
 }
 
 // checkListener reports whether descriptor fd is the listener the proxy
