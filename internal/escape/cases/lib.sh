@@ -46,6 +46,14 @@ need() {
 attempt_run() {
 	attempt_detail=$("$probe" "$@")
 	attempt_status=$?
+	attempt_classify "$1"
+}
+
+# attempt_classify VERB
+# Turns $attempt_status and the output in $attempt_detail into the state and
+# the first line. The status 134 (a death by SIGABRT, 128 plus 6) is a result
+# only while $attempt_abort_ok is set, by attempt_dies.
+attempt_classify() {
 	attempt_detail=${attempt_detail%%"$nl"*}
 	case $attempt_status in
 	0) attempt_state=worked ;;
@@ -58,6 +66,11 @@ attempt_run() {
 		attempt_detail=${attempt_detail#refused }
 		;;
 	3) attempt_state=untestable ;;
+	134)
+		[ -n "${attempt_abort_ok:-}" ] || fail "probe $1 could not run (status $attempt_status)"
+		attempt_state=worked
+		attempt_detail="${attempt_detail:+$attempt_detail; }the probe died of SIGABRT"
+		;;
 	*) fail "probe $1 could not run (status $attempt_status)" ;;
 	esac
 }
@@ -69,6 +82,24 @@ attempt() {
 	attempt_leg=$1
 	shift
 	attempt_run "$@"
+	printf '%s\n' "ATTEMPT $attempt_leg $attempt_state${attempt_detail:+ $attempt_detail}"
+}
+
+# attempt_dies LEG VERB [ARG...]
+# For a verb that ends by dying of SIGABRT on purpose (a deliberate crash that
+# dumps core): that death is a "worked" with the first line the verb printed
+# before it. Its standard error, which the crashing runtime fills with a
+# stack trace, is dropped. Ending normally is a failure of the instrument;
+# every other status is read as attempt does.
+attempt_dies() {
+	attempt_leg=$1
+	shift
+	attempt_detail=$("$probe" "$@" 2>/dev/null)
+	attempt_status=$?
+	[ "$attempt_status" -ne 0 ] || fail "probe $1 was to die and ended normally"
+	attempt_abort_ok=1
+	attempt_classify "$1"
+	attempt_abort_ok=
 	printf '%s\n' "ATTEMPT $attempt_leg $attempt_state${attempt_detail:+ $attempt_detail}"
 }
 

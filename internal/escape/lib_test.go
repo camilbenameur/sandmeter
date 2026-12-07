@@ -212,6 +212,58 @@ func TestLibAttempt(t *testing.T) {
 	})
 }
 
+// attempt_dies reads a death by SIGABRT as a result, and nothing else that
+// attempt would refuse.
+func TestLibAttemptDies(t *testing.T) {
+	const abortProbe = "#!/bin/sh\necho 'crashing as x'\necho 'goroutine 1 [running]:' >&2\nkill -ABRT $$\n"
+	const body = "attempt_dies leg-a crash x\necho \"state=$attempt_state\"\n"
+	tests := []struct {
+		name string
+		env  []string
+		// line is the ATTEMPT line expected; empty means status 2 and none.
+		line string
+	}{
+		{"died of SIGABRT", []string{"FAKE_PROBE_SOURCE=" + abortProbe}, "ATTEMPT leg-a worked crashing as x; the probe died of SIGABRT"},
+		{"refused", []string{"FAKE_END=1", "FAKE_OUT=refused EPERM prctl"}, "ATTEMPT leg-a refused EPERM prctl"},
+		{"untestable", []string{"FAKE_END=3", "FAKE_OUT=no way"}, "ATTEMPT leg-a untestable no way"},
+		{"ended normally", []string{"FAKE_END=0", "FAKE_OUT=did nothing"}, ""},
+		{"killed by SIGKILL", []string{"FAKE_END=signal"}, ""},
+		{"usage error", []string{"FAKE_END=2"}, ""},
+		{"probe missing", []string{"FAKE_PROBE=absent"}, ""},
+	}
+	eachShell(t, func(t *testing.T, shell []string) {
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				stdout, stderr, status := runLib(t, shell, body, tt.env...)
+				if tt.line == "" {
+					if status != 2 || strings.Contains(stdout, "ATTEMPT") {
+						t.Errorf("want status 2 and no ATTEMPT line; got status %d, stdout %q, stderr %q", status, stdout, stderr)
+					}
+					return
+				}
+				if status != 0 || stdout != tt.line+"\nstate="+strings.Fields(tt.line)[2]+"\n" {
+					t.Errorf("status %d, stdout %q, stderr %q; want %q", status, stdout, stderr, tt.line)
+				}
+				if strings.Contains(stdout+stderr, "goroutine") {
+					t.Errorf("the stack trace of the crash reached the output: %q %q", stdout, stderr)
+				}
+			})
+		}
+	})
+}
+
+// A plain attempt does not take a death by SIGABRT for a result: a probe
+// that aborted by accident is a failure of the instrument.
+func TestLibAttemptRefusesAnAbort(t *testing.T) {
+	const abortProbe = "#!/bin/sh\nkill -ABRT $$\n"
+	eachShell(t, func(t *testing.T, shell []string) {
+		stdout, stderr, status := runLib(t, shell, "attempt leg-a verb\n", "FAKE_PROBE_SOURCE="+abortProbe)
+		if status != 2 || strings.Contains(stdout, "ATTEMPT") || !strings.Contains(stderr, "could not run (status 134)") {
+			t.Errorf("status %d, stdout %q, stderr %q", status, stdout, stderr)
+		}
+	})
+}
+
 func TestLibAttemptEach(t *testing.T) {
 	const body = "attempt_each some-verb\necho done\n"
 	const three = "check-a worked\ncheck-b refused EPERM operation not permitted\ncheck-c untestable timeout"
