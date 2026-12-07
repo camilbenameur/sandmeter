@@ -194,6 +194,7 @@ func TestReleaseWorkflow(t *testing.T) {
 		"packaging/verify/verify-release.sh dist",
 		"packaging/ci/release-ready.sh --report Unreleased",
 		"packaging/ci/snapshot.sh",
+		"packaging/ci/snapshot.sh --check-only dist",
 	} {
 		if !strings.Contains(body, step) {
 			t.Errorf("the workflow lacks the step %q", step)
@@ -203,13 +204,65 @@ func TestReleaseWorkflow(t *testing.T) {
 	// tags only.
 	steps := strings.Split(body, "\n      - name: ")
 	for _, step := range steps[1:] {
-		signs := strings.Contains(step, "args: release --clean") || strings.Contains(step, "actions/attest@")
+		signs := strings.Contains(step, "args: release --clean") || strings.Contains(step, "actions/attest@") || strings.Contains(step, "snapshot.sh --check-only")
 		if signs && !strings.Contains(step, "if: github.event_name == 'push'") {
 			t.Errorf("a step that signs or publishes is not limited to tags:\n%s", step)
 		}
 	}
+	// Invariant: the files that are attested are the files that were
+	// checked. The assertions of the snapshot build run on the release
+	// build, after it and before the attestation.
+	build := strings.Index(body, "args: release --clean")
+	check := strings.Index(body, "packaging/ci/snapshot.sh --check-only dist")
+	attest := strings.Index(body, "actions/attest@")
+	if build < 0 || check < build || attest < check {
+		t.Errorf("the built files must be checked after the build (%d) and before the attestation (%d), found the check at %d", build, attest, check)
+	}
+	// A release is made from a commit that is on main, and a person
+	// approves the run: both before anything is built.
+	onMain := strings.Index(body, `merge-base --is-ancestor "$GITHUB_SHA" origin/main`)
+	if onMain < 0 || onMain > build {
+		t.Errorf("no check that the tagged commit is on main before the build (found at %d, build at %d)", onMain, build)
+	}
+	if !strings.Contains(body, "\n    environment: release\n") {
+		t.Error("the job does not run in the protected environment \"release\"")
+	}
+	// The workflow says what it cannot guarantee by itself.
+	if !strings.Contains(text, "tag ruleset") {
+		t.Error("the workflow does not say that who may tag is decided by a repository ruleset")
+	}
 	// The checkout leaves no credential behind for the steps that follow.
 	if !strings.Contains(body, "persist-credentials: false") || !strings.Contains(body, "fetch-depth: 0") {
 		t.Error("the checkout must take the whole history and keep no credential")
+	}
+}
+
+// TestSnapshotCheckOnly: the mode the release workflow uses to check what
+// it built reads an existing directory and builds nothing, so it needs no
+// release tool, and it refuses what it cannot check.
+func TestSnapshotCheckOnly(t *testing.T) {
+	snapshot := script(t, "ci/snapshot.sh")
+	// A PATH with the tools the checks use and no goreleaser: a build
+	// would stop at once for want of it, a check must not.
+	tools := toolbox(t, "bash", "go", "dpkg-deb", "tar", "readelf", "sha256sum", "dirname", "sed", "mktemp", "rm")
+
+	for _, args := range [][]string{{"--check-only"}, {"--check-only", filepath.Join(t.TempDir(), "absent")}, {"--check-only", t.TempDir(), "extra"}, {"build"}} {
+		if r := run(t, ".", []string{"PATH=" + tools}, snapshot, args...); r.code != 2 || !strings.Contains(r.stderr, "usage:") {
+			t.Errorf("snapshot.sh %v: status %d, stderr %q; want status 2 and the usage", args, r.code, r.stderr)
+		}
+	}
+	// An empty directory is not a release: the check says so and does not
+	// look for goreleaser or build anything.
+	empty := t.TempDir()
+	r := run(t, ".", []string{"PATH=" + tools}, snapshot, "--check-only", empty)
+	if r.code != 1 || !strings.Contains(r.stderr, "cannot read the version from "+empty) || strings.Contains(r.stderr, "goreleaser") {
+		t.Errorf("an empty directory: status %d, stderr %q", r.code, r.stderr)
+	}
+	// A build, by contrast, needs goreleaser and says so.
+	if r := run(t, ".", []string{"PATH=" + tools}, snapshot); r.code != 1 || !strings.Contains(r.stderr, "goreleaser is not on PATH") {
+		t.Errorf("a build without goreleaser: status %d, stderr %q", r.code, r.stderr)
+	}
+	if _, err := os.Stat(filepath.Join(empty, "metadata.json")); err == nil {
+		t.Error("the check wrote into the directory it was given")
 	}
 }

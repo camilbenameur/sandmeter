@@ -16,6 +16,19 @@ name: release
 # What the attestation supports is "SLSA Build L2": provenance signed by
 # the hosted build platform. Not more: the build is not isolated from this
 # workflow file, which a higher level would require.
+#
+# Who may make a release is decided by GitHub, not by this file. Anyone who
+# can push a tag can push a branch with an edited copy of this workflow,
+# tag it, and get a certificate for release.yml at that tag, which the
+# check of verify-release.sh accepts as the project's own. What holds that
+# back is outside the repository and must be set by its owner before the
+# first release:
+#   - a tag ruleset that lets only the maintainers create tags matching v*;
+#   - the environment "release" below, with required reviewers.
+# The check of the first step, that the tagged commit is on main, catches a
+# tag put on the wrong commit by mistake. It does not stop a copy of this
+# file that leaves the step out, and neither does the environment: only the
+# tag ruleset does.
 
 on:
   push:
@@ -34,6 +47,9 @@ jobs:
   release:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # A person approves each run before the signing identity is issued; it
+    # is also what makes the dry run wait for the same approval.
+    environment: release
     permissions:
       contents: write # create the draft release and upload its files
       id-token: write # the identity cosign and the attestation sign with
@@ -44,6 +60,16 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      # Invariant: a release is made from a commit that is on main. The
+      # checkout above fetched every branch, so origin/main is there.
+      - name: Refuse a tag whose commit is not on main
+        if: github.event_name == 'push'
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME names $GITHUB_SHA, which is not on main: nothing is built or signed"
+            exit 1
+          fi
 
       - name: Install the Go toolchain that go.mod names
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -80,6 +106,16 @@ jobs:
           args: release --clean --release-notes ${{ runner.temp }}/release-notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # The same assertions as on every push, made on the files that were
+      # just built and are about to be attested: static binaries that
+      # report this version, the exact file lists, no setuid bit, no
+      # maintainer script, notices that match. The draft release already
+      # holds the files when this fails: delete the draft, and fix the
+      # cause before the tag is made again. Nothing is attested.
+      - name: Check the built files before they are attested
+        if: github.event_name == 'push'
+        run: packaging/ci/snapshot.sh --check-only dist
 
       - name: Attest the provenance of every file the checksum file lists
         if: github.event_name == 'push'
