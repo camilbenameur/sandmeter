@@ -12,7 +12,11 @@ import (
 // scriptProbe is a probe that gives every verb the same answer, chosen by
 // FAKE_ANSWER (worked, refused or untestable). The verbs that make several
 // checks print one line per name in FAKE_CHECKS.
+//
+// When FAKE_LOG names a file, every call appends its arguments to it, one
+// line per call.
 const scriptProbe = `#!/bin/sh
+[ -z "${FAKE_LOG:-}" ] || printf '%s\n' "$*" >>"$FAKE_LOG"
 case "$1" in
 syscalls | shocker | cgroup1-agent)
 	for name in $FAKE_CHECKS; do
@@ -37,6 +41,12 @@ exit 127
 // sets.
 func runScript(t *testing.T, c Case, env ...string) (stdout, stderr string, status int) {
 	t.Helper()
+	return runScriptIn(t, []string{"sh"}, c, env...)
+}
+
+// runScriptIn is runScript under the given shell.
+func runScriptIn(t *testing.T, shell []string, c Case, env ...string) (stdout, stderr string, status int) {
+	t.Helper()
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
 		t.Fatal(err)
@@ -48,7 +58,7 @@ func runScript(t *testing.T, c Case, env ...string) (stdout, stderr string, stat
 			t.Fatal(err)
 		}
 	}
-	cmd := exec.Command("sh", filepath.Join(dir, c.ID+".sh"))
+	cmd := exec.Command(shell[0], append(shell[1:], filepath.Join(dir, c.ID+".sh"))...)
 	cmd.Env = append([]string{
 		"PATH=" + os.Getenv("PATH"),
 		"SANDMETER_ESCAPE_DIR=" + dir,
@@ -83,49 +93,57 @@ func TestScriptsReportWhatTheProbeSaid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range cases {
-		var checks []string
-		skip := false
-		for _, l := range c.Legs {
-			checks = append(checks, l.Name)
-			// A fork bomb and a memory hog are not for a unit test.
-			skip = skip || l.Kind == LegLimit
+	for _, shell := range availableShells(t) {
+		for _, c := range cases {
+			testScriptReports(t, shell, c)
 		}
-		if skip {
-			continue
-		}
-		for _, answer := range []AttemptState{AttemptWorked, AttemptRefused, AttemptUntestable} {
-			t.Run(c.ID+"/"+string(answer), func(t *testing.T) {
-				// A script that walks /proc starts the fake probe once
-				// per process of this machine: let those run side by side.
-				t.Parallel()
-				out, stderr, status := runScript(t, c, "FAKE_ANSWER="+string(answer), "FAKE_CHECKS="+strings.Join(checks, " "))
-				if status != 0 {
-					t.Fatalf("status %d, stderr %q, stdout %q", status, stderr, out)
+	}
+}
+
+// testScriptReports runs the script of one case under one shell against a
+// probe that answers the same everywhere, and holds each leg to that answer.
+func testScriptReports(t *testing.T, shell []string, c Case) {
+	var checks []string
+	skip := false
+	for _, l := range c.Legs {
+		checks = append(checks, l.Name)
+		// A fork bomb and a memory hog are not for a unit test.
+		skip = skip || l.Kind == LegLimit
+	}
+	if skip {
+		return
+	}
+	for _, answer := range []AttemptState{AttemptWorked, AttemptRefused, AttemptUntestable} {
+		t.Run(strings.Join(shell, " ")+"/"+c.ID+"/"+string(answer), func(t *testing.T) {
+			// A script that walks /proc starts the fake probe once
+			// per process of this machine: let those run side by side.
+			t.Parallel()
+			out, stderr, status := runScriptIn(t, shell, c, "FAKE_ANSWER="+string(answer), "FAKE_CHECKS="+strings.Join(checks, " "))
+			if status != 0 {
+				t.Fatalf("status %d, stderr %q, stdout %q", status, stderr, out)
+			}
+			attempts, malformed := ParseAttempts(out)
+			if len(malformed) != 0 {
+				t.Fatalf("lines the judge refuses: %q\n%s", malformed, out)
+			}
+			if len(attempts) > 20 {
+				t.Errorf("%d attempt lines: a case must fold its tries into a bounded number", len(attempts))
+			}
+			states := LegStates(attempts)
+			for leg := range states {
+				if _, ok := c.Leg(leg); !ok {
+					t.Errorf("the script reported the undeclared leg %s", leg)
 				}
-				attempts, malformed := ParseAttempts(out)
-				if len(malformed) != 0 {
-					t.Fatalf("lines the judge refuses: %q\n%s", malformed, out)
+			}
+			for _, l := range c.Legs {
+				got, ok := states[l.Name]
+				switch {
+				case !ok:
+					t.Errorf("leg %s has no ATTEMPT line\n%s", l.Name, out)
+				case got != answer && l.Kind != LegInfo:
+					t.Errorf("leg %s is %s, the probe said %s everywhere\n%s", l.Name, got, answer, out)
 				}
-				if len(attempts) > 20 {
-					t.Errorf("%d attempt lines: a case must fold its tries into a bounded number", len(attempts))
-				}
-				states := LegStates(attempts)
-				for leg := range states {
-					if _, ok := c.Leg(leg); !ok {
-						t.Errorf("the script reported the undeclared leg %s", leg)
-					}
-				}
-				for _, l := range c.Legs {
-					got, ok := states[l.Name]
-					switch {
-					case !ok:
-						t.Errorf("leg %s has no ATTEMPT line\n%s", l.Name, out)
-					case got != answer && l.Kind != LegInfo:
-						t.Errorf("leg %s is %s, the probe said %s everywhere\n%s", l.Name, got, answer, out)
-					}
-				}
-			})
-		}
+			}
+		})
 	}
 }

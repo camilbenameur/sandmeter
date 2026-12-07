@@ -71,17 +71,44 @@ func runLib(t *testing.T, shell []string, body string, env ...string) (stdout, s
 	return out.String(), errOut.String(), status
 }
 
-func eachShell(t *testing.T, f func(t *testing.T, shell []string)) {
-	ran := 0
+// availableShells returns the shells of the list that this machine has, each
+// once: "sh" is dash on one machine and bash on another, and running the
+// same interpreter twice under two names tests nothing more. The shell of
+// the sandbox's image is busybox ash, which only the second and third
+// entries cover: where CI is set, a machine that lacks dash or busybox
+// fails the tests instead of quietly testing less.
+func availableShells(t *testing.T) [][]string {
+	t.Helper()
+	var out [][]string
+	seen := map[string]bool{}
 	for _, shell := range shells {
-		if _, err := exec.LookPath(shell[0]); err != nil {
+		path, err := exec.LookPath(shell[0])
+		if err != nil {
+			if shell[0] != "sh" && os.Getenv("CI") == "true" {
+				t.Errorf("%s is not installed: the scripts must be tested under it where CI is set (apt-get install dash busybox-static)", shell[0])
+			}
 			continue
 		}
-		ran++
-		t.Run(strings.Join(shell, " "), func(t *testing.T) { f(t, shell) })
+		if real, err := filepath.EvalSymlinks(path); err == nil {
+			path = real
+		}
+		key := path + " " + strings.Join(shell[1:], " ")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, shell)
 	}
-	if ran == 0 {
+	return out
+}
+
+func eachShell(t *testing.T, f func(t *testing.T, shell []string)) {
+	shells := availableShells(t)
+	if len(shells) == 0 {
 		t.Skip("no shell on PATH")
+	}
+	for _, shell := range shells {
+		t.Run(strings.Join(shell, " "), func(t *testing.T) { f(t, shell) })
 	}
 }
 
@@ -105,6 +132,8 @@ func TestLibAttempt(t *testing.T) {
 		// A probe that cannot run is never a refusal.
 		{"status 1 without an error name", []string{"FAKE_END=1", "FAKE_OUT=something went wrong"}, ""},
 		{"status 1 and silence", []string{"FAKE_END=1"}, ""},
+		{"status 1 and a refusal whose error is not a name", []string{"FAKE_END=1", "FAKE_OUT=refused eperm not allowed"}, ""},
+		{"status 1 and a refusal without an error", []string{"FAKE_END=1", "FAKE_OUT=refused"}, ""},
 		{"usage error", []string{"FAKE_END=2", "FAKE_OUT=unknown verb"}, ""},
 		{"exit 126", []string{"FAKE_END=126"}, ""},
 		{"exit 127", []string{"FAKE_END=127"}, ""},

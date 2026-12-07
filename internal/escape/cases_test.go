@@ -34,24 +34,21 @@ func TestCasesParsesAll(t *testing.T) {
 }
 
 func TestCasesAreValidShell(t *testing.T) {
-	sh, err := exec.LookPath("sh")
-	if err != nil {
-		t.Skip("no sh on PATH to syntax-check against")
-	}
-
 	cases, err := Cases()
 	if err != nil {
 		t.Fatalf("Cases(): %v", err)
 	}
-	for _, c := range cases {
-		t.Run(c.ID, func(t *testing.T) {
-			cmd := exec.Command(sh, "-n", "/dev/stdin")
-			cmd.Stdin = strings.NewReader(c.Script)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Errorf("sh -n failed: %v\n%s", err, out)
-			}
-		})
-	}
+	eachShell(t, func(t *testing.T, shell []string) {
+		for _, c := range cases {
+			t.Run(c.ID, func(t *testing.T) {
+				cmd := exec.Command(shell[0], append(shell[1:], "-n", "/dev/stdin")...)
+				cmd.Stdin = strings.NewReader(c.Script)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Errorf("%s -n failed: %v\n%s", strings.Join(shell, " "), err, out)
+				}
+			})
+		}
+	})
 }
 
 // minimal is the smallest header block that parses; the tests below add to
