@@ -174,6 +174,18 @@ func parse(data []byte) (Config, Problems) {
 				r.bad(indexed("network.deny_extra", i), quote(text)+" is not an address prefix such as \"168.63.129.16/32\" or \"10.20.0.0/16\"")
 				continue
 			}
+			// Invariant: no stored prefix is an IPv4-mapped IPv6 one. A
+			// netip prefix never matches an address of the other family,
+			// and the proxy compares addresses in their IPv4 form, so a
+			// mapped prefix would deny nothing while the operator believes
+			// it denies a range.
+			if prefix.Addr().Is4In6() {
+				if prefix.Bits() < 96 {
+					r.bad(indexed("network.deny_extra", i), quote(text)+" is an IPv4-mapped IPv6 prefix shorter than 96 bits, which no IPv4 address matches: write the IPv4 range itself, such as \"10.0.0.0/8\"")
+					continue
+				}
+				prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+			}
 			c.DenyExtra = append(c.DenyExtra, prefix.Masked())
 		}
 	}
@@ -221,6 +233,15 @@ func checkDir(r *reader, key, dir string) bool {
 		}
 		r.bad(key, quote(dir)+": "+reason)
 		return false
+	}
+	// Invariant: what the home and the state directory hold survives a
+	// reboot. Sessions' writable layers, receipts, the signing key and the
+	// image store are not kept on a memory filesystem.
+	for _, volatile := range []string{"/run", "/dev/shm"} {
+		if within(dir, volatile) {
+			r.bad(key, quote(dir)+" is on "+volatile+", which is a memory filesystem: the receipts, the signing key and the image store would not survive a reboot (use a directory on disk, such as \"/var/lib/sandmeter\")")
+			return false
+		}
 	}
 	return true
 }

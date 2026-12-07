@@ -232,6 +232,9 @@ func TestParseRefuses(t *testing.T) {
 		{"[paths]\nhome = \"/var/lib/sand,meter\"\n", "paths.home", "must not contain a colon or a comma"},
 		{"[paths]\nhome = \"/\"\n", "paths.home", "must not be the root directory"},
 		{"[paths]\nhome = 7\n", "paths.home", "must be a string, not an integer"},
+		{"[paths]\nhome = \"/run/sandmeter\"\n", "paths.home", "which is a memory filesystem"},
+		{"[paths]\nstate = \"/run/sandmeter/state\"\n", "paths.state", "which is a memory filesystem"},
+		{"[paths]\nstate = \"/dev/shm/sandmeter\"\n", "paths.state", "which is a memory filesystem"},
 		{"[paths]\nstate = \"state\"\n", "paths.state", `"state": the path must be absolute`},
 		{"[paths]\nstate = \"/mnt/a:b\"\n", "paths.state", "must not contain a colon or a comma"},
 		{"[paths]\nstate = \"/var/lib/sandmeter\"\n", "paths.state", "give the state a directory of its own"},
@@ -281,6 +284,7 @@ func TestParseRefuses(t *testing.T) {
 		{"[network]\ndeny_extra = [\"168.63.129.16\"]\n", "network.deny_extra[0]", `"168.63.129.16" is not an address prefix`},
 		{"[network]\ndeny_extra = [\"10.0.0.0/8\", \"metadata.internal/32\"]\n", "network.deny_extra[1]", "is not an address prefix"},
 		{"[network]\ndeny_extra = [\"10.0.0.0/33\"]\n", "network.deny_extra[0]", "is not an address prefix"},
+		{"[network]\ndeny_extra = [\"::ffff:10.0.0.0/64\"]\n", "network.deny_extra[0]", "IPv4-mapped IPv6 prefix shorter than 96 bits"},
 
 		{"[ceiling.limits]\ncpu = nan\n", "ceiling.limits.cpu", "is not a finite number"},
 		{"[ceiling.limits]\nmemory = 0\n", "ceiling.limits.memory", "is not a limit"},
@@ -364,5 +368,23 @@ func TestProblems(t *testing.T) {
 	ps := Problems{{Where: "ids.base", Detail: "too high"}, {Where: "/etc/sandmeter", Detail: "writable"}}
 	if err := ps.Err(); err == nil || err.Error() != "ids.base: too high\n/etc/sandmeter: writable" {
 		t.Errorf("message %q", err)
+	}
+}
+
+// TestDenyExtraMappedPrefixIsStoredAsIPv4: a netip prefix never matches an
+// address of the other family, so a mapped prefix would deny nothing.
+func TestDenyExtraMappedPrefixIsStoredAsIPv4(t *testing.T) {
+	c, err := Parse([]byte("[network]\ndeny_extra = [\"::ffff:10.1.2.3/104\", \"::ffff:168.63.129.16/128\", \"fd00::/8\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("168.63.129.16/32"), netip.MustParsePrefix("fd00::/8")}
+	if !reflect.DeepEqual(c.DenyExtra, want) {
+		t.Fatalf("deny_extra %v, want %v", c.DenyExtra, want)
+	}
+	for _, addr := range []string{"10.200.0.1", "168.63.129.16"} {
+		if !c.DenyExtra[0].Contains(netip.MustParseAddr(addr)) && !c.DenyExtra[1].Contains(netip.MustParseAddr(addr)) {
+			t.Errorf("%s is not denied", addr)
+		}
 	}
 }

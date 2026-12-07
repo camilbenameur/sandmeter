@@ -29,7 +29,8 @@
 //
 // An unknown key is an error, so that a typing mistake cannot switch a
 // protection off. Every fault of a file is reported, not the first one.
-// No key means "no bound" by being absent, empty or zero.
+// A key left out takes its built-in finite value; zero and an empty value are
+// refused; "unlimited" has to be written.
 package config
 
 import (
@@ -72,7 +73,9 @@ type Config struct {
 	// directory.
 	Floor Floor
 	// DenyExtra lists address prefixes the egress proxy must never connect
-	// to, on top of its built-in list. Each prefix is in its masked form.
+	// to, on top of its built-in list. Each prefix is in its masked form,
+	// and an IPv4-mapped IPv6 prefix is stored as the IPv4 prefix it
+	// stands for.
 	DenyExtra []netip.Prefix
 	// Ceiling is the largest policy a member may ask for, with every key
 	// filled in: the keys the file leaves out hold the values of

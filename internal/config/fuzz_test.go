@@ -54,7 +54,7 @@ func FuzzConfig(f *testing.F) {
 			t.Fatalf("accepted a bound that is not positive: %+v %+v", b, c.Floor)
 		}
 		for _, prefix := range c.DenyExtra {
-			if !prefix.IsValid() || prefix != prefix.Masked() {
+			if !prefix.IsValid() || prefix != prefix.Masked() || prefix.Addr().Is4In6() {
 				t.Fatalf("accepted the prefix %v", prefix)
 			}
 		}

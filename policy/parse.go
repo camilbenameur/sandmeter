@@ -233,7 +233,8 @@ func load(path string) (Policy, error) {
 // Filled gives the ceiling in force.
 //
 // A limit is written as in a policy: a number, a size, a duration, or the
-// word "unlimited". No key means "no bound" by being absent, empty or zero.
+// word "unlimited". A key left out takes its built-in finite value; zero and
+// an empty value are refused; "unlimited" has to be written.
 func ParseCeiling(data []byte) (Ceiling, error) {
 	keys, err := decodeTOML(data)
 	if err != nil {
