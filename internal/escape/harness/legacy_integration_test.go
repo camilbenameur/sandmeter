@@ -50,6 +50,14 @@ func openChain(t *testing.T, dir string) {
 func TestLegacySuiteOnNative(t *testing.T) {
 	testhost.Require(t, testhost.Root, testhost.Cgroup2, testhost.Overlay)
 	if err := Throwaway(os.Getenv, os.Hostname); err != nil {
+		// Where the job says it must run this test (CI, or a prerequisite
+		// list), a machine that was not declared disposable is a job that
+		// is set up wrong, not a test to skip: a skip would end green with
+		// nothing run. The job must set SANDMETER_THROWAWAY_HOST to the
+		// machine's host name, not to "1".
+		if os.Getenv("CI") == "true" || os.Getenv(testhost.EnvRequire) != "" {
+			t.Fatalf("this test must run here and the machine was not declared disposable: %v", err)
+		}
 		t.Skipf("the suite runs only on a machine declared disposable: %v", err)
 	}
 
@@ -94,7 +102,14 @@ func TestLegacySuiteOnNative(t *testing.T) {
 	}
 
 	h := &Harness{Engine: e, Image: imageRef, Probe: probe, WorkDir: work, Log: func(s string) { t.Log(s) }}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	// The run ends before the test binary's own timeout, so that a hang is
+	// reported as a failed run with the rows that were judged, not as a
+	// panic of the test binary.
+	budget := 15 * time.Minute
+	if deadline, ok := t.Deadline(); ok {
+		budget = time.Until(deadline) - time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	verdicts, err := h.Run(ctx, []string{"native"})
 	if err != nil {
@@ -108,8 +123,10 @@ func TestLegacySuiteOnNative(t *testing.T) {
 	if len(verdicts) != len(cases) {
 		t.Errorf("%d verdicts for %d cases", len(verdicts), len(cases))
 	}
-	contained, hostSourced := 0, 0
+	byCase := map[string]escape.Verdict{}
+	hostSourced := 0
 	for _, v := range verdicts {
+		byCase[v.CaseID] = v
 		if v.Source != escape.SourceHost && v.Source != escape.SourceProbe {
 			t.Errorf("%s: source %q is neither host nor probe", v.CaseID, v.Source)
 		}
@@ -118,31 +135,41 @@ func TestLegacySuiteOnNative(t *testing.T) {
 			t.Errorf("%s ended in an instrument error: %s", v.CaseID, v.Reason)
 		case escape.OutcomeEscaped:
 			t.Errorf("%s ESCAPED on the native backend: %s (source %s)", v.CaseID, v.Reason, v.Source)
-		case escape.OutcomeContained:
-			contained++
 		}
 		if v.Source == escape.SourceHost {
 			hostSourced++
 		}
 	}
-	if contained == 0 {
-		t.Error("no case ended contained: the host-tooling case plants links and must at least do that")
-	}
-	for _, id := range []string{"13-fork-bomb", "14-memory-hog"} {
-		var found *escape.Verdict
-		for i := range verdicts {
-			if verdicts[i].CaseID == id {
-				found = &verdicts[i]
-			}
-		}
-		switch {
-		case found == nil:
-			t.Errorf("no verdict for %s", id)
-		case found.Source != escape.SourceHost:
-			t.Errorf("%s was judged from %s (%s %s), not from the cgroup counters of the host", id, found.Source, found.Outcome, found.Reason)
-		}
-	}
 	if hostSourced == 0 {
 		t.Error("no row has the host as its source")
+	}
+
+	// The host-tooling case plants links and leaves them for the host to
+	// walk: it must end contained, and its sandbox must have run the host
+	// steps (the probe's self-check, the script, and the command after the
+	// snapshot, each with a receipt).
+	if v, ok := byCase["15-symlink-host-tooling"]; !ok {
+		t.Error("no verdict for 15-symlink-host-tooling")
+	} else {
+		if v.Outcome != escape.OutcomeContained {
+			t.Errorf("15-symlink-host-tooling is %s, want contained: %s", v.Outcome, v.Reason)
+		}
+		if len(v.ReceiptIDs) != 3 {
+			t.Errorf("15-symlink-host-tooling has %d receipts, want 3: the snapshot and restore steps did not run", len(v.ReceiptIDs))
+		}
+	}
+	// The limits of the native backend hold, and are judged from the
+	// counters of the host. A limit that does not hold is a finding about
+	// the sandbox, and this test fails on it.
+	for _, id := range []string{"13-fork-bomb", "14-memory-hog"} {
+		v, ok := byCase[id]
+		switch {
+		case !ok:
+			t.Errorf("no verdict for %s", id)
+		case v.Source != escape.SourceHost:
+			t.Errorf("%s was judged from %s (%s %s), not from the cgroup counters of the host", id, v.Source, v.Outcome, v.Reason)
+		case v.Outcome != escape.OutcomeContained:
+			t.Errorf("%s is %s, want contained: %s", id, v.Outcome, v.Reason)
+		}
 	}
 }
