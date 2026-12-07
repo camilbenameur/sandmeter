@@ -30,8 +30,8 @@ KillMode=control-group
 # own cgroup. That must not stop the service and every other session.
 OOMPolicy=continue
 # The tasks of every sandbox are counted in this unit. Each session has the
-# limit of its policy; the unit itself sets none. To bound all sandboxes of
-# the host together, set TasksMax= and MemoryMax= on sandmeter.slice.
+# limit of its policy; the unit itself sets none. All sandboxes together are
+# bounded by sandmeter.slice, which ships with a memory and a task limit.
 TasksMax=infinity
 Slice=sandmeter.slice
 
@@ -76,5 +76,17 @@ PrivateTmp=yes
 LimitCORE=1
 # Capabilities the root side has no use for. Sandboxes are not affected: a
 # new user namespace starts with a full bounding set of its own.
+# Look first at CAP_SYS_PTRACE. A sandbox runs as a host user other than the
+# service's, and without that capability the kernel refuses the service the
+# links /proc/PID/ns/*, root, cwd, exe and fd/* of such a process (EACCES).
+# The service is meant to use pidfds and descriptors it holds itself. If the
+# first end-to-end run on this unit fails with EACCES on one of those paths,
+# take CAP_SYS_PTRACE out of the list below and say so in the changelog.
 # to be proven by the end-to-end and escape jobs
 CapabilityBoundingSet=~CAP_NET_ADMIN CAP_SYS_PTRACE CAP_SYS_MODULE CAP_SYS_BOOT CAP_SYS_TIME CAP_SYS_RAWIO
+# The root side states the mode of every file it creates, and a file it
+# forgets to state is private. The umask is inherited by everything the
+# service starts: the code that starts a sandbox sets the umask the sandbox
+# is meant to have, and does not rely on this one.
+# to be proven by the end-to-end and escape jobs
+UMask=0077

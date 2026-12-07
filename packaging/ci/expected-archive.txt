@@ -9,5 +9,6 @@
 -rwxr-xr-x root/root sandmeterd
 -rw-r--r-- root/root share/config.toml
 -rw-r--r-- root/root share/systemd/sandmeter.service
+-rw-r--r-- root/root share/systemd/sandmeter.slice
 -rw-r--r-- root/root share/systemd/sandmeter.socket
 -rw-r--r-- root/root share/sysusers.d/sandmeter.conf

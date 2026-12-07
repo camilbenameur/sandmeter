@@ -1,0 +1,25 @@
+# The slice of the sandmeter service and, below it, every sandbox.
+#
+# Each session has the limits of its policy and the budgets of the operator
+# file are per user. Their sum is not bounded by either: eight sessions of
+# 512 MiB and 256 tasks each, for every member of the group, can add up to
+# more than the host has. This slice bounds all sandboxes together. The
+# values are a backstop, not a tuning: they keep the host itself usable when
+# the sum is reached. An operator who wants other values writes a drop-in,
+# "systemctl edit sandmeter.slice", which survives an upgrade.
+
+[Unit]
+Description=sandmeter service and sandboxes, all sessions together
+
+[Slice]
+# Above this share of the memory of the host the kernel reclaims from the
+# sandboxes first and slows them down. It kills nothing: a sandbox over its
+# own limit is killed inside its own cgroup, and that does not stop the
+# service.
+# to be proven by the end-to-end and escape jobs
+MemoryHigh=75%
+# The tasks of every sandbox together, as a share of what the kernel allows.
+# A fork bomb in one sandbox is stopped by its own limit first; this is for
+# many sandboxes at once.
+# to be proven by the end-to-end and escape jobs
+TasksMax=75%

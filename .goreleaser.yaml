@@ -97,6 +97,10 @@ archives:
         dst: share/systemd
         strip_parent: true
         info: *owned
+      - src: packaging/sandmeter.slice
+        dst: share/systemd
+        strip_parent: true
+        info: *owned
       - src: packaging/sysusers.d/sandmeter.conf
         dst: share/sysusers.d
         strip_parent: true
@@ -189,6 +193,10 @@ nfpms:
         file_info: *plain
       - src: packaging/sandmeter.service
         dst: /usr/lib/systemd/system/sandmeter.service
+        file_info: *plain
+      # The limits of all sandboxes together.
+      - src: packaging/sandmeter.slice
+        dst: /usr/lib/systemd/system/sandmeter.slice
         file_info: *plain
       # Declares the group; "systemd-sysusers" creates it.
       - src: packaging/sysusers.d/sandmeter.conf

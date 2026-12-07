@@ -316,7 +316,7 @@ func TestReleaseConfiguration(t *testing.T) {
 	}
 	// What the package installs for systemd is what the tests of this
 	// package check.
-	for _, src := range []string{"packaging/sandmeter.socket", "packaging/sandmeter.service", "packaging/sysusers.d/sandmeter.conf", "packaging/config.toml"} {
+	for _, src := range []string{"packaging/sandmeter.socket", "packaging/sandmeter.service", "packaging/sandmeter.slice", "packaging/sysusers.d/sandmeter.conf", "packaging/config.toml"} {
 		if strings.Count(text, "src: "+src+"\n") != 2 {
 			t.Errorf("%s must be in the package and in the archive, once each", src)
 		}
