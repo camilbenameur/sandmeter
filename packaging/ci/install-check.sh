@@ -141,8 +141,9 @@ if [ -s "$work/taken" ]; then
 fi
 comm -13 "$work/before" "$work/after" >"$work/left"
 grep -v -E '^[[:space:]]*(#|$)' "$root/packaging/footprint.txt" >"$work/footprint"
+# An item covers itself and, for a directory, everything below it.
 while read -r item; do
-  if ! awk -v item="$item" '$1 == item { hit = 1 } END { exit !hit }' "$work/footprint"; then
+  if ! awk -v item="$item" '$1 == item || index(item, $1 "/") == 1 { hit = 1 } END { exit !hit }' "$work/footprint"; then
     fail "left on the host and not in packaging/footprint.txt: $item"
   fi
 done <"$work/left"

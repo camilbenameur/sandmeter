@@ -224,3 +224,32 @@ func TestFootprint(t *testing.T) {
 		t.Error("the footprint lists nothing, and the group outlives the package")
 	}
 }
+
+// TestFootprintListsTheStateDirectory: the service creates its state
+// directory by itself, and it holds the signing key. After the documented
+// removal it is still there, and the footprint must say so with the command
+// that removes it, or the removal page leaves a private key unmentioned.
+func TestFootprintListsTheStateDirectory(t *testing.T) {
+	u := unit(t, "sandmeter.service")
+	state := "/var/lib/" + one(t, u, "Service.StateDirectory")
+	listed := false
+	for _, line := range strings.Split(read(t, "packaging/footprint.txt"), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 2 && f[0] == state {
+			listed = true
+			if f[1] != "maybe" {
+				t.Errorf("%s is %q: it exists only once the service has run, so it is \"maybe\"", state, f[1])
+			}
+			if !strings.Contains(line, "Remove it with: rm -rf "+state) || !strings.Contains(line, "key") || !strings.Contains(line, "receipts") {
+				t.Errorf("the line for %s must say that it holds the key and the receipts, and how to remove it: %q", state, line)
+			}
+		}
+	}
+	if !listed {
+		t.Errorf("packaging/footprint.txt does not list %s, which the service creates and the package never removes", state)
+	}
+	// The install check counts what is below a listed directory as listed.
+	if text := read(t, "packaging/ci/install-check.sh"); !strings.Contains(text, `index(item, $1 "/") == 1`) {
+		t.Error("install-check.sh does not accept the files below a listed directory")
+	}
+}

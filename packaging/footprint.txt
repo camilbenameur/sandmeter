@@ -5,9 +5,11 @@
 # on any difference that is not listed here.
 #
 # One item per line: the item, "always" or "maybe", and the reason with the
-# command that removes it. An item is an absolute path, or "group:NAME".
+# command that removes it. An item is an absolute path, or "group:NAME". A
+# directory covers what is below it.
 # "always" means the check also fails if the item is not left behind: this
 # file would then be telling an administrator something false.
 
 group:sandmeter  always  Created by systemd-sysusers at installation. The package has no maintainer script, so nothing deletes a group, and deleting one that files or members may still refer to is the administrator's decision. Remove it with: groupdel sandmeter
 /run/sandmeter   maybe   The directory systemd created for the socket, empty once the socket unit is stopped. It is on a temporary filesystem and is gone at the next boot. Remove it with: rmdir /run/sandmeter
+/var/lib/sandmeter   maybe   The state directory systemd creates for the service the first time it runs. It holds the key that signs receipts and the receipts themselves, and nothing deletes it: removing the package must not destroy evidence. It stays on the disk, with a private key in it, until the administrator removes it, after copying the receipts that are still wanted. Remove it with: rm -rf /var/lib/sandmeter

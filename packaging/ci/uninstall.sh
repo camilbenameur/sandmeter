@@ -10,6 +10,12 @@
 # left on the host afterwards, and how to remove that too, is listed in
 # packaging/footprint.txt. The script changes the host: it refuses to run
 # unless CI=true.
+#
+# Not done here, on purpose: /var/lib/sandmeter. Once the service has run it
+# holds the key that signs receipts and the receipts, and the package never
+# deletes them. An administrator who wants them gone copies out the receipts
+# first and then removes the directory (the command is in the footprint).
+# The installation page says so after the four commands below.
 set -euo pipefail
 
 if [ "${CI:-}" != "true" ]; then
