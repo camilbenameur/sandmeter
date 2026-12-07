@@ -66,10 +66,12 @@ func TestScriptsPassTheProbeWhatTheirLegsNeed(t *testing.T) {
 			continue
 		}
 		t.Run(c.ID, func(t *testing.T) {
+			// Written before t.Parallel: see writeScript.
+			dir := writeScript(t, c)
 			t.Parallel()
 			log := filepath.Join(t.TempDir(), "calls")
 			// "worked" ends every search at its first try.
-			if _, stderr, status := runScript(t, c, "FAKE_ANSWER=worked", "FAKE_LOG="+log, "FAKE_CHECKS=x"); status != 0 {
+			if _, stderr, status := runScriptAt(t, []string{"sh"}, dir, c, "FAKE_ANSWER=worked", "FAKE_LOG="+log, "FAKE_CHECKS=x"); status != 0 {
 				t.Fatalf("status %d: %s", status, stderr)
 			}
 			data, err := os.ReadFile(log)

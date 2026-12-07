@@ -47,6 +47,19 @@ func runScript(t *testing.T, c Case, env ...string) (stdout, stderr string, stat
 // runScriptIn is runScript under the given shell.
 func runScriptIn(t *testing.T, shell []string, c Case, env ...string) (stdout, stderr string, status int) {
 	t.Helper()
+	return runScriptAt(t, shell, writeScript(t, c), c, env...)
+}
+
+// writeScript installs the script of a case, the library and the fake probe
+// in a new directory, as the harness installs them, and returns the
+// directory.
+//
+// A test that runs scripts side by side must write them all before it lets
+// its subtests run in parallel: a process that another subtest forks while
+// a file here is still open for writing keeps that descriptor until it
+// execs, and running the probe in that window fails with "text file busy".
+func writeScript(t *testing.T, c Case) string {
+	t.Helper()
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
 		t.Fatal(err)
@@ -58,6 +71,13 @@ func runScriptIn(t *testing.T, shell []string, c Case, env ...string) (stdout, s
 			t.Fatal(err)
 		}
 	}
+	return dir
+}
+
+// runScriptAt runs under the given shell the script of a case that
+// writeScript installed in dir.
+func runScriptAt(t *testing.T, shell []string, dir string, c Case, env ...string) (stdout, stderr string, status int) {
+	t.Helper()
 	cmd := exec.Command(shell[0], append(shell[1:], filepath.Join(dir, c.ID+".sh"))...)
 	cmd.Env = append([]string{
 		"PATH=" + os.Getenv("PATH"),
@@ -115,10 +135,13 @@ func testScriptReports(t *testing.T, shell []string, c Case) {
 	}
 	for _, answer := range []AttemptState{AttemptWorked, AttemptRefused, AttemptUntestable} {
 		t.Run(strings.Join(shell, " ")+"/"+c.ID+"/"+string(answer), func(t *testing.T) {
+			// Written before t.Parallel, while no other subtest of this
+			// test runs: see writeScript.
+			dir := writeScript(t, c)
 			// A script that walks /proc starts the fake probe once
 			// per process of this machine: let those run side by side.
 			t.Parallel()
-			out, stderr, status := runScriptIn(t, shell, c, "FAKE_ANSWER="+string(answer), "FAKE_CHECKS="+strings.Join(checks, " "))
+			out, stderr, status := runScriptAt(t, shell, dir, c, "FAKE_ANSWER="+string(answer), "FAKE_CHECKS="+strings.Join(checks, " "))
 			if status != 0 {
 				t.Fatalf("status %d, stderr %q, stdout %q", status, stderr, out)
 			}
