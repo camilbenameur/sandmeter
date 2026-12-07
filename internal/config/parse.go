@@ -96,13 +96,14 @@ func parse(data []byte) (Config, Problems) {
 
 	ids := top.sub("ids")
 	if base, ok := ids.integer("base"); ok {
-		// Invariant: every id of the installation, the two service ids
-		// included, is a valid id that no account of a default system has:
-		// above the 16-bit range, and under 2^32-1, which the kernel keeps
-		// for "no id".
-		const most = int64(1<<32-1) - layout.ReservedIDs
-		if base < layout.IDCount || base > most {
-			r.bad("ids.base", fmt.Sprintf("%d is not between %d and %d: the %d ids from the base must lie above the ids of the host's accounts and under 4294967295", base, layout.IDCount, most, layout.ReservedIDs))
+		// Invariant: the one check of a base is layout.ServiceIDs: every id of
+		// the installation, the two service ids included, is a valid id that
+		// no account of a default system has. Here a value only has to fit the
+		// 32 bits that check takes.
+		if base < 0 || base > 1<<32-1 {
+			r.bad("ids.base", fmt.Sprintf("%d is not between 0 and 4294967295: an id base is a 32-bit number", base))
+		} else if _, _, err := layout.ServiceIDs(uint32(base)); err != nil {
+			r.bad("ids.base", err.Error())
 		} else {
 			c.IDBase = uint32(base)
 		}

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"net/netip"
 	"os"
 	"reflect"
@@ -222,6 +223,30 @@ func TestPartialCeilingIsFilledIn(t *testing.T) {
 	}
 }
 
+// The lowest and the highest base are accepted, and the ids taken from
+// the highest end at the largest id a process can have.
+func TestParseIDBaseBounds(t *testing.T) {
+	highest := layout.MaxID - (layout.ReservedIDs - 1)
+	for _, base := range []uint32{layout.IDCount, 2000000000, highest} {
+		c, err := Parse([]byte(fmt.Sprintf("[ids]\nbase = %d\n", base)))
+		if err != nil {
+			t.Errorf("base %d refused: %v", base, err)
+			continue
+		}
+		if c.IDBase != base {
+			t.Errorf("base %d read as %d", base, c.IDBase)
+		}
+		if _, egress, err := layout.ServiceIDs(c.IDBase); err != nil || egress > layout.MaxID {
+			t.Errorf("base %d: service ids %d, %v", base, egress, err)
+		}
+	}
+	for _, base := range []uint32{highest + 1, highest + 2, 1<<32 - 1, layout.IDCount - 1} {
+		if _, err := Parse([]byte(fmt.Sprintf("[ids]\nbase = %d\n", base))); err == nil || !strings.Contains(err.Error(), "ids.base") {
+			t.Errorf("base %d: %v", base, err)
+		}
+	}
+}
+
 func TestParseRefuses(t *testing.T) {
 	for _, tc := range []struct{ doc, where, detail string }{
 		{"version = 2\n", "version", "2 is not a version of the operator file this build reads: it reads 1"},
@@ -243,12 +268,14 @@ func TestParseRefuses(t *testing.T) {
 		{"[paths]\nstate = \"/var/lib/sandmeter/images/x\"\n", "paths.state", "give the state a directory of its own"},
 		{"[paths]\nstate = \"/var\"\n", "paths.state", "give the state a directory of its own"},
 
-		{"[ids]\nbase = 4294901758\n", "ids.base", "4294901758 is not between 65536 and 4294901757"},
-		{"[ids]\nbase = 4294967295\n", "ids.base", "is not between"},
-		{"[ids]\nbase = 9223372036854775807\n", "ids.base", "is not between"},
-		{"[ids]\nbase = 65535\n", "ids.base", "is not between"},
-		{"[ids]\nbase = 0\n", "ids.base", "is not between"},
-		{"[ids]\nbase = -1\n", "ids.base", "is not between"},
+		{"[ids]\nbase = 4294901758\n", "ids.base", "id base 4294901758: the 65538 ids taken from a base"},
+		{"[ids]\nbase = 4294901758\n", "ids.base", "the base is 4294901757 at most"},
+		{"[ids]\nbase = 4294967295\n", "ids.base", "the base is 4294901757 at most"},
+		{"[ids]\nbase = 4294967296\n", "ids.base", "is not between 0 and 4294967295"},
+		{"[ids]\nbase = 9223372036854775807\n", "ids.base", "is not between 0 and 4294967295"},
+		{"[ids]\nbase = 65535\n", "ids.base", "id base 65535: ids of a sandbox would be ids of the host's own accounts"},
+		{"[ids]\nbase = 0\n", "ids.base", "ids of a sandbox would be ids of the host's own accounts"},
+		{"[ids]\nbase = -1\n", "ids.base", "is not between 0 and 4294967295"},
 		{"[ids]\nbase = 1e9\n", "ids.base", "must be a whole number, not a float"},
 		{"[ids]\nbase = \"1879048192\"\n", "ids.base", "must be a whole number, not a string"},
 
