@@ -60,6 +60,19 @@ if [ -s "$work/before" ]; then
 fi
 
 # --- install ---------------------------------------------------------------
+# The hosted runner images leave some system directories writable by
+# everybody (/usr/share and /usr/share/doc are mode 777 there), and dpkg
+# keeps the mode of a directory that exists already. The package does not
+# own these directories and the check below holds them to the mode of an
+# ordinary host, so on this throwaway machine the shared directories the
+# package installs into get that mode first.
+while read -r mode _ path; do
+  path=${path%/}
+  case $mode in d*) ;; *) continue ;; esac
+  if [ -d "$path" ] && [ ! -L "$path" ] && [ -n "$(find "$path" -maxdepth 0 -perm /022)" ]; then
+    sudo chmod go-w "$path"
+  fi
+done < <(grep -v -E '^[[:space:]]*(#|$)' "$here/expected-files.txt")
 "$here/install.sh" "$dist"
 
 # --- what the installation put on the host ---------------------------------

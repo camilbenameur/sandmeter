@@ -420,6 +420,13 @@ ib() { CI=true "$here/install-bin.sh" "$@"; }
 mkdir -p "$work/built"
 printf '#!/bin/sh\nexit 0\n' > "$work/built/sandmeter"
 chmod +x "$work/built/sandmeter"
+if [ "${GITHUB_ACTIONS:-}" = true ] && sudo -n true 2> /dev/null; then
+  # The hosted runner images leave /opt writable by everybody, which
+  # install-bin.sh rightly refuses (setup-host.sh closes it for the root
+  # jobs). The runner is thrown away after the job, so /opt gets the mode it
+  # has on an ordinary host before the tests that install under it.
+  sudo chmod go-w /opt
+fi
 expect "install-bin: refuses to run outside CI" 1 "refusing to run outside CI" env -u CI "$here/install-bin.sh" "$work/built" /opt/sandmeter-ci/bin
 expect "install-bin: usage" 2 "usage" ib a b c
 expect "install-bin: a relative destination" 1 "is not an absolute path" ib "$work/built" relative/bin

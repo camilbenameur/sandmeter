@@ -18,6 +18,14 @@ repo=$(cd "$here/../.." && pwd)
 # overlay yet, the module is not in it.
 sudo modprobe overlay
 
+# The hosted runner images leave /opt and /usr/local/bin writable by
+# everybody (mode 777), and both the product and install-bin.sh rightly
+# refuse a program that root runs from a directory another user could
+# change. This machine is thrown away after the job, so these directories
+# get the permissions they have on an ordinary host, instead of the programs
+# going elsewhere: the tests then exercise the default paths.
+sudo chmod go-w /opt /usr/local /usr/local/bin
+
 # The routed network mode forwards packets from a veth pair to the uplink
 # and filters them with nftables. All of this goes away with the mode.
 if [ -d "$repo/internal/netpolicy" ]; then
