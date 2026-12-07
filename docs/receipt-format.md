@@ -519,6 +519,11 @@ budget was not entered), `hash-budget` (the bytes hashed reached their budget; l
 content hash), `scan` (the number of directory entries read reached its bound: the walk stopped), `cancelled`
 (the walk ran out of time).
 
+With status `truncated` the entries are an arbitrary subset of the changes, not a prefix of the sorted order: the
+walk lists the first entries it meets, and the kernel hands out the names of a directory in an order of its own. Two
+walks of nearly the same tree may list different subsets. The counts are the only complete figure. Across truncated
+walks, `since_seq` therefore means "since the last listing of the path", not "since the last change to it".
+
 Entries are sorted: first the names that are valid UTF-8 (`path_escaped` false), in the order of the bytes of
 `path`; then the names that are not, in the order of the bytes of their quoted form. A verifier refuses a list
 that is not in strictly ascending order, which is also what guarantees that no name appears twice.
