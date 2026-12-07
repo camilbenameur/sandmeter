@@ -9,12 +9,15 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/camilbenameur/sandmeter/internal/testhost"
 )
 
 func TestDiffUpperWhiteout(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to create a character device")
 	}
+	testhost.AssertClean(t)
 	lower, upper := t.TempDir(), t.TempDir()
 	write(t, lower, "gone", "x")
 	// An overlayfs whiteout is a character device with device number 0:0.
@@ -35,6 +38,7 @@ func TestDiffUpperOpaque(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to set a trusted.* xattr")
 	}
+	testhost.AssertClean(t)
 	lower, upper := t.TempDir(), t.TempDir()
 	write(t, lower, "dir/old", "x")
 	write(t, upper, "dir/new", "y")
