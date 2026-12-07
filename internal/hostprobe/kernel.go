@@ -303,6 +303,9 @@ func (p *probe) checkProxyListener(r Report) Check {
 	if !ok || !tested(v) {
 		return set(Unknown, "", "untested kernel: a listener on a sandbox's loopback was served from outside it on %s in continuous integration, and was not tried on %s", testedList(), printable(r.Kernel))
 	}
-	egress := uint64(p.opts.IDBase) + layout.EgressIDOffset
+	_, egress, err := layout.ServiceIDs(p.opts.IDBase)
+	if err != nil {
+		return set(Unknown, "", "the id base cannot hold the service ids: %v", err)
+	}
 	return set(Yes, "", "concluded from continuous integration, not tried on this host: a listener on a sandbox's loopback was served from outside it on kernel %s (the kernel fact egress-listener); the proxy runs as uid %d, which is free", v, egress)
 }

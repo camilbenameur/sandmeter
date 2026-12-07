@@ -181,7 +181,7 @@ func TestNoMountBelowAPathOthersCanChange(t *testing.T) {
 		}, false, "the path of the state directory could not be examined"},
 		{"a parent that others can write, but the trials are forced", func(f *fake, o *Options) {
 			f.stats["/var/lib"] = FileStat{Mode: fs.ModeDir | 0o777}
-			o.Trials = trialsForced
+			o.Mounts = mountsForced
 		}, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -110,13 +110,13 @@ const needsService = "needs the root service"
 // Every other caller gets Unknown, and the functions that mount or start a
 // child are not called at all.
 func (p *probe) mayTry() (ok bool, reason string) {
-	if p.opts.Trials == TrialsNever {
+	if p.opts.Mounts == MountsNever {
 		return false, "not tried: this run was told to create nothing"
 	}
 	if uid := p.host.Geteuid(); uid != 0 {
 		return false, needsService + ": the probe ran as uid " + strconv.Itoa(uid)
 	}
-	if p.opts.Trials == trialsForced {
+	if p.opts.Mounts == mountsForced {
 		return true, ""
 	}
 	own, err := p.host.Readlink("/proc/self/ns/mnt")
@@ -170,7 +170,7 @@ func (p *probe) mayMount() (ok bool, reason string) {
 	if ok, reason := p.mayTry(); !ok {
 		return false, reason
 	}
-	if p.opts.Trials == trialsForced {
+	if p.opts.Mounts == mountsForced {
 		return true, ""
 	}
 	// The mount table names real paths: a link in the way, such as

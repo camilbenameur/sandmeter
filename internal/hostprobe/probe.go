@@ -40,35 +40,35 @@ const drainTimeout = time.Second
 // only reads.
 //
 // It is a value with no field a caller can set: the only ones outside this
-// package are TrialsAuto, which the zero value is, and TrialsNever. The rule
+// package are MountsAuto, which the zero value is, and MountsNever. The rule
 // that the probe never changes the mount table of a host has no switch that
 // a caller could reach, whether it comes from a flag, the operator file or a
 // later code path. The root tests of this package, which run on a machine
 // that is thrown away, have a third value of their own.
-type Trials struct{ mode trialMode }
+type MountPolicy struct{ mode mountMode }
 
-type trialMode uint8
+type mountMode uint8
 
 const (
-	modeAuto trialMode = iota
-	modeForced
-	modeNever
+	mountsModeAuto mountMode = iota
+	mountsModeForced
+	mountsModeNever
 )
 
 var (
-	// TrialsAuto runs them only where they cannot reach the host: the
+	// MountsAuto runs them only where they cannot reach the host: the
 	// process is root and its mount namespace is not the one of process 1
 	// (or it says it made one, see Options.PrivateMountNamespace). That is
 	// the worker of the root service. Anywhere else the three checks answer
 	// Unknown and nothing is created.
-	TrialsAuto = Trials{modeAuto}
-	// TrialsNever runs none of them.
-	TrialsNever = Trials{modeNever}
+	MountsAuto = MountPolicy{mountsModeAuto}
+	// MountsNever runs none of them.
+	MountsNever = MountPolicy{mountsModeNever}
 
-	// trialsForced runs them as soon as the process is root, in whatever
+	// mountsForced runs them as soon as the process is root, in whatever
 	// mount namespace it is: the mounts appear in the host's mount table for
 	// the time of the check. It is for the root tests of this package.
-	trialsForced = Trials{modeForced}
+	mountsForced = MountPolicy{mountsModeForced}
 )
 
 // Options is what one run of the probe is told about the installation. The
@@ -103,9 +103,9 @@ type Options struct {
 	// was given no floor says so instead of passing.
 	MinFreeBytes  int64
 	MinFreeInodes int64
-	// Trials says whether the checks that create something may run. The
-	// zero value is TrialsAuto.
-	Trials Trials
+	// Mounts says whether the checks that create something may run. The
+	// zero value is MountsAuto.
+	Mounts MountPolicy
 	// PrivateMountNamespace says that the caller entered a mount namespace
 	// of its own and made every mount in it a slave, so that what it mounts
 	// is seen by nobody else. The worker of the root service sets it after it
@@ -126,7 +126,7 @@ type Options struct {
 	// child wrote to its standard output. It has no real answer of its own:
 	// only a program that has a way into itself can give one, and a run
 	// without it reports the check userns.limit as Unknown, which keeps the
-	// native backend from starting. It is called only where Trials allows
+	// native backend from starting. It is called only where Mounts allows
 	// the trials and the process is where they belong (see
 	// Options.PrivateMountNamespace), and it is the only function a caller
 	// supplies: the machine the other checks look at is the real one.
@@ -200,7 +200,7 @@ func (p *probe) enabled(backend string) bool { return slices.Contains(p.opts.Bac
 // ctx ends the run early: the checks that were not done are Unknown.
 //
 // Run reads the machine and changes nothing on it, with the exception that
-// Trials describes. It keeps no state: two runs know nothing of each other.
+// Mounts describes. It keeps no state: two runs know nothing of each other.
 func Run(ctx context.Context, o Options) Report {
 	p := newProbe(o)
 	report := Blank()

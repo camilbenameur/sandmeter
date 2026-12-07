@@ -25,7 +25,7 @@ import (
 // rootInstallation prepares what the service has when it probes: a home in
 // a directory of the test, with its state store marked, and a cgroup of its
 // own under the root group. It returns the options of a probe of that
-// installation. Trials are forced: the test process lives in the mount
+// installation. Mounts are forced: the test process lives in the mount
 // namespace of the runner.
 func rootInstallation(t *testing.T) (o Options, state string) {
 	t.Helper()
@@ -55,7 +55,7 @@ func rootInstallation(t *testing.T) (o Options, state string) {
 		CgroupParent:  group,
 		MinFreeBytes:  64 << 20,
 		MinFreeInodes: 1000,
-		Trials:        trialsForced,
+		Mounts:        mountsForced,
 		UsernsTrial:   reexec,
 	}, state
 }
@@ -162,7 +162,7 @@ func TestProbeOnARealHost(t *testing.T) {
 func TestProbeMountsNothingOnTheHost(t *testing.T) {
 	testhost.Require(t, testhost.Root, testhost.Cgroup2, testhost.Overlay)
 	o, state := rootInstallation(t)
-	o.Trials = TrialsAuto
+	o.Mounts = MountsAuto
 	scope := testhost.Scope{StateRoots: []string{state}}
 	testhost.AssertClean(t, scope)
 
@@ -269,7 +269,7 @@ func TestMountTrialsNeedAMarkedStore(t *testing.T) {
 	r := Run(context.Background(), Options{
 		Home: filepath.Dir(state), State: state,
 		MinFreeBytes: 1, MinFreeInodes: 1,
-		Trials: trialsForced,
+		Mounts: mountsForced,
 	})
 	for _, id := range []CheckID{CheckOverlay, CheckTmpfsUpper} {
 		if c := r.Lookup(id); c.Outcome != Unknown || !strings.Contains(c.Detail, "not set up yet") {

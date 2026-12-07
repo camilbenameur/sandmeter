@@ -230,24 +230,24 @@ func TestRunOnThisHost(t *testing.T) {
 	}
 }
 
-// TestNothingOutsideCanForceTheTrials: the rule that the probe never changes
+// TestNothingOutsideCanForceTheMounts: the rule that the probe never changes
 // the mount table of a host has no switch a caller can reach. The type of
-// Options.Trials is a struct with no exported field, so a caller can build
-// only TrialsAuto (the zero value) and TrialsNever; and the exported fields
+// Options.Mounts is a MountPolicy, a struct with no exported field, so a caller can build
+// only MountsAuto (the zero value) and MountsNever; and the exported fields
 // of Options are the plain values and the one trial runner, none of them a
 // seam that answers who the process is or what the mount table says.
-func TestNothingOutsideCanForceTheTrials(t *testing.T) {
-	tt := reflect.TypeOf(Trials{})
+func TestNothingOutsideCanForceTheMounts(t *testing.T) {
+	tt := reflect.TypeOf(MountPolicy{})
 	if tt.Kind() != reflect.Struct {
-		t.Fatalf("Trials is a %s: a caller could convert a number into it", tt.Kind())
+		t.Fatalf("MountPolicy is a %s: a caller could convert a number into it", tt.Kind())
 	}
 	for i := range tt.NumField() {
 		if tt.Field(i).IsExported() {
-			t.Errorf("Trials has the exported field %s", tt.Field(i).Name)
+			t.Errorf("MountPolicy has the exported field %s", tt.Field(i).Name)
 		}
 	}
-	if (Trials{}) != TrialsAuto || TrialsAuto == TrialsNever || TrialsAuto == trialsForced || TrialsNever == trialsForced {
-		t.Error("the zero Trials is not TrialsAuto, or two modes are the same value")
+	if (MountPolicy{}) != MountsAuto || MountsAuto == MountsNever || MountsAuto == mountsForced || MountsNever == mountsForced {
+		t.Error("the zero MountPolicy is not MountsAuto, or two modes are the same value")
 	}
 
 	var exported []string
@@ -258,7 +258,7 @@ func TestNothingOutsideCanForceTheTrials(t *testing.T) {
 		}
 	}
 	wantFields := []string{"Home", "State", "IDBase", "CgroupParent", "Backends", "RunscPath", "RunscMinimum",
-		"MinFreeBytes", "MinFreeInodes", "Trials", "PrivateMountNamespace", "UsernsTrial"}
+		"MinFreeBytes", "MinFreeInodes", "Mounts", "PrivateMountNamespace", "UsernsTrial"}
 	if !slices.Equal(exported, wantFields) {
 		t.Errorf("the exported fields of Options are %v, want %v: a new one must be a plain value, never a function that answers for the machine", exported, wantFields)
 	}
