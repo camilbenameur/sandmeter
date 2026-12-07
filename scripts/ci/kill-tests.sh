@@ -45,6 +45,15 @@ for name in sandmeter sandmeterd hoststate; do
   [ -x "$bin/$name" ] || { echo "kill-tests.sh: $bin/$name is not built" >&2; exit 127; }
 done
 
+# A shell that was started with SIGHUP ignored (under nohup) passes that on
+# to every command it starts, and a signal that is ignored on entry cannot be
+# made live again: the SIGHUP case would test nothing.
+ignored=$(awk '/^SigIgn:/ { print $2 }' /proc/$$/status)
+if [ $((0x${ignored:-0} & 1)) -ne 0 ]; then
+  echo "::error::kill tests: SIGHUP is ignored in this shell (started under nohup?): the commands it starts would ignore it too, and the SIGHUP case would test nothing"
+  exit 1
+fi
+
 seconds=${KILL_TESTS_SECONDS:-30}
 grace=${KILL_TESTS_GRACE:-20}
 

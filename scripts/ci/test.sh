@@ -509,11 +509,19 @@ case "$1" in
 esac
 EOF
 chmod +x "$kt"/path/sudo "$kt"/bin/*
+# The cases below start commands that must die of SIGHUP. Where this test
+# run itself ignores SIGHUP (it was started under nohup), they cannot.
+hup_ignored=$(( 0x$(awk '/^SigIgn:/ { print $2 }' /proc/$$/status) & 1 ))
+expect "kill-tests: a shell that ignores SIGHUP is refused" 1 "SIGHUP is ignored in this shell" \
+  bash -c 'trap "" HUP; exec env CI=true "$@"' bash "$here/kill-tests.sh" "$kt/bin"
 killtests() {
   : > "$kt/log"
   rm -f "$kt/log.sleeps"
   env CI=true KILL_TESTS_SECONDS="7.$RANDOM" KILL_TESTS_GRACE=4 FAKE_LOG="$kt/log" PATH="$kt/path:$PATH" "$@" "$here/kill-tests.sh" "$kt/bin"
 }
+if [ "$hup_ignored" -ne 0 ]; then
+  echo "skip  kill-tests against stand-in commands: this run ignores SIGHUP (started under nohup?)"
+else
 expect "kill-tests: against commands that behave" 0 "two commands at once: the host is clean" killtests
 snaps=$(grep -c 'hoststate snapshot' "$kt/log")
 named=$(grep -c "hoststate snapshot -binary $kt/bin/sandmeter -binary $kt/bin/sandmeterd -binary /usr/bin/sandmeter -binary /usr/bin/sandmeterd" "$kt/log")
@@ -531,6 +539,7 @@ expect "kill-tests: a host that is not as it was" 1 "the host is not as it was b
 expect "kill-tests: a client that ignores SIGHUP" 1 "the client was still there 4 s after SIGHUP" killtests FAKE_IGNORE_HUP=1
 expect "kill-tests: a client that ends by itself instead of by SIGHUP" 1 "it did not end by the signal" killtests FAKE_EXIT_ON_HUP=1
 expect "kill-tests: a command that never ran does not make a clean host" 1 "the command did not run: head received" killtests FAKE_NO_WORKLOAD=1
+fi
 expect "quickstart: refuses to run outside CI" 1 "refusing to run outside CI" env -u CI "$here/quickstart.sh"
 # The release the script installs has its checksum committed, for both
 # architectures the jobs run on.
