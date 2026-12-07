@@ -307,3 +307,36 @@ func TestSnapshotsAndLayersGoThroughTheTree(t *testing.T) {
 		t.Errorf("Restore: %v", err)
 	}
 }
+
+// A policy that sets a task limit is refused by the policy check, with the
+// backend's reason, before anything runs; a policy that leaves it out runs
+// without the limit, and the record says so.
+func TestAPolicyWithATaskLimitIsRefusedByTheCheck(t *testing.T) {
+	r := newRig(t, scriptBodies{})
+	caps := r.build(Config{}).Capabilities(sandboxtest.PassingReport())
+
+	p := policy.Default()
+	p.Limits.PIDs = policy.Num(100)
+	_, _, violations := policy.Resolve(p, policy.BuiltinCeiling(), caps)
+	var found bool
+	for _, v := range violations {
+		if v.Key == policy.KeyLimitPIDs && strings.Contains(v.Reason, "counts the runtime's threads") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("violations %v: want limits.pids refused with the backend's reason", violations)
+	}
+
+	n, unapplied, violations := policy.Resolve(policy.Policy{Version: policy.Version2}, policy.BuiltinCeiling(), caps)
+	if len(violations) != 0 || n.Limits.PIDs != nil {
+		t.Fatalf("a policy that names no task limit: %v, pids %v", violations, n.Limits.PIDs)
+	}
+	var dropped bool
+	for _, u := range unapplied {
+		dropped = dropped || u.Key == policy.KeyLimitPIDs
+	}
+	if !dropped {
+		t.Errorf("unapplied %v: the default task limit is dropped visibly", unapplied)
+	}
+}
