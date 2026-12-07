@@ -28,7 +28,7 @@ func sensitiveSample(r Rule) string {
 }
 
 func TestGateTable(t *testing.T) {
-	paths := []string{".git/hooks/pre-commit", ".GIT/config", "x/y/.git", ".hg/hgrc", ".svn/entries", "a/.Git/b/c", "git~1/config", ".g​it/config", ".../x", ".git ./x", ".git::$DATA/x"}
+	paths := []string{".git/hooks/pre-commit", ".GIT/config", "x/y/.git", ".hg/hgrc", ".svn/entries", "a/.Git/b/c", "git~1/config", ".g\u200bit/config", ".../x", ".git ./x", ".git::$DATA/x"}
 	for _, r := range Rules {
 		if r.Tier == TierRefused && r.Match != MatchForm {
 			paths = append(paths, sensitiveSample(r))
