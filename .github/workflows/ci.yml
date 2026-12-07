@@ -163,7 +163,9 @@ jobs:
       # The runner is promised to have everything a root test can ask for:
       # a test that would skip here fails instead.
       SANDMETER_REQUIRE: all
-      SANDMETER_BIN: ${{ github.workspace }}/bin
+      # Where install-bin.sh puts the commands: a directory that only root
+      # can change, which is what the product demands of a program it runs.
+      SANDMETER_BIN: /opt/sandmeter-ci/bin
       RUNNER_LABEL: ${{ matrix.runner }}
       PACKAGE: ${{ matrix.package }}
     steps:
@@ -189,6 +191,8 @@ jobs:
           scripts/probe/host.sh --json out/host.json
       - name: Build the commands
         run: scripts/ci/build.sh bin
+      - name: Install the commands where only root can change them
+        run: sudo -E scripts/ci/install-bin.sh bin "$SANDMETER_BIN"
       - name: Root tests
         run: |
           # The mark of a machine that may have host-wide settings changed

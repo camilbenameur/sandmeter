@@ -410,6 +410,45 @@ expect "check-repo: no pending line excuses a script" 1 "plain.sh" check_repo "$
 
 expect "check-repo: the list of pending gates must be readable" 2 "cannot read" env PENDING_FILE="$work/no-list" "$here/check-repo.sh" "$t"
 expect "check-repo: the repository itself" 0 "holds its rules" "$here/check-repo.sh"
+# --------------------------------------------------------- install-bin.sh
+#
+# The refusals need no root: the path is judged before anything is created.
+# The installation itself runs only on a CI runner, where sudo is free and
+# the machine is thrown away.
+
+ib() { CI=true "$here/install-bin.sh" "$@"; }
+mkdir -p "$work/built"
+printf '#!/bin/sh\nexit 0\n' > "$work/built/sandmeter"
+chmod +x "$work/built/sandmeter"
+expect "install-bin: refuses to run outside CI" 1 "refusing to run outside CI" env -u CI "$here/install-bin.sh" "$work/built" /opt/sandmeter-ci/bin
+expect "install-bin: usage" 2 "usage" ib a b c
+expect "install-bin: a relative destination" 1 "is not an absolute path" ib "$work/built" relative/bin
+expect "install-bin: a destination with a dot-dot" 1 "not in its plain form" ib "$work/built" /opt/x/../bin
+expect "install-bin: a destination with a trailing slash" 1 "not in its plain form" ib "$work/built" /opt/x/bin/
+expect "install-bin: a destination with an empty component" 1 "not in its plain form" ib "$work/built" /opt//bin
+expect "install-bin: a destination under a directory open to everyone" 1 "/tmp has mode" ib "$work/built" /tmp/sandmeter-ci-selftest/bin
+expect "install-bin: the refusal says what to use" 1 "such as /opt/sandmeter-ci/bin" ib "$work/built" /tmp/sandmeter-ci-selftest/bin
+if [ "$(id -u)" -ne 0 ]; then
+  expect "install-bin: a destination in a directory of the calling user" 1 "$work is owned by uid $(id -u), not by root" ib "$work/built" "$work/dest/bin"
+  expect "install-bin: refuses a caller who is not root" 1 "must run as root" ib "$work/built" /opt/sandmeter-ci-selftest/bin
+fi
+ln -s /opt "$work/linkdir"
+expect "install-bin: a symbolic link on the path" 1 "$work/linkdir is a symbolic link" ib "$work/built" "$work/linkdir/bin"
+if [ "${GITHUB_ACTIONS:-}" = true ] && sudo -n true 2> /dev/null; then
+  sudo rm -rf /opt/sandmeter-ci-selftest /opt/sandmeter-ci-selftest-open
+  sibin() { sudo -E env CI=true "$here/install-bin.sh" "$@"; }
+  expect "install-bin: installs what was built" 0 "1 command(s) installed" sibin "$work/built" /opt/sandmeter-ci-selftest/bin
+  expect "install-bin: the file belongs to root with mode 0755" 0 "0:0 755 regular file" stat -c '%u:%g %a %F' /opt/sandmeter-ci-selftest/bin/sandmeter
+  expect "install-bin: the directory belongs to root and is closed" 0 "0:0 755" stat -c '%u:%g %a' /opt/sandmeter-ci-selftest/bin
+  expect "install-bin: a second installation replaces the file" 0 "1 command(s) installed" sibin "$work/built" /opt/sandmeter-ci-selftest/bin
+  sudo mkdir -p /opt/sandmeter-ci-selftest-open
+  sudo chmod 775 /opt/sandmeter-ci-selftest-open
+  expect "install-bin: a directory open to its group is refused" 1 "writable by group or others" sibin "$work/built" /opt/sandmeter-ci-selftest-open/bin
+  expect "install-bin: nothing was created in it" 1 "" test -e /opt/sandmeter-ci-selftest-open/bin
+  mkdir -p "$work/nothing"
+  expect "install-bin: nothing built is an error" 1 "no built command" sibin "$work/nothing" /opt/sandmeter-ci-selftest/bin2
+  sudo rm -rf /opt/sandmeter-ci-selftest /opt/sandmeter-ci-selftest-open
+fi
 
 # ----------------------------------------------------------- tested-on.sh
 
@@ -644,6 +683,8 @@ done
 expect "workflow: the unit tests run on arm64 too" 0 "runner: [ubuntu-24.04, ubuntu-24.04-arm]" job unit
 expect "workflow: the root jobs require every prerequisite" 0 "SANDMETER_REQUIRE: all" job root
 expect "workflow: the root jobs run through roottest.sh" 0 "scripts/ci/roottest.sh" job root
+expect "workflow: the root jobs install the commands where only root can change them" 0 'sudo -E scripts/ci/install-bin.sh bin "$SANDMETER_BIN"' job root
+expect "workflow: the root jobs name the installed directory for the tests" 0 "SANDMETER_BIN: /opt/sandmeter-ci/bin" job root
 expect "workflow: the root jobs install the shells the escape tests demand" 0 "apt-get install -y -qq dash busybox-static" job root
 expect "workflow: the root packages come from the tree" 0 "fromJSON(needs.root-plan.outputs.packages)" job root
 expect "workflow: the unit job requires the corpus" 0 "SANDMETER_REQUIRE: corpus" job unit
