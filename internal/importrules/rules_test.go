@@ -174,6 +174,7 @@ func checkContractPackagesStaySmall(t *testing.T, g map[string]pkg) {
 		"internal/sandbox":      {"policy", "internal/ids", "internal/hostprobe", "internal/layout"},
 		"internal/changeset":    {"internal/ids", "internal/layout", "internal/exit", "receipt"},
 		"internal/ctl":          {"policy", "receipt", "internal/ids", "internal/exit", "internal/hostprobe", "internal/layout"},
+		"internal/config":       {"policy", "internal/layout", "internal/ids"},
 	} {
 		p, ok := g[name]
 		if !ok {
