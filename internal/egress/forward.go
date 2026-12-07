@@ -44,6 +44,21 @@ func removeHopHeaders(h http.Header) {
 	}
 }
 
+// removeProxyHeaders deletes from h every header in the namespace the proxy
+// uses to say that it refused or failed a request (X-Sandmeter-). A client
+// tells the proxy's verdict from a destination's answer by those headers,
+// so no destination may send one through, and no client may send one on.
+func removeProxyHeaders(h http.Header) {
+	for name := range h {
+		if strings.HasPrefix(strings.ToLower(name), proxyHeaderPrefix) {
+			delete(h, name)
+		}
+	}
+}
+
+// proxyHeaderPrefix is the lower-case prefix of the proxy's own headers.
+const proxyHeaderPrefix = "x-sandmeter-"
+
 // forward serves a request for an absolute http:// URL whose destination
 // the allow list admits through entry: it sends the request to that
 // destination on a connection of its own and relays the answer.
@@ -118,6 +133,11 @@ func (p *proxy) forward(ctx context.Context, conn net.Conn, req *http.Request, d
 	// "close", the standard library has dropped it, names included, by the
 	// time the answer is here. The fixed list is removed either way.
 	removeHopHeaders(resp.Header)
+	// The answer of a destination carries nothing that reads as the proxy's
+	// own verdict: not as a header, not as a declared trailer, and not as a
+	// trailer that arrives after the body (flushingBody strips those).
+	removeProxyHeaders(resp.Header)
+	removeProxyHeaders(resp.Trailer)
 	// One request per connection: the answer says so, and its end is the
 	// end of the connection.
 	resp.Close = true
@@ -129,7 +149,7 @@ func (p *proxy) forward(ctx context.Context, conn net.Conn, req *http.Request, d
 		resp.TransferEncoding = nil
 	}
 	bw := bufio.NewWriterSize(conn, 4<<10)
-	resp.Body = &flushingBody{ReadCloser: resp.Body, w: bw}
+	resp.Body = &flushingBody{ReadCloser: resp.Body, w: bw, trailer: resp.Trailer}
 	if err := resp.Write(onlyWriter{bw}); err != nil {
 		return
 	}
@@ -182,6 +202,7 @@ func outbound(ctx context.Context, req *http.Request, dest policy.Dest) *http.Re
 	}
 	header := req.Header.Clone()
 	removeHopHeaders(header)
+	removeProxyHeaders(header)
 	header.Del("Expect")
 	if _, ok := header["User-Agent"]; !ok {
 		// An empty value keeps the transport from adding its own.
@@ -227,15 +248,22 @@ func (p *proxy) answerUpstream(conn net.Conn, withBody bool) {
 
 // flushingBody is the body of the answer being relayed. Before each read
 // from the destination, which may wait, it sends the client what is
-// buffered for it: the head, and the bytes of a stream as they come.
+// buffered for it: the head, and the bytes of a stream as they come. When
+// the body ends, the trailer of the answer is complete and is stripped of
+// the proxy's verdict headers before it is written.
 type flushingBody struct {
 	io.ReadCloser
-	w *bufio.Writer
+	w       *bufio.Writer
+	trailer http.Header
 }
 
 func (b *flushingBody) Read(p []byte) (int, error) {
 	if err := b.w.Flush(); err != nil {
 		return 0, err
 	}
-	return b.ReadCloser.Read(p)
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		removeProxyHeaders(b.trailer)
+	}
+	return n, err
 }
