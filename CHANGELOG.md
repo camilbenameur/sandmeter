@@ -28,13 +28,16 @@ the first public prototype and becomes the notes of the first release.
   `sandmeter-lab version` print the release they were built from instead
   of `dev`.
 - **`THIRD_PARTY_NOTICES`**: the modules each binary links, with the full
-  text of their licences. A dependency without a licence file, or under a
-  licence that was not reviewed, stops the build.
+  text of their licences. A dependency without a licence file, under a
+  licence that was not reviewed, or with a licence text that changed since
+  somebody read it, stops the build.
 - **`SECURITY.md`**: how to report a vulnerability in private, what counts
   as one, and what is a documented limit.
 - **A release workflow** that signs the checksum file with the workflow's
   own identity, writes an SBOM for each archive and records build
-  provenance, with a script that holds the commands to verify a download
+  provenance, after checking the files it built (static, stamped, exact
+  contents) and that the tagged commit is on `main`, with a script that
+  holds the commands to verify a download
   (`packaging/verify/verify-release.sh`). Built, not yet run: no release
   exists.
 - **`sandmeterd`**, the program that will hold everything that runs as
@@ -43,7 +46,9 @@ the first public prototype and becomes the notes of the first release.
   without a handshake with its parent and with any environment variable
   its parent did not set. The service is not built yet.
 - **Units, group and operator file** for that service: a socket unit
-  (`root:sandmeter`, mode 0660), a hardened service unit, a sysusers file
+  (`root:sandmeter`, mode 0660), a hardened service unit, a slice that
+  bounds all sandboxes together in memory and tasks (an operator changes
+  the values with a drop-in), a sysusers file
   that creates the group and nothing else, and `/etc/sandmeter/config.toml`
   with every key written out at its built-in value.
 - **Kernel facts.** A test package records, on each supported runner image,
