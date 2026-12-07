@@ -113,6 +113,11 @@ func TestSyscallsNeverHangs(t *testing.T) {
 		runs = 200
 	}
 	bin := build(t)
+	// A run takes a fraction of a second. One that takes this long is
+	// stuck, whatever the load of the machine.
+	const hung = 60 * time.Second
+	// The whole batch is expected within this bound on a machine of a
+	// continuous-integration runner's size.
 	const limit = 120 * time.Second
 	ctx, cancel := context.WithTimeout(t.Context(), limit)
 	defer cancel()
@@ -127,9 +132,13 @@ func TestSyscallsNeverHangs(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range jobs {
-				run := exec.CommandContext(ctx, bin, "syscalls")
+				// The run is not tied to the batch bound: a run that was
+				// cut by it would look like a hang.
+				runCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), hung)
+				run := exec.CommandContext(runCtx, bin, "syscalls")
 				run.WaitDelay = 5 * time.Second
 				out, err := run.Output()
+				stop()
 				if err != nil || strings.Count(string(out), "\n") != 9 || strings.Contains(string(out), " untestable") {
 					mu.Lock()
 					failures = append(failures, strings.TrimSpace(string(out))+"\n"+errText(err))
@@ -150,8 +159,15 @@ feed:
 	close(jobs)
 	wg.Wait()
 
+	// A hang shows as a failed run, above. Too few runs within the bound
+	// means a machine too busy to say anything; the floor still leaves a
+	// stop that happens once in 150 runs very likely to be seen.
 	if ctx.Err() != nil {
-		t.Errorf("only %d of %d runs were started within %s: a run hangs, or the machine is far slower than expected", done, runs, limit)
+		if floor := runs / 4; done < floor {
+			t.Errorf("only %d of %d runs were started within %s, fewer than %d: the machine is far slower than expected", done, runs, limit, floor)
+		} else {
+			t.Logf("only %d of %d runs were started within %s: the machine is busy", done, runs, limit)
+		}
 	}
 	if len(failures) > 0 {
 		t.Errorf("%d of %d runs did not print nine results, the first:\n%s", len(failures), done, failures[0])

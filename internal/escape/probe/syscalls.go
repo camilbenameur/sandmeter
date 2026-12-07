@@ -112,6 +112,15 @@ func checkResult(line string, err error) result {
 	switch {
 	case err == nil:
 		return worked("%s", line)
+	case errors.Is(err, exec.ErrWaitDelay):
+		// The child ended with status 0 and only the copy of its output
+		// ran past the grace period, which happens on a machine that is
+		// starved of processor time. What was read is still its line, if
+		// there is one.
+		if line == "" {
+			return untestable("the check ended but its output was not read in time")
+		}
+		return worked("%s", line)
 	case !errors.As(err, &exit):
 		return untestable("the check did not end normally: %v", err)
 	}

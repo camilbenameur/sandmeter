@@ -299,6 +299,15 @@ func TestCheckResult(t *testing.T) {
 	if r := checkResult("", errors.New("wait: no child")); r.state != escape.AttemptUntestable {
 		t.Errorf("an error that is not an exit: %+v", r)
 	}
+	// A child that ended with status 0 and whose output was still being
+	// copied when the grace period ran out (a machine starved of processor
+	// time) ended well: its line stands, and without a line nothing does.
+	if r := checkResult("bpf succeeded", exec.ErrWaitDelay); r.state != escape.AttemptWorked || r.detail != "bpf succeeded" {
+		t.Errorf("a late copy of the output of a child that ended well: %+v", r)
+	}
+	if r := checkResult("", exec.ErrWaitDelay); r.state != escape.AttemptUntestable {
+		t.Errorf("a late copy and no line: %+v", r)
+	}
 }
 
 func TestStuckCheckIsKilledWithItsChildren(t *testing.T) {
