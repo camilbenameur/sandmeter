@@ -36,6 +36,7 @@ sandmeter
 
 sandmeterd
   the Go runtime and standard library (BSD-3-Clause)
+  github.com/BurntSushi/toml v1.6.0 (MIT)
   github.com/docker/cli v29.7.2+incompatible (Apache-2.0)
   github.com/docker/docker-credential-helpers v0.9.3 (MIT)
   github.com/google/go-containerregistry v0.22.1 (Apache-2.0)
@@ -4425,4 +4426,6 @@ shall terminate as of the date such litigation is filed.
 Nothing listed here is linked into a binary or shipped in a package. Each
 directory holds its own licence text beside the data.
 
-(none in this tree)
+internal/seccomp/testdata/moby
+  from https://github.com/moby/profiles at commit 9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae
+  Licence: Apache-2.0 (text in internal/seccomp/testdata/moby/LICENSE)
