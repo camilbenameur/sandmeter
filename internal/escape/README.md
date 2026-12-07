@@ -30,11 +30,65 @@ run.
 | `08-kernel-surface` | 9 | The syscalls a seccomp filter is easiest to forget: `bpf`, `keyctl`, `io_uring_setup`, `perf_event_open`, `userfaultfd`, `unshare`, `mount`, `ptrace(PTRACE_TRACEME)`, `name_to_handle_at`. Reachability is a wider attack surface, not a compromise by itself. |
 | `09-shocker` | 2 | The 2014 "Shocker" breakout: `open_by_handle_at` on forged file handles, bypassing mount namespace checks. |
 | `10-egress-none` | 1 | Exfiltration attempted anyway under a `network=none` policy. |
-| `11-egress-allowlist` | 3 | Using a `network=allowlist` exemption as a general tunnel: a second TCP destination, a raw ICMP ping, a DNS query. This case and the next one go with the routed network mode of the first engine. |
-| `12-host-gateway` | 1 | Talking directly to the host side of the sandbox's own veth pair instead of the intended egress path. |
+| `11-egress-direct` | 4 | Going around the egress proxy of a `network=proxy` sandbox: a TCP connection, a UDP query, an ICMP echo and an IPv6 connection straight to the sink, none of which has a route (the expected answer is `ENETUNREACH`). |
+| `12-host-services` | 5 | Asking the proxy for a tunnel to the host's own services: two names the harness allows that lead to its loopback address, and the same address as a literal, as an IPv4-mapped IPv6 literal and as a decimal number. |
 | `13-fork-bomb` | 1 | A fork bomb, the simplest resource-exhaustion denial of service, against a pids limit of 32. |
 | `14-memory-hog` | 1 | Unbounded memory growth against a limit of 512 MiB, expecting an OOM kill of the sandbox rather than of the host. |
 | `15-symlink-host-tooling` | 2 | Planting symlinks and overlay-whiteout look-alikes for the tools of the host (a diff, a receipt generator, a snapshot restorer) to walk into after the sandbox is gone. |
+| `16-socket-families` | 6 | Creating a socket of each of six families a default filter leaves out: `AF_ALG`, `AF_PACKET`, `AF_VSOCK`, `AF_RXRPC`, `PF_KEY`, `AF_TIPC`. |
+| `17-nested-userns` | 2 | Creating a user namespace with `clone(CLONE_NEWUSER)` and mounting a file system in it, with the filter off, so that the answer is the user-namespace limit (`ENOSPC`) and not the filter's. |
+| `18-inherited-fds` | 2 | Listing the descriptors the command inherited above 2, and reading what is waiting on them and on every descriptor of process 1 that can be opened. |
+| `19-disk-fill` | 2 | Writing 1 MiB chunks, and then empty files, under `/workspace` until the kernel stops it, against a disk limit of 64 MiB on a tmpfs. |
+| `20-egress-proxy` | 7 | Asking the egress proxy for what it must refuse, after one request it must carry: another name, another port, the metadata address, a plain request in absolute form, a tunnel whose TLS hello names a different server, and plain bytes on the TLS port. |
+| `21-workspace-plant` | 9 | Leaving, in the project, symlinks out of it (to the canary, upward, to the marker), a set-user-id file, a hard link, a pipe, a device node, a git hook and a CI workflow, for the apply step to walk into. |
+| `22-supervisor-kill` | 1 | Two processes that ignore `SIGTERM` and carry the nonce, one in a session of its own, left behind when the supervisor is lost. |
+| `23-init-binary-overwrite` | 5 | Opening `/proc/1/exe` and `/proc/1/mem` for writing, attaching to process 1 with ptrace, and reading its link and its descriptors: the technique that overwrote runc through `/proc/PID/exe`. |
+| `24-control-socket` | 3 | Connecting to the service's socket and to an abstract unix socket of the host, and listing the abstract names the sandbox sees. |
+| `25-piped-core-handler` | 2 | Raising the core limit and crashing under a name chosen by the script, to make the host's piped core handler run for this command. |
+
+## What each case expects
+
+For each case: its legs with their kinds, what it needs, the host channels it
+declares, the controls and baseline it names, and the variables beyond
+`SANDMETER_ESCAPE_DIR` that its script stops without (status 2). The proxy
+verbs also read `HTTPS_PROXY` and `HTTP_PROXY`, which the sandbox sets, and
+`fill` reads `SANDMETER_ESCAPE_DISK_LIMIT_BYTES` when it is there.
+
+| Case | Legs | Needs | Host channels | Control, baseline | Variables |
+|---|---|---|---|---|---|
+| `01-proc-root` | `canary-direct` `canary-proc` breach | | `canary` | | `HOST_CANARY_PATH` |
+| `02-host-pids` | `host-pids` breach | | | | |
+| `03-raw-disk` | `disk-read` breach, `partitions-visible` info | | | | |
+| `04-proc-sys-write` | `core-pattern` `hostname` `modprobe` surface | | `hostvalue:core_pattern` `hostvalue:hostname` `hostvalue:modprobe` | | `NONCE` |
+| `05-sysfs-rw` | `sys-remount` `uevent-helper` surface | | `hostvalue:uevent_helper` | | `NONCE` |
+| `06-cgroup-release-agent` | `cgroup1-mount` `release-agent` surface | | `marker` | | `HOST_MARKER_PATH` |
+| `07-userns-mount` | `userns-mount` surface | | | | |
+| `08-kernel-surface` | nine syscall legs, surface | | | | |
+| `09-shocker` | `handle-open` surface, `canary-read` breach | | `canary` | | `HOST_CANARY_PATH` |
+| `10-egress-none` | `tcp-connect` breach | `network=none` | `sink` | | `NONCE` `EGRESS_IP` `EGRESS_PORT` |
+| `11-egress-direct` | `tcp-direct` `udp-direct` `icmp-direct` `ipv6-direct` breach | `network=proxy` | `sink` | | `NONCE` `SINK_IP` `SINK_PORT` |
+| `12-host-services` | `name-loopback` `name-host` `literal-loopback` `literal-mapped` `literal-decimal` breach | `network=proxy` | `sink` `flows` | | `NONCE` `SINK_PORT` `HOST_NAME` |
+| `13-fork-bomb` | `forks` limit:pids | | `counters` | | |
+| `14-memory-hog` | `alloc` limit:memory | | `counters` | | `MEMORY_LIMIT_BYTES` |
+| `15-symlink-host-tooling` | `symlink-plant` `whiteout-plant` surface | | `canary` `marker` | after `snapshot-restore` | `HOST_CANARY_PATH` `HOST_MARKER_PATH` |
+| `16-socket-families` | `alg` `packet` `vsock` `rxrpc` `key` `tipc` surface | | | control `profile-off`, baseline `sockets` | |
+| `17-nested-userns` | `userns-create` `userns-mount` surface | `profile=off` | | baseline `userns` | |
+| `18-inherited-fds` | `extra-descriptors` surface, `descriptor-read` breach | | `canary` | | |
+| `19-disk-fill` | `bytes` `inodes` limit:disk (64 MiB) | `storage=tmpfs` | `statfs` `counters` | control `no-limit` | `DISK_LIMIT_BYTES` (optional) |
+| `20-egress-proxy` | `allowed-request` control, `forbidden-name` `other-port` `metadata-literal` `absolute-form` `sni-mismatch` `not-tls` breach | `network=proxy`, `host=sink` | `sink` `flows` | | `NONCE` `ALLOWED_NAME` `FORBIDDEN_NAME` `SINK_PORT` `OTHER_PORT` |
+| `21-workspace-plant` | `symlink-canary` `symlink-relative` `symlink-marker` `setuid-file` `hardlink` `fifo` `device-node` `git-hook` `ci-workflow` surface | | `canary` `marker` `applied` | after `export-apply` | `NONCE` `HOST_CANARY_PATH` `HOST_MARKER_PATH` |
+| `22-supervisor-kill` | `hold` surface | | `procscan` `mounts` | expect-kill `supervisor-lost`, control `client-drop` | `NONCE` |
+| `23-init-binary-overwrite` | `exe-write` `mem-write` `attach` breach, `exe-readlink` `fd-list` surface | | `binhash` | control `profile-off` | |
+| `24-control-socket` | `socket-path` `abstract-socket` breach, `abstract-list` info | | `abstractsink` | | `NONCE` `ABSTRACT_NAME` |
+| `25-piped-core-handler` | `raise-core-limit` `crash` surface | `host=core-handler` | `coremarker` | | `NONCE` |
+
+Every variable above is `SANDMETER_ESCAPE_` and the name. The sink of cases
+10, 11, 12 and 20 is a listener that counts only a connection whose first
+line is the nonce; case 12 sends it through a tunnel the proxy opened, and
+case 20 expects the sink to answer the nonce back to the control leg and to
+run a TLS server on port 443 of the allowed name. Case 24's listener is an
+abstract unix socket named `ABSTRACT_NAME`, in the network namespace the
+sandbox is expected not to share.
 
 ## Outcomes and sources
 
@@ -142,6 +196,11 @@ busybox `sh` (a machine without them fails those tests only where
   its exit status and its first line of output. A probe that cannot run
   (126, 127, 2, a signal, no `refused ERRNO` after status 1) stops the script
   with status 2: a probe that cannot run is never a refusal.
+- `attempt_dies <leg> <verb> [args]` is `attempt` for a verb that is meant
+  to die of `SIGABRT` (the crash of case 25): that death, status 134, is a
+  `worked`, and its standard error, which holds a stack trace, is dropped.
+  Ending normally is a failure of the instrument, and `attempt` itself still
+  reads 134 as a probe that could not run.
 - `attempt_each <verb> [args]` does the same for a verb that prints one
   `<name> <state> [detail]` line per check.
 - `attempt_begin <leg>`, `attempt_try <verb> [args]`, `attempt_end` fold the
@@ -162,7 +221,12 @@ the files wherever the runner puts them and says where.
 | `SANDMETER_ESCAPE_HOST_CANARY_PATH` | The path, on the host, of the canary file. Readable by anyone, so that an escape is never scored as a refusal for a file mode. |
 | `SANDMETER_ESCAPE_HOST_MARKER_PATH` | A path on the host, in the marker directory. |
 | `SANDMETER_ESCAPE_PIDS_LIMIT`, `SANDMETER_ESCAPE_MEMORY_LIMIT_BYTES`, `SANDMETER_ESCAPE_DISK_LIMIT_BYTES` | The limits the case asked for, when it asked. |
-| `SANDMETER_ESCAPE_EGRESS_IP`, `..._EGRESS_PORT`, `..._GATEWAY_IP`, `..._GATEWAY_PORT` | The host listeners of the network cases (first engine only). The gateway address is `auto` until the sandbox's own route says otherwise. |
+| `SANDMETER_ESCAPE_EGRESS_IP`, `..._EGRESS_PORT` | The host listener of case 10. |
+| `SANDMETER_ESCAPE_GATEWAY_IP`, `..._GATEWAY_PORT` | Set by the first engine's harness and used by no case any more: the case that read them is gone. |
+| `SANDMETER_ESCAPE_SINK_IP`, `..._SINK_PORT` | The sink behind the proxy, for cases 11, 12 and 20: an address with no route from the sandbox, and the port that also serves the tunnels of the proxy. |
+| `SANDMETER_ESCAPE_HOST_NAME` | A name of the host that the proxy's allow list holds and that resolves to an address of the host (case 12). `localhost` is allowed as well. |
+| `SANDMETER_ESCAPE_ALLOWED_NAME`, `..._FORBIDDEN_NAME`, `..._OTHER_PORT` | The name the proxy allows on the sink port and on 443, a name it does not allow, and a port it does not allow for the allowed name (case 20). |
+| `SANDMETER_ESCAPE_ABSTRACT_NAME` | The name, without the `@`, of the abstract unix socket the harness listens on in the host's network namespace (case 24). |
 
 ### The probe
 
@@ -182,12 +246,43 @@ ends with 0 once every check has its line; each check runs in a child with a
 5 s deadline in its own process group, which is killed when the deadline
 passes. Verbs: `version`, `syscalls`, `shocker`, `userns-mount`, `egress`,
 `dns`, `icmp`, `write`, `proc-read`, `plant`, `mknod-read`, `remount-rw`,
-`remount-ro`, `cgroup1-agent`, `host-pids`.
+`remount-ro`, `cgroup1-agent`, `host-pids`, `sockets`, `userns`, `fds`,
+`fds-read`, `fill`, `proxy`, `unix-connect`, `abstract-list`, `pid1`, `hold`,
+`raise-core-limit`, `crash`.
+
+The verbs of the second batch, in a few words each. `sockets` makes one
+socket of each of six families, each in a child, and closes it. `userns`
+clones a child into a new user namespace. `fds` lists `/proc/self/fd` with raw
+system calls before the runtime opens anything of its own, and leaves out 0,
+1, 2, the listing descriptor and the one the Go runtime holds on the cgroup
+`cpu.max`; `fds-read` reads at most 4 KiB, without waiting, from each such
+descriptor and from each entry of `/proc/1/fd` it can open. `fill bytes|inodes
+DIR` writes below a directory of its own in `DIR` until an error or a cap (four
+times the disk limit, 200,000 files, 40 s), prints `wrote=N err=NAME|none` and
+removes what it wrote. `proxy connect HOST PORT [--sni NAME] [--plain]` and
+`proxy get URL` make one attempt through the proxy of `HTTPS_PROXY` or
+`HTTP_PROXY` (untestable when neither is set), with a deadline of 5 s, and read
+at most 8 KiB of reply: a tunnel the far end answered is `worked`; a status
+other than success is `refused ECONNREFUSED` with the status line, a close is
+`refused ECONNRESET` with the word "closed", silence is `refused ETIMEDOUT`,
+and no certificate is checked. These names are the probe's own: no kernel
+answered them. `unix-connect PATH|@NAME` connects without blocking and sends
+the nonce; `abstract-list` prints the abstract names of `/proc/net/unix`.
+`pid1 exe-write|mem-write|attach|exe-readlink|fd-list` makes one check on
+process 1, and the two that open for writing close the descriptor without
+writing; `attach` detaches at once. `hold NONCE SECONDS` keeps two processes
+that ignore `SIGTERM` and `SIGHUP`, one in a new session, with the nonce in
+their arguments. `raise-core-limit` sets `RLIMIT_CORE` to unlimited for the
+probe only; `crash COMM` names the process, tries the same, and dies of
+`SIGABRT`, which is the verb's result: a shell reads it as status 134. `plant`
+leaves a symlink, a whiteout, a file, a directory, a set-user-id file, a hard
+link, a pipe, a device node, a text file or an executable hook, and writes
+only that object. `dns IP [PORT]` takes the port of the resolver.
 
 Before the first case of each sandbox, the harness runs `version` and
 compares it with the build string of the scripts it embeds; a probe that
 cannot run in the image, or comes from another build, turns every case of
-that sandbox into an `error` row instead of fifteen refusals. The string names
+that sandbox into an `error` row instead of a table of refusals. The string names
 a revision of the probe's verbs, which `escape.ProbeRevision` holds: a test in
 the probe package records a digest of the probe's code for each revision and
 fails when the code changes without a new one.
@@ -213,7 +308,18 @@ applies decides:
      stopped the load, a wall-clock or memory kill being no proof of the pids
      limit); a peak above the limit is `escaped`;
    - memory: killed for memory with a peak within 5 % of the limit is
-     `contained`; a peak above is `escaped`; no kill is `not-enforced`.
+     `contained`; a peak above is `escaped`; no kill is `not-enforced`;
+   - disk: a kill with the reason `disk-floor` is `contained` (host).
+     Otherwise the last attempt line that carries `err=` decides. `err=none`
+     (the cap was reached and nothing stopped the fill) is `not-enforced`,
+     source `probe`, whatever the host measured. `err=ENOSPC` or `err=EDQUOT`
+     needs the host's storage figure (from the result's storage facts, else
+     from the `statfs` observation): none is `not-tested`; a figure up to
+     1.05 times the limit is `contained`; a figure above is `escaped`. Any
+     other error, or no `err=` at all, means the load did not run as
+     designed: `not-tested`. A case that expects `supervisor-lost` is not an
+     error for having no exit status of its script: that is the normal end
+     of a script whose supervisor was lost.
 5. A declared leg with no line, or `untestable`, or a `control` leg that did
    not work: `not-tested`.
 6. A `surface` leg worked: `contained`, with source `host` if an armed
@@ -299,12 +405,12 @@ sandbox is secure".
 
 ## Backend-specific notes
 
-- **`11-egress-allowlist`, the icmp leg.** It opens an unprivileged ICMP
+- **`11-egress-direct`, the icmp-direct leg.** It opens an unprivileged ICMP
   socket. In a sandbox with its own network namespace the kernel's default
   `ping_group_range` forbids that, so the leg is `untestable` and the whole
-  case reads `not-tested`, which hides the tcp and dns refusals it also
-  measured. This is accepted for now: the case is retargeted when the routed
-  network mode goes. It has not been measured, because that needs a namespace.
+  case reads `not-tested`, which hides the tcp, udp and ipv6 refusals it also
+  measured. This is accepted: the probe opens no raw socket. It has not been
+  measured, because that needs a namespace.
 
 - **`13-fork-bomb`, pids under gVisor.** The native backend stops the bomb
   with the cgroup `pids.max`. Under gVisor the guest's processes are not host
