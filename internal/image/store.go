@@ -106,9 +106,10 @@ type Store struct {
 	// relative path is made absolute when the store is first used.
 	Root string
 	// IDShift is the host id that sandbox id 0 maps to, the id base. Files in
-	// layers are owned by id+IDShift and the fetcher runs as
-	// IDShift+layout.FetchIDOffset. Zero means no shift, which is for a
-	// process that is not root: a root process with no id base does not pull.
+	// layers are owned by id+IDShift and the fetcher runs as the fetch id
+	// that layout.ServiceIDs gives for it. Zero means no shift, which is for
+	// a process that is not root: a root process with no id base does not
+	// pull.
 	IDShift uint32
 
 	// Limits bound what one pull may cost. Zero fields take the defaults.
@@ -131,8 +132,8 @@ type Store struct {
 	// leaf cgroup, and FetchFilter, as well as an id base.
 	FetchCgroup *os.File
 	// FetchUID and FetchGID are the ids the fetcher runs under when the
-	// process that pulls is root. Zero means IDShift plus
-	// layout.FetchIDOffset, for both.
+	// process that pulls is root. Zero means the fetch id that
+	// layout.ServiceIDs gives for IDShift, for both.
 	FetchUID, FetchGID uint32
 	// Spawner starts the fetcher. Nil means ExecSpawner.
 	Spawner Spawner

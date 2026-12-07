@@ -172,13 +172,19 @@ func (s *Store) header() time.Duration {
 // spawnConfig decides the identity of the fetcher.
 //
 // Invariant: the registry client never runs as root. A root parent starts
-// it under the id base plus layout.FetchIDOffset (or the ids it was given),
-// which no account has and no sandbox maps; with neither an id base nor ids
-// there is no such identity and no fallback to another, so the pull is
-// refused. A parent that is not root starts it under its own ids.
+// it under the fetch id of the id base, as layout.ServiceIDs gives it (or
+// the ids it was given), which no account has and no sandbox maps; with
+// neither an id base nor ids there is no such identity and no fallback to
+// another, so the pull is refused. A parent that is not root starts it under
+// its own ids.
 func (s *Store) spawnConfig() (SpawnConfig, error) {
+	return s.spawnConfigFor(os.Geteuid())
+}
+
+// spawnConfigFor is spawnConfig for a parent whose effective uid is euid.
+func (s *Store) spawnConfigFor(euid int) (SpawnConfig, error) {
 	cfg := SpawnConfig{Cgroup: s.FetchCgroup}
-	if os.Geteuid() != 0 {
+	if euid != 0 {
 		return cfg, nil
 	}
 	uid, gid := s.FetchUID, s.FetchGID
@@ -186,10 +192,11 @@ func (s *Store) spawnConfig() (SpawnConfig, error) {
 		if s.IDShift == 0 {
 			return cfg, errors.New("cannot pull an image as root without an id base: the registry client runs under the id base plus 65536, never as root; set id_base in the operator file, or pull as an ordinary user")
 		}
-		if uint64(s.IDShift)+layout.FetchIDOffset >= math.MaxUint32 {
-			return cfg, fmt.Errorf("the id base %d leaves no room for the id of the image fetcher", s.IDShift)
+		fetch, _, err := layout.ServiceIDs(s.IDShift)
+		if err != nil {
+			return cfg, fmt.Errorf("cannot pull an image with this id base, the registry client needs an id of its own above the ids of the sandboxes: %w; set a valid id_base in the operator file, or pull as an ordinary user", err)
 		}
-		uid = s.IDShift + layout.FetchIDOffset
+		uid = fetch
 	}
 	if gid == 0 {
 		gid = uid

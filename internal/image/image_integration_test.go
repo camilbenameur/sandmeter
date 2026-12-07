@@ -255,7 +255,11 @@ func TestRootTheFetcherRunsUnderItsOwnId(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := strconv.FormatUint(uint64(shift)+layout.FetchIDOffset, 10)
+	fetchID, _, err := layout.ServiceIDs(shift)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strconv.FormatUint(uint64(fetchID), 10)
 	for _, line := range strings.Split(string(status), "\n") {
 		for _, key := range []string{"Uid:", "Gid:"} {
 			if strings.HasPrefix(line, key) {
@@ -279,7 +283,7 @@ func TestRootTheFetcherRunsUnderItsOwnId(t *testing.T) {
 	// on the store as it is.
 	canEnter := func() bool {
 		cmd := exec.Command("/usr/bin/test", "-x", s.Root)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: shift + layout.FetchIDOffset, Gid: shift + layout.FetchIDOffset, Groups: []uint32{}}}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: fetchID, Gid: fetchID, Groups: []uint32{}}}
 		return cmd.Run() == nil
 	}
 	fi, err := os.Stat(s.Root)
