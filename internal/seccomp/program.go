@@ -49,7 +49,14 @@ func (p Program) Bytes() []byte {
 // Digest returns the SHA-256 of Bytes in lower-case hexadecimal: the value a
 // receipt records for the filter that ran. Two programs have the same digest
 // exactly when the kernel would run the same instructions.
+//
+// The zero Program has no digest and returns the empty string. The hash of
+// no bytes is a well-formed value that names no filter, and a receipt that
+// recorded it for a command that ran with none would look as if it named one.
 func (p Program) Digest() string {
+	if len(p.insns) == 0 {
+		return ""
+	}
 	sum := sha256.Sum256(p.Bytes())
 	return hex.EncodeToString(sum[:])
 }
@@ -57,7 +64,15 @@ func (p Program) Digest() string {
 // ProgramFromBytes reads a program from the form Bytes writes. It checks the
 // size only: a whole number of instructions, at least one, and no more than
 // the kernel takes. Whether the instructions make a valid filter is the
-// kernel's to say when the program is installed.
+// kernel's to say when the program is installed, and Install refuses a
+// program that is not for the running architecture or does not begin with the
+// check of it.
+//
+// The bytes come from another process, and nothing here says they are the
+// program the sender meant. A receiver that must run one particular filter
+// compares Digest of the result with the digest it expects, or builds the
+// program itself with Named; the starter, which records the digest in the
+// receipt, is the one that knows what to expect.
 func ProgramFromBytes(b []byte) (Program, error) {
 	if len(b) == 0 {
 		return Program{}, errors.New("seccomp: empty program")
@@ -99,6 +114,12 @@ func ProgramFromBytes(b []byte) (Program, error) {
 // later gains nothing. The goroutine is locked to its thread in between, so
 // that the two calls are made by the same thread.
 //
+// A program that is not for the running architecture is refused before
+// anything is asked of the kernel. Its first check would otherwise kill the
+// process at the next system call, far from the cause. The same check refuses
+// a program that does not begin with the architecture check this package
+// puts first, such as a bare allow-all filter handed over as bytes.
+//
 // When Install fails, no thread has the filter. The calling thread may be
 // left with no_new_privs, which the kernel does not take back; a caller for
 // which the filter is required stops there anyway.
@@ -110,6 +131,9 @@ func (p Program) Install() error {
 	// a longer program would be cut short and something else installed.
 	if len(p.insns) > programLimit {
 		return fmt.Errorf("seccomp: the program has %d instructions and the kernel takes %d at most", len(p.insns), programLimit)
+	}
+	if err := p.checkNative(); err != nil {
+		return err
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -126,6 +150,30 @@ func (p Program) Install() error {
 		// With TSYNC the kernel answers with the id of a thread it could
 		// not bring along, and has then installed nothing.
 		return fmt.Errorf("seccomp: thread %d has a filter that the installing thread does not have, so the kernel installed nothing: one filter for every thread is possible only while no thread has a filter of its own", tid)
+	}
+	return nil
+}
+
+// checkNative returns an error unless the program begins with the check of
+// the audit architecture of the running process, which every program of this
+// package does: instruction 0 loads the architecture from the system call
+// data and instruction 1 compares it with one value.
+func (p Program) checkNative() error {
+	native, err := archFor(runtime.GOARCH)
+	if err != nil {
+		return err
+	}
+	if len(p.insns) < 2 || p.insns[0] != load(dataArch) || p.insns[1].Code != bpfJeq {
+		return errors.New("seccomp: the program does not begin with the check of the calling convention that every program of this package begins with, so it was not built here and is not installed")
+	}
+	if got := p.insns[1].K; got != native.audit {
+		name := fmt.Sprintf("audit architecture %#x, which this package has no table for", got)
+		for _, a := range arches() {
+			if a.audit == got {
+				name = a.goarch
+			}
+		}
+		return fmt.Errorf("seccomp: the program is for %s and this process is %s: a filter for another architecture would kill the process at its next system call", name, native.goarch)
 	}
 	return nil
 }

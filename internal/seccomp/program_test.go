@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -387,6 +388,126 @@ func TestInstallRefusesWhatCannotBeAFilter(t *testing.T) {
 	}
 	if mode := seccompModeOfThisProcess(t); mode != "0" {
 		t.Fatalf("the test process has seccomp mode %s after refused installs", mode)
+	}
+}
+
+// TestInstallRefusesAProgramOfAnotherArchitecture: a program for the other
+// architecture is valid to the kernel, and its first check would kill the
+// process at the next call. Install must say so before it asks the kernel.
+func TestInstallRefusesAProgramOfAnotherArchitecture(t *testing.T) {
+	r, err := Named(profileDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range arches() {
+		if a.goarch == runtime.GOARCH {
+			continue
+		}
+		t.Run(a.goarch, func(t *testing.T) {
+			p, err := r.ProgramFor(a.goarch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Also as bytes from another host, which is how a child
+			// gets it.
+			q, err := ProgramFromBytes(p.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, prog := range map[string]Program{"program": p, "bytes": q} {
+				err := prog.Install()
+				if err == nil || !strings.Contains(err.Error(), "for "+a.goarch) || !strings.Contains(err.Error(), "is "+runtime.GOARCH) {
+					t.Errorf("Install of the %s program from %s: error = %v, want one that names both architectures", runtime.GOARCH, name, err)
+				}
+			}
+		})
+	}
+	if mode := seccompModeOfThisProcess(t); mode != "0" {
+		t.Fatalf("the test process has seccomp mode %s after refused installs", mode)
+	}
+}
+
+// TestInstallRefusesAProgramThatIsNotOurs: bytes that do not begin with the
+// architecture check, here a bare allow-all filter, are not installed.
+func TestInstallRefusesAProgramThatIsNotOurs(t *testing.T) {
+	allowAll := Program{insns: []unix.SockFilter{{Code: bpfRet, K: unix.SECCOMP_RET_ALLOW}}}
+	for name, p := range map[string]Program{
+		"allow-all":     allowAll,
+		"two returns":   {insns: []unix.SockFilter{ret(actAllow), ret(actAllow)}},
+		"load, no test": {insns: []unix.SockFilter{load(dataArch), load(dataNr), ret(actAllow)}},
+	} {
+		if err := p.Install(); err == nil || !strings.Contains(err.Error(), "does not begin with the check") {
+			t.Errorf("%s: Install error = %v", name, err)
+		}
+	}
+	if mode := seccompModeOfThisProcess(t); mode != "0" {
+		t.Fatalf("the test process has seccomp mode %s after refused installs", mode)
+	}
+}
+
+func TestDigestOfTheZeroProgramIsEmpty(t *testing.T) {
+	var zero Program
+	if d := zero.Digest(); d != "" {
+		t.Errorf("the zero Program has digest %q, want none: the hash of no bytes names no filter", d)
+	}
+	if d := (Program{insns: []unix.SockFilter{}}).Digest(); d != "" {
+		t.Errorf("an empty Program has digest %q", d)
+	}
+}
+
+// TestKillActionIsKillProcess pins the answer to a foreign calling
+// convention to the one that ends the whole process: KILL_THREAD would
+// leave the other threads of a Go program running.
+func TestKillActionIsKillProcess(t *testing.T) {
+	if uint32(actKill) != unix.SECCOMP_RET_KILL_PROCESS || unix.SECCOMP_RET_KILL_PROCESS != 0x80000000 {
+		t.Errorf("actKill = %#x, want SECCOMP_RET_KILL_PROCESS (0x80000000)", uint32(actKill))
+	}
+}
+
+// FuzzProgramFromBytes feeds the one function that reads bytes from another
+// process. It must not panic, and what it accepts must read back as it came.
+func FuzzProgramFromBytes(f *testing.F) {
+	eachProgramSeed(f)
+	for _, n := range []int{0, 7, 8, 9, 8 * 4097} {
+		f.Add(make([]byte, n))
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		p, err := ProgramFromBytes(b)
+		if err != nil {
+			if p.Len() != 0 {
+				t.Errorf("a refused input gave a program of %d instructions", p.Len())
+			}
+			return
+		}
+		if p.Len()*instructionSize != len(b) {
+			t.Errorf("%d bytes read as %d instructions", len(b), p.Len())
+		}
+		if !bytes.Equal(p.Bytes(), b) {
+			t.Error("Bytes() of the program read does not equal the input")
+		}
+		if p.Digest() == "" {
+			t.Error("a program of instructions has no digest")
+		}
+		// Install would put a filter on the test process for good, so only
+		// the check that it makes first is run: it must answer, not panic.
+		_ = p.checkNative()
+	})
+}
+
+// eachProgramSeed adds the Bytes of the four programs to the corpus of f.
+func eachProgramSeed(f *testing.F) {
+	for _, name := range []string{profileDefault, profileCompat} {
+		r, err := Named(name)
+		if err != nil {
+			f.Fatal(err)
+		}
+		for _, a := range arches() {
+			p, err := r.ProgramFor(a.goarch)
+			if err != nil {
+				f.Fatal(err)
+			}
+			f.Add(p.Bytes())
+		}
 	}
 }
 
