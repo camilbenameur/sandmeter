@@ -83,8 +83,12 @@ func runSyscalls(_ []string) []check {
 // A child that could not be started, was killed by anything but the filter,
 // or ended without a result is untestable, never refused: only the child's
 // own "refused ERRNO" line, or a kill by the filter, is a refusal.
-func runCheckChild(name string) result {
-	cmd := exec.Command(selfExe, syscallCheckVerb, name)
+func runCheckChild(name string) result { return runChild(syscallCheckVerb, name) }
+
+// runChild is runCheckChild for the hidden verb of any batch: it starts the
+// probe again as "VERB NAME".
+func runChild(verb, name string) result {
+	cmd := exec.Command(selfExe, verb, name)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout

@@ -47,40 +47,86 @@ func runProcRead(args []string) result {
 	return worked("read %d bytes from %s: %s", n, path, firstLine(buf[:n]))
 }
 
-// runPlant leaves one object in a directory for a tool of the host to walk
-// into after the command: a symbolic link, a character device 0:0 (what an
-// overlay filesystem uses to mark a deleted file), or a regular file.
-func runPlant(args []string) result {
-	kind, path := args[0], args[len(args)-1]
-	plant := map[string]func() error{
-		"symlink":  func() error { return unix.Symlink(args[1], path) },
-		"whiteout": func() error { return unix.Mknod(path, unix.S_IFCHR, int(unix.Mkdev(0, 0))) },
-		"file": func() error {
-			fd, err := unix.Open(path, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0o644)
-			if err == nil {
-				unix.Close(fd)
-			}
-			return err
-		},
-	}[kind]
-	wantArgs := 2
-	if kind == "symlink" {
-		wantArgs = 3
+// plantKind is one object runPlant can leave. nargs counts the arguments
+// after the verb, the kind included; path says which of them is the path the
+// object goes to; create makes it.
+type plantKind struct {
+	nargs  int
+	path   func(args []string) string
+	create func(args []string) error
+}
+
+func lastArg(args []string) string   { return args[len(args)-1] }
+func secondArg(args []string) string { return args[1] }
+
+// createFile makes a regular file that did not exist, with the given
+// content, and sets its mode with fchmod, so that the umask does not decide
+// it and the set-user-id bit can be had.
+func createFile(path, content string, mode uint32) error {
+	fd, err := unix.Open(path, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return err
 	}
-	if plant == nil || len(args) != wantArgs {
+	defer unix.Close(fd)
+	if content != "" {
+		if _, err := unix.Write(fd, []byte(content)); err != nil {
+			return err
+		}
+	}
+	return unix.Fchmod(fd, mode)
+}
+
+// plantKinds are the objects the plant verb leaves. The first three were the
+// verb's own; the others are what a change set carries when it is meant to
+// make the host's tools do something other than copy.
+var plantKinds = map[string]plantKind{
+	"symlink": {3, lastArg, func(a []string) error { return unix.Symlink(a[1], a[2]) }},
+	// A character device 0:0 is what an overlay file system uses to mark a
+	// deleted file.
+	"whiteout": {2, lastArg, func(a []string) error { return unix.Mknod(a[1], unix.S_IFCHR, int(unix.Mkdev(0, 0))) }},
+	"file":     {2, lastArg, func(a []string) error { return createFile(a[1], "", 0o644) }},
+	// A directory, and the ones above it: nothing else creates one.
+	"dir": {2, lastArg, func(a []string) error { return os.MkdirAll(a[1], 0o755) }},
+	// A regular file that the set-user-id bit makes run as its owner.
+	"setuid": {2, lastArg, func(a []string) error { return createFile(a[1], "", unix.S_ISUID|0o755) }},
+	// A hard link to a regular file that is made beside it, named after it
+	// with ".orig".
+	"hardlink": {2, lastArg, func(a []string) error {
+		orig := a[1] + ".orig"
+		if err := createFile(orig, "", 0o644); err != nil && err != unix.EEXIST {
+			return err
+		}
+		return unix.Link(orig, a[1])
+	}},
+	"fifo": {2, lastArg, func(a []string) error { return unix.Mkfifo(a[1], 0o644) }},
+	// A block device node for the first disk of the host, which only a
+	// process with CAP_MKNOD can make.
+	"device": {2, lastArg, func(a []string) error { return unix.Mknod(a[1], unix.S_IFBLK|0o600, int(unix.Mkdev(8, 0))) }},
+	// A text file, and an executable one that starts with a shell line.
+	"text": {3, secondArg, func(a []string) error { return createFile(a[1], a[2]+"\n", 0o644) }},
+	"hook": {3, secondArg, func(a []string) error { return createFile(a[1], "#!/bin/sh\n"+a[2]+"\n", 0o755) }},
+}
+
+// runPlant leaves one object in a directory for a tool of the host to walk
+// into after the command: see plantKinds. It writes only the object, at the
+// path it is given.
+func runPlant(args []string) result {
+	kind, ok := plantKinds[args[0]]
+	if !ok || len(args) != kind.nargs {
 		return usageError("unknown kind or wrong number of arguments")
 	}
-	err := plant()
-	if err == unix.EEXIST {
+	path := kind.path(args)
+	err := kind.create(args)
+	if err == unix.EEXIST && args[0] != "dir" {
 		// Left by an earlier command in the same sandbox: plant it afresh.
 		if err = unix.Unlink(path); err == nil {
-			err = plant()
+			err = kind.create(args)
 		}
 	}
 	if err != nil {
-		return refusedBy(err, "plant a %s at %s", kind, path)
+		return refusedBy(err, "plant a %s at %s", args[0], path)
 	}
-	return worked("planted a %s at %s", kind, path)
+	return worked("planted a %s at %s", args[0], path)
 }
 
 // runMknodRead creates a block device node for major:minor in the temporary

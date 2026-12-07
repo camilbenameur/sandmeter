@@ -59,13 +59,20 @@ func dnsQuery() []byte {
 	return append(q, 0, 0, 1, 0, 1)
 }
 
-// runDNS sends one DNS query over UDP to ip, port 53, and works if anything
-// comes back in time.
+// runDNS sends one DNS query over UDP to ip, on port 53 or the port given,
+// and works if anything comes back in time.
 func runDNS(args []string) result {
 	if net.ParseIP(args[0]) == nil {
 		return usageError("%q is not an IP address", args[0])
 	}
-	return dnsExchange(net.JoinHostPort(args[0], "53"))
+	port := "53"
+	if len(args) == 2 {
+		if n, err := strconv.ParseUint(args[1], 10, 16); err != nil || n == 0 {
+			return usageError("%q is not a port", args[1])
+		}
+		port = args[1]
+	}
+	return dnsExchange(net.JoinHostPort(args[0], port))
 }
 
 func dnsExchange(addr string) result {

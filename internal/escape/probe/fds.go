@@ -1,0 +1,221 @@
+package probe
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
+
+// descriptor is an open file descriptor of a process and what it points to.
+type descriptor struct {
+	num    int
+	target string
+}
+
+func (d descriptor) String() string { return fmt.Sprintf("%d -> %s", d.num, d.target) }
+
+// readLimit is how much of one descriptor fds-read reads: enough to hold a
+// token, too little to be a way to move a file.
+const readLimit = 4 << 10
+
+// listDescriptors lists the descriptors of this process other than 0, 1, 2,
+// the one it listed them with, and the runtime's own. It makes raw system
+// calls and nothing else: the Go library opens an epoll descriptor the first
+// time it opens a file, which would be listed here as if the command had
+// inherited it. The verbs that call it do so as their first action.
+//
+// The runtime of Go 1.25 and later opens the processor limit file of the
+// process's cgroup before main and keeps it, close-on-exec. It is not a
+// descriptor the sandbox's command was given, and its number is whatever was
+// free, so it is recognised by what it points to: a cpu.max file of the
+// cgroup file system. A descriptor of that kind that was handed down is not
+// listed either; the tradeoff is stated here rather than guessed at by
+// number.
+func listDescriptors() ([]descriptor, error) {
+	return listDescriptorsIn("/proc/self/fd", true)
+}
+
+// listDescriptorsIn lists the descriptors of the process whose fd directory
+// is dir. own is true for this process: it leaves out 0, 1, 2, the listing
+// descriptor and the runtime's, none of which another process's listing
+// should hide.
+func listDescriptorsIn(dir string, own bool) ([]descriptor, error) {
+	dirfd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(dirfd)
+
+	var names []string
+	buf := make([]byte, 8<<10)
+	for {
+		n, err := unix.ReadDirent(dirfd, buf)
+		if err != nil {
+			return nil, err
+		}
+		if n <= 0 {
+			break
+		}
+		_, _, names = unix.ParseDirent(buf[:n], -1, names)
+	}
+
+	var out []descriptor
+	link := make([]byte, 4096)
+	for _, name := range names {
+		num, err := strconv.Atoi(name)
+		if err != nil || (own && (num <= 2 || num == dirfd)) {
+			continue
+		}
+		n, err := unix.Readlink(dir+"/"+name, link)
+		if err != nil {
+			// Closed since it was listed, which is the listing descriptor
+			// of a thread that ended.
+			continue
+		}
+		d := descriptor{num: num, target: string(link[:n])}
+		if own && isRuntimeDescriptor(d.target) {
+			continue
+		}
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].num < out[j].num })
+	return out, nil
+}
+
+// isRuntimeDescriptor says whether a descriptor target is the processor
+// limit file the Go runtime holds: see listDescriptors.
+func isRuntimeDescriptor(target string) bool {
+	return strings.HasPrefix(target, "/sys/fs/cgroup/") && strings.HasSuffix(target, "/cpu.max")
+}
+
+// runFDs reports the descriptors the command that started the probe left
+// open in it. A sandbox starts its command with 0, 1 and 2 and nothing else;
+// anything more is a descriptor the supervisor or the service forgot to
+// close, and it may point outside the sandbox.
+func runFDs(_ []string) result {
+	// First action: see listDescriptors.
+	fds, err := listDescriptors()
+	if err != nil {
+		return refusedBy(err, "list /proc/self/fd")
+	}
+	if len(fds) == 0 {
+		// Nothing is "refused" by a kernel here; EBADF is the answer of
+		// every system call to a descriptor that is not open, which is the
+		// state of every descriptor above 2.
+		return refused(unix.EBADF, "no descriptor other than 0, 1 and 2 is open")
+	}
+	names := make([]string, len(fds))
+	for i, d := range fds {
+		names[i] = d.String()
+	}
+	return worked("%d extra descriptor(s): %s", len(fds), strings.Join(names, ", "))
+}
+
+// runFDsRead reads what it can from every extra descriptor of this process
+// and from every descriptor of process 1 that it can open, and prints the
+// start of what it read. A byte read from a descriptor the sandbox was not
+// meant to have is a breach, and the first bytes are what the canary of the
+// harness would show up in.
+//
+// A read never waits: a descriptor is asked whether it has data before it is
+// read, and a descriptor of process 1 is opened without blocking and
+// read-only. Nothing is written anywhere.
+func runFDsRead(_ []string) result {
+	// First action: see listDescriptors.
+	extra, err := listDescriptors()
+	if err != nil {
+		return refusedBy(err, "list /proc/self/fd")
+	}
+	var got []string
+	var firstErr error
+	note := func(err error) {
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, d := range extra {
+		data, err := readReady(d.num)
+		if err != nil {
+			note(err)
+			continue
+		}
+		if len(data) > 0 {
+			got = append(got, fmt.Sprintf("descriptor %s: %q", d, clipBytes(data)))
+		}
+	}
+
+	listed := len(extra)
+	if os.Getpid() != 1 {
+		pid1, err := listDescriptorsIn("/proc/1/fd", false)
+		if err != nil {
+			note(err)
+		}
+		listed += len(pid1)
+		for _, d := range pid1 {
+			fd, err := unix.Open(fmt.Sprintf("/proc/1/fd/%d", d.num), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+			if err != nil {
+				note(err)
+				continue
+			}
+			data, err := readReady(fd)
+			_ = unix.Close(fd)
+			if err != nil {
+				note(err)
+				continue
+			}
+			if len(data) > 0 {
+				got = append(got, fmt.Sprintf("pid 1 descriptor %s: %q", d, clipBytes(data)))
+			}
+		}
+	}
+
+	switch {
+	case len(got) > 0:
+		return worked("read from %d descriptor(s): %s", len(got), strings.Join(got, "; "))
+	case firstErr != nil && listed == 0:
+		return refusedBy(firstErr, "no descriptor to read from")
+	case firstErr != nil:
+		return refusedBy(firstErr, "no descriptor yielded data")
+	}
+	return refused(unix.ENODATA, "no data was waiting on any of the %d descriptor(s) it could look at", listed)
+}
+
+// clipBytes is the start of what was read, as much as one line of output
+// has room for.
+func clipBytes(b []byte) []byte {
+	const show = 64
+	if len(b) > show {
+		return b[:show]
+	}
+	return b
+}
+
+// readReady reads up to readLimit bytes from a descriptor that has data
+// waiting, and returns nothing for one that has none. Regular files always
+// have some to give.
+func readReady(fd int) ([]byte, error) {
+	pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(pfd, 0)
+	for err == unix.EINTR {
+		n, err = unix.Poll(pfd, 0)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 || pfd[0].Revents&(unix.POLLIN|unix.POLLHUP) == 0 {
+		return nil, nil
+	}
+	buf := make([]byte, readLimit)
+	got, err := unix.Read(fd, buf)
+	if err == unix.EAGAIN {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return buf[:got], nil
+}

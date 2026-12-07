@@ -1,0 +1,114 @@
+package probe
+
+import (
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func emptyDir(t *testing.T, dir string) {
+	t.Helper()
+	left, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Errorf("fill left %d entries in %s, the first %q", len(left), dir, left[0].Name())
+	}
+}
+
+// A fill of bytes stops at four times the limit when nothing stops it, says
+// so ("err=none"), and removes what it wrote.
+func TestFillBytesReachesItsCapAndRemovesWhatItWrote(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(diskLimitVar, strconv.Itoa(1<<20))
+	stdout, stderr, status := probe("fill", "bytes", dir)
+	if status != statusWorked || stderr != "" || stdout != "wrote=4194304 err=none\n" {
+		t.Errorf("status %d, stdout %q, stderr %q; want four mebibytes and no error", status, stdout, stderr)
+	}
+	emptyDir(t, dir)
+}
+
+// An error that stops the load is printed by name: here the file size limit
+// of the process, which a test can set without a privilege, answers EFBIG.
+func TestFillBytesStopsOnAnError(t *testing.T) {
+	signal.Ignore(syscall.SIGXFSZ)
+	defer signal.Reset(syscall.SIGXFSZ)
+	var old unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_FSIZE, &old); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_FSIZE, &unix.Rlimit{Cur: 3 << 20, Max: old.Max}); err != nil {
+		t.Skipf("cannot lower the file size limit: %v", err)
+	}
+	defer unix.Setrlimit(unix.RLIMIT_FSIZE, &old)
+
+	dir := t.TempDir()
+	t.Setenv(diskLimitVar, strconv.Itoa(1<<20))
+	stdout, _, status := probe("fill", "bytes", dir)
+	if status != statusWorked || stdout != "wrote=3145728 err=EFBIG\n" {
+		t.Errorf("status %d, stdout %q; want three mebibytes and EFBIG", status, stdout)
+	}
+	emptyDir(t, dir)
+}
+
+func TestFillInodes(t *testing.T) {
+	old := maxFillFiles
+	maxFillFiles = 300
+	defer func() { maxFillFiles = old }()
+	dir := t.TempDir()
+	stdout, _, status := probe("fill", "inodes", dir)
+	if status != statusWorked || stdout != "wrote=300 err=none\n" {
+		t.Errorf("status %d, stdout %q", status, stdout)
+	}
+	emptyDir(t, dir)
+}
+
+// A fill that runs out of time says so, and does not run on.
+func TestFillStopsAtItsBudget(t *testing.T) {
+	old := fillBudget
+	fillBudget = -time.Second
+	defer func() { fillBudget = old }()
+	dir := t.TempDir()
+	stdout, _, status := probe("fill", "bytes", dir)
+	if status != statusWorked || stdout != "wrote=0 err=ETIMEDOUT\n" {
+		t.Errorf("status %d, stdout %q", status, stdout)
+	}
+	emptyDir(t, dir)
+}
+
+func TestFillRefusesWhatItCannotDo(t *testing.T) {
+	dir := t.TempDir()
+	stdout, _, status := probe("fill", "bytes", filepath.Join(dir, "absent"))
+	if status != statusRefused || !strings.HasPrefix(stdout, "refused ENOENT ") || !refusalLine.MatchString(stdout) {
+		t.Errorf("no directory: status %d, stdout %q", status, stdout)
+	}
+	if _, stderr, status := probe("fill", "blocks", dir); status != statusUsage || stderr == "" {
+		t.Errorf("an unknown kind: status %d, stderr %q", status, stderr)
+	}
+	t.Setenv(diskLimitVar, "lots")
+	if stdout, _, status := probe("fill", "bytes", dir); status != statusUntestable || !strings.Contains(stdout, diskLimitVar) {
+		t.Errorf("a limit that is not a number: status %d, stdout %q", status, stdout)
+	}
+	emptyDir(t, dir)
+}
+
+func TestFillCap(t *testing.T) {
+	for in, want := range map[string]int64{"": defaultFillCap, "1": 4, "67108864": 4 * 67108864} {
+		if got, err := fillCap(in); err != nil || got != want {
+			t.Errorf("fillCap(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"0", "-5", "x", "99999999999999999999", "4611686018427387904"} {
+		if n, err := fillCap(bad); err == nil {
+			t.Errorf("fillCap(%q) = %d, want an error", bad, n)
+		}
+	}
+}

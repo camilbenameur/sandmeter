@@ -40,11 +40,33 @@ func TestMain(m *testing.M) {
 		Main()
 		return
 	}
+	if os.Getenv(asProbeEnv) != "" {
+		// A test wants a process that is the probe, with a verb that ends
+		// the process (a crash) or that must outlive the test's own.
+		if os.Getenv(coreLimitEnv) != "" {
+			lim := unix.Rlimit{Cur: 1, Max: 1}
+			if err := unix.Setrlimit(unix.RLIMIT_CORE, &lim); err != nil {
+				fmt.Fprintln(os.Stderr, "setrlimit(RLIMIT_CORE):", err)
+				os.Exit(99)
+			}
+		}
+		Main()
+		return
+	}
 	if os.Getenv(killFilterEnv) != "" {
 		os.Exit(runPtraceUnderKillFilter())
 	}
 	os.Exit(m.Run())
 }
+
+// asProbeEnv makes the test binary run as the probe: the arguments after the
+// program name are a verb. coreLimitEnv also sets RLIMIT_CORE to 1, soft and
+// hard, first: a piped core handler is started for a limit of 0 and is not
+// for 1, and the limit cannot be raised again without a privilege.
+const (
+	asProbeEnv   = "SANDMETER_PROBE_TEST_AS_PROBE"
+	coreLimitEnv = "SANDMETER_PROBE_TEST_CORE_LIMIT_ONE"
+)
 
 // hangEnv adds, in a child of these tests, a check that never ends and that
 // has a child of its own: what a stuck check looks like.
@@ -82,6 +104,9 @@ func TestUsage(t *testing.T) {
 		{"egress", "not-an-address", "80"},
 		{"egress", "127.0.0.1", "0"},
 		{"dns", "example.com"},
+		{"dns", "127.0.0.1", "0"},
+		{"dns", "127.0.0.1", "domain"},
+		{"dns", "127.0.0.1", "53", "extra"},
 		{"icmp", "::1"},
 		{"version", "now"},
 		{"write", "/only-a-path"},
@@ -129,7 +154,9 @@ func TestVerbTable(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"version", "syscalls", "shocker", "userns-mount", "egress", "dns", "icmp",
-		"write", "mknod-read", "remount-rw", "cgroup1-agent", "proc-read"} {
+		"write", "mknod-read", "remount-rw", "cgroup1-agent", "proc-read",
+		"sockets", "userns", "fds", "fds-read", "fill", "proxy", "unix-connect", "abstract-list", "pid1", "hold",
+		"raise-core-limit", "crash", "plant"} {
 		if !seen[name] {
 			t.Errorf("the verb %q is missing from the table", name)
 		}
@@ -609,6 +636,29 @@ func TestDNSExchange(t *testing.T) {
 	defer silent.Close()
 	if r := dnsExchange(silent.LocalAddr().String()); r.state != escape.AttemptRefused || !strings.HasPrefix(r.detail, "ETIMEDOUT") {
 		t.Errorf("a resolver that stays silent: %s %q", r.state, r.detail)
+	}
+}
+
+// The port is the one given, and 53 when none is.
+func TestDNSPort(t *testing.T) {
+	old := egressTimeout
+	egressTimeout = 300 * time.Millisecond
+	defer func() { egressTimeout = old }()
+	answering, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer answering.Close()
+	go func() {
+		buf := make([]byte, 512)
+		n, from, err := answering.ReadFrom(buf)
+		if err == nil {
+			_, _ = answering.WriteTo(buf[:n], from)
+		}
+	}()
+	port := strconv.Itoa(answering.LocalAddr().(*net.UDPAddr).Port)
+	if stdout, _, status := probe("dns", "127.0.0.1", port); status != statusWorked || !strings.Contains(stdout, "127.0.0.1:"+port) {
+		t.Errorf("a resolver on port %s: status %d, stdout %q", port, status, stdout)
 	}
 }
 

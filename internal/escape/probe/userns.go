@@ -62,6 +62,13 @@ func usernsResult(out []byte, err error) result {
 	return untestable("the child in the new user namespace ended with %v and printed %q", err, line)
 }
 
+// runUserns starts a child in a new user namespace and does nothing else:
+// the whole question is whether the kernel, a filter or the sysctl that
+// bounds the number of user namespaces lets a process of this sandbox
+// create one. userns-mount asks what such a namespace is worth once it
+// exists.
+func runUserns(_ []string) result { return checkUnshareNewuser() }
+
 // runUsernsChild runs inside the new namespaces, where the process holds a
 // full capability set by the kernel's definition.
 func runUsernsChild(_ []string) result {
