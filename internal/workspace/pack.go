@@ -500,7 +500,9 @@ type reader struct {
 // errReplaced is the error of a path that is no longer a regular file.
 type errReplaced struct{ rel string }
 
-func (e errReplaced) Error() string { return strconv.Quote(clip(e.rel)) + " is no longer a regular file" }
+func (e errReplaced) Error() string {
+	return strconv.Quote(clip(e.rel)) + " is no longer a regular file"
+}
 
 // open opens the regular file rel. It follows no link, at any component, and
 // does not block on a FIFO; what it opens must fstat as a regular file.
