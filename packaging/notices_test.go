@@ -3,6 +3,7 @@ package packaging
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -129,5 +130,56 @@ func TestNoticesAreCurrent(t *testing.T) {
 				t.Errorf("%s: want three fields separated by tabs, the last one a reason or a source: %q", list, line)
 			}
 		}
+	}
+}
+
+// TestLicenceTextsAreReviewed: a licence name is a guess from one sentence,
+// so a text that was changed, or never read, stops the generator even when
+// it names an allowed licence. The test removes one line of the list of
+// reviewed texts and gives another a different hash: each must be refused,
+// and the message must say which text and what to do.
+func TestLicenceTextsAreReviewed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("lists the dependencies of every command for two architectures")
+	}
+	var lines []string
+	hash := regexp.MustCompile(`^[0-9a-f]{64}$`)
+	for _, line := range strings.Split(read(t, "packaging/notices/reviewed.txt"), "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if f := strings.Split(line, "\t"); len(f) != 3 || f[0] == "" || f[1] == "" || !hash.MatchString(f[2]) {
+			t.Fatalf("reviewed.txt: want module, file and a SHA-256 separated by tabs: %q", line)
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) < 10 {
+		t.Fatalf("reviewed.txt lists %d texts", len(lines))
+	}
+	if !strings.Contains(read(t, "packaging/notices/reviewed.txt"), "\nstd\tLICENSE\t") {
+		t.Error("the licence of the Go toolchain, which every binary contains, is not reviewed")
+	}
+	// A module with a single licence file, to change.
+	changed := -1
+	for i, line := range lines {
+		if strings.HasPrefix(line, "github.com/BurntSushi/toml\tCOPYING\t") {
+			changed = i
+		}
+	}
+	if changed < 0 {
+		t.Fatal("the test needs the line of github.com/BurntSushi/toml in reviewed.txt")
+	}
+	mutated := append([]string(nil), lines...)
+	mutated[changed] = strings.Split(lines[changed], "\t")[0] + "\tCOPYING\t" + strings.Repeat("0", 64)
+	path := filepath.Join(t.TempDir(), "reviewed.txt")
+	write(t, path, strings.Join(mutated, "\n")+"\n")
+	r := notices(t, "--check", "--reviewed", path)
+	if r.code == 0 || !strings.Contains(r.stderr, "github.com/BurntSushi/toml: the text of COPYING is not one that anybody reviewed") || !strings.Contains(r.stderr, "gen.sh --review") {
+		t.Errorf("a changed text: status %d\n%s", r.code, r.stderr)
+	}
+	// With the line gone, --review prints exactly that line.
+	write(t, path, strings.Join(append(append([]string(nil), lines[:changed]...), lines[changed+1:]...), "\n")+"\n")
+	if r := notices(t, "--review", "--reviewed", path); r.code != 0 || strings.TrimSpace(r.stdout) != lines[changed] {
+		t.Errorf("--review with the line missing: status %d, output %q, want %q\n%s", r.code, r.stdout, lines[changed], r.stderr)
 	}
 }

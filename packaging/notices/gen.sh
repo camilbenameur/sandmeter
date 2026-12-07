@@ -8,11 +8,23 @@
 #   gen.sh --binaries DIR ...    read the modules from the built binaries
 #                                under DIR instead of from the source
 #   gen.sh --name FILE           print the licence names found in FILE
+#   gen.sh --review              print the lines of reviewed.txt that the
+#                                licence files in use still need
+#   gen.sh --reviewed FILE       read the list of reviewed texts from FILE
 #
 # Invariant: the script refuses to produce a file, and --check fails, when a
 # linked module has no licence file or carries a licence whose name is
 # neither in allowed.txt nor accepted for that module in exceptions.txt. A dependency under terms nobody looked at stops the build
 # instead of shipping.
+#
+# Invariant: a licence name is a guess from one sentence, and a file can
+# carry that sentence and an extra restriction. So the name is not the
+# review. reviewed.txt holds, for each licence or notice file of each
+# module, the SHA-256 of its text with white space normalised, and a file
+# whose text is not listed for its module stops the build, however it is
+# named. A new version of a module whose text did not change passes; one
+# whose text changed (even a year) waits for a person to read it and add
+# the line that "gen.sh --review" prints.
 #
 # Two derivations of the module lists exist on purpose. Without --binaries
 # the lists come from the package graph ("go list -deps"), which needs no
@@ -35,6 +47,35 @@ architectures="amd64 arm64"
 die() {
   echo "notices: $*" >&2
   exit 1
+}
+
+reviewed_file=$here/reviewed.txt
+review=0
+
+# text_hash FILE prints the SHA-256 of the text of FILE with every run of
+# white space made one space: a licence re-wrapped or given another line
+# ending is the same text.
+text_hash() {
+  tr -s '[:space:]' ' ' <"$1" | sha256sum | cut -d ' ' -f 1
+}
+
+# text_reviewed KEY FILE PATH: whether the text at PATH is listed in the
+# reviewed list for KEY (a module path, "std" for the Go toolchain, or a
+# vendored directory) under the name FILE. With --review it records what is
+# missing instead of failing.
+text_reviewed() {
+  local hash
+  hash=$(text_hash "$3")
+  if awk -F '\t' -v k="$1" -v f="$2" -v h="$hash" '!/^[[:space:]]*(#|$)/ && $1 == k && $2 == f && $3 == h { hit = 1 } END { exit !hit }' "$reviewed_file"; then
+    return 0
+  fi
+  if [ "$review" -eq 1 ]; then
+    printf '%s\t%s\t%s\n' "$1" "$2" "$hash" >>"$work/unreviewed"
+    return 0
+  fi
+  echo "notices: $1: the text of $2 is not one that anybody reviewed (sha256 $hash)." >&2
+  echo "notices: read it. If its terms are acceptable for what sandmeter ships, run packaging/notices/gen.sh --review and add the line it prints to packaging/notices/reviewed.txt." >&2
+  return 1
 }
 
 # names FILE prints, one per line, the licences whose text FILE holds. It
@@ -186,6 +227,7 @@ generate() {
       [ -n "$kind" ] || continue
       if skipped "$path" "$file"; then continue; fi
       echo "$kind $file" >>"$list.files"
+      text_reviewed "$path" "$file" "$dir/$file" || problems=1
       if [ "$kind" = licence ]; then
         found=1
         names "$dir/$file" >>"$list.names"
@@ -229,12 +271,17 @@ generate() {
       echo "notices: $vpath has no licence file beside the data" >&2
       problems=1
     fi
+    while read -r kind file; do
+      [ -n "$kind" ] || continue
+      text_reviewed "$vpath" "$file" "$root/$vpath/$file" || problems=1
+    done < <(licence_files "$root/$vpath")
   done <"$here/vendored.txt"
 
   # The toolchain's own licence, linked into every binary.
   local go_licence go_names
   go_licence=$(go env GOROOT)/LICENSE
   [ -f "$go_licence" ] || die "the Go toolchain at $(go env GOROOT) has no LICENSE file"
+  text_reviewed std LICENSE "$go_licence" || problems=1
   go_names=$(names "$go_licence" | paste -s -d ' ' | sed 's/ / AND /g')
   while read -r all; do
     if ! allowed "$all"; then
@@ -243,6 +290,12 @@ generate() {
     fi
   done < <(names "$go_licence")
 
+  if [ "$review" -eq 1 ]; then
+    # What was left to review; the other findings still stop the run.
+    [ "$problems" -eq 0 ] || die "refusing to go on; see the lines above"
+    if [ -s "$work/unreviewed" ]; then sort -u "$work/unreviewed"; fi
+    exit 0
+  fi
   [ "$problems" -eq 0 ] || die "refusing to write the notices; see the lines above"
 
   # Pass 2: write.
@@ -341,13 +394,20 @@ while [ $# -gt 0 ]; do
       binaries=$(cd "$binaries" && pwd)
       shift
       ;;
+    --review) review=1 ;;
+    --reviewed)
+      [ $# -ge 2 ] || die "--reviewed needs a file"
+      reviewed_file=$2
+      [ -f "$reviewed_file" ] || die "$reviewed_file: no such file"
+      shift
+      ;;
     --name)
       [ $# -eq 2 ] || die "--name needs one file"
       names "$2"
       exit 0
       ;;
     -h | --help)
-      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) die "unknown argument $1 (see --help)" ;;
@@ -357,6 +417,7 @@ done
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+if [ "$review" -eq 1 ] && [ "$check" -eq 1 ]; then die "--review and --check do not go together"; fi
 generate "$binaries" "$work"
 
 if [ "$check" -eq 1 ]; then

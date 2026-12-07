@@ -1,0 +1,56 @@
+# The licence and notice files whose text somebody read and found acceptable
+# for what sandmeter ships: module path (or "std" for the Go toolchain, or a
+# vendored directory), file name, and the SHA-256 of the text with white
+# space made one space, separated by tabs. A file whose text is not listed
+# for its module stops packaging/notices/gen.sh, whatever licence it names:
+# a name is a guess from one sentence, and a file can carry that sentence
+# and a restriction of its own.
+#
+# To add a line: read the text of the file in the module, decide, then run
+# "packaging/notices/gen.sh --review" and copy the line it prints. An old
+# line may stay when a module moves on: a text that was accepted once is
+# accepted again.
+github.com/BurntSushi/toml	COPYING	719c6fe73c8d026e0d5328f3face732914def44e0f3b5d8994ab81bbfa0dd09e
+github.com/anthropics/anthropic-sdk-go/v2	LICENSE	77156ba7ac5f62b72c7c6db4cbf762d64b82265de1af6dfcd0254d3715c41546
+github.com/anthropics/anthropic-sdk-go/v2	LICENSE-MIT	b12ba961dd6a3e0e84f02b7e795a9ef273d86ff44d684bf6e393dd8c5aa36cb4
+github.com/bahlo/generic-list-go	LICENSE	aea092117d331e0eeb1feae7775c989efc28298c0b0cb670c63a6abc42cb61a0
+github.com/buger/jsonparser	LICENSE	3ca54e68e8d824e3b3115084f8da863e29d5391235aa42a5f4ac8f77c5031722
+github.com/cespare/xxhash/v2	LICENSE.txt	e83616bdd61e7c9ddc40e599161d3217450cee3a0e27da3153db772f6e813c0c
+github.com/docker/cli	LICENSE	26c8b4295e673d443ff75584588eb021c3269970361a7c5a16560af9943251be
+github.com/docker/cli	NOTICE	ce34b7902d9faed144d991c96b7726aa8ccd2a2dbbfa810cfb52d8ac1d6060a0
+github.com/docker/docker-credential-helpers	LICENSE	6a017c6a238389c543ff482a7d9cf0d5a7cbb2350d26dec2f256e5f89e894d87
+github.com/go-logr/logr	LICENSE	6ed402da4a0de3785f5c95b87a164c322d2991a30d7c73e90a150b93d55ec9c6
+github.com/go-logr/stdr	LICENSE	dfe4d0f601337f7c234a170df0f1d43f9316ea994285e83df35c9a9565d08439
+github.com/google/go-containerregistry	LICENSE	68c5dd3a16cbe4b8dac02fd07fdc1ebcb1a0dd7f523bc676f568256442cba864
+github.com/google/jsonschema-go	LICENSE	1cb5d2ef37469528f8af4fe67aa362573c6d656292b5b8aa77fd32a80fa33c81
+github.com/invopop/jsonschema	COPYING	7ee387317c9dbd87b54df2c9e8e045dde1e695f6ba46dd0e17f45c0ddac987ba
+github.com/klauspost/compress	LICENSE	0ad3e0b314210243c9316793eb68e40161f734880559fe843fd1364a4f54dc37
+github.com/modelcontextprotocol/go-sdk	LICENSE	f4e964cad700638bb4aea8240dc186c7c20850b9215269954bb4a2f0524ae388
+github.com/opencontainers/go-digest	LICENSE	d2481192af9e6e02a718f9f3831f285e7b58d29a4b7eb6a5b222ec9cb2ebf7a5
+github.com/opencontainers/image-spec	LICENSE	91fe598944c542e7caa320d764ded62aa542a2bb9b397a21980f3adbd6aa700f
+github.com/pb33f/ordered-map/v2	LICENSE	6ed402da4a0de3785f5c95b87a164c322d2991a30d7c73e90a150b93d55ec9c6
+github.com/segmentio/asm	LICENSE	dafb2a75769ace21acd4bdcfc6c63144ad4f9cf91f90af6d63cb93825b89d7ef
+github.com/segmentio/encoding	LICENSE	a9d1fd52198df5801e090dbf2dac47a25d9480b00bd1bd12166bb6cbf5206bfa
+github.com/sirupsen/logrus	LICENSE	7de98dc9924de6ab1db872a7316a074939aa5d1b491cfd455636300969d506dc
+github.com/standard-webhooks/standard-webhooks/libraries	LICENSE	712046b29a3577511ad4b5e8098e52a9c43930dac4f2e6642f25927dd19ed8ae
+github.com/tidwall/gjson	LICENSE	7c6761f08d2332d5c77b291ac81c760a8a6bf401d41eecd988e78c37c63dd27f
+github.com/tidwall/match	LICENSE	7c6761f08d2332d5c77b291ac81c760a8a6bf401d41eecd988e78c37c63dd27f
+github.com/tidwall/pretty	LICENSE	64e101c3a018d5dc1db00613b2e14e44fac435f4431f186adaf482ba2a4dfb73
+github.com/tidwall/sjson	LICENSE	7c6761f08d2332d5c77b291ac81c760a8a6bf401d41eecd988e78c37c63dd27f
+github.com/vishvananda/netlink	LICENSE	e112a74d55a814bf013df29246238992a3590b23012ea357be6bc11cea1a1215
+github.com/vishvananda/netns	LICENSE	e112a74d55a814bf013df29246238992a3590b23012ea357be6bc11cea1a1215
+github.com/yosida95/uritemplate/v3	LICENSE	e13e351888a6bbbf252566c69fef9d971bbf133fc1e9a0a5fa1654281599d683
+go.opentelemetry.io/auto/sdk	LICENSE	dfe4d0f601337f7c234a170df0f1d43f9316ea994285e83df35c9a9565d08439
+go.opentelemetry.io/otel	LICENSE	3e842abf8678a10826efa679dfff8cd18b8c110025b65104edf2b8ce582dca27
+go.opentelemetry.io/otel/metric	LICENSE	3e842abf8678a10826efa679dfff8cd18b8c110025b65104edf2b8ce582dca27
+go.opentelemetry.io/otel/trace	LICENSE	3e842abf8678a10826efa679dfff8cd18b8c110025b65104edf2b8ce582dca27
+go.yaml.in/yaml/v4	LICENSE	29da74aae62e8aaa1b56cbbe117ef9688fee4172a7913071ae03646bcf841ec9
+go.yaml.in/yaml/v4	NOTICE	f56cd2f2df24ffec1cc4da443666feaba46a52144253fbf6a6f02c871e1e1418
+golang.org/x/oauth2	LICENSE	ab93506cccbbd048ece3881a1390539f3315fc804f23f67952644a0d7364ef37
+golang.org/x/sync	LICENSE	ab93506cccbbd048ece3881a1390539f3315fc804f23f67952644a0d7364ef37
+golang.org/x/sync	PATENTS	d2f308f1a66503dc7efbdb1a602503e9d48a7dffbf80e9efb951101bead11fe2
+golang.org/x/sys	LICENSE	ab93506cccbbd048ece3881a1390539f3315fc804f23f67952644a0d7364ef37
+golang.org/x/sys	PATENTS	d2f308f1a66503dc7efbdb1a602503e9d48a7dffbf80e9efb951101bead11fe2
+golang.org/x/time	LICENSE	ab93506cccbbd048ece3881a1390539f3315fc804f23f67952644a0d7364ef37
+golang.org/x/time	PATENTS	d2f308f1a66503dc7efbdb1a602503e9d48a7dffbf80e9efb951101bead11fe2
+std	LICENSE	ab93506cccbbd048ece3881a1390539f3315fc804f23f67952644a0d7364ef37
