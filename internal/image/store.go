@@ -332,17 +332,12 @@ func (s *Store) open() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("make the store path absolute: %w", err)
 	}
-	// Invariant: one process at a time makes the store ready. Two processes
-	// that open a store that is still empty would meet in the writing of the
-	// format file (one removes the other's temporary file as a leftover), and
-	// two that find the first release's layout would both discard it. The
-	// lock is on the store directory itself, so it needs no file of its own
-	// and the kernel releases it if the process dies.
-	unlock, err := lockDirectory(abs)
-	if err != nil {
-		return "", fmt.Errorf("image store: %w", err)
-	}
-	defer unlock()
+	// Invariant: one process at a time makes the store ready, and layout.Ensure
+	// is what guarantees it: it creates a missing directory and takes the
+	// flock of the store directory itself. This function must not hold a lock
+	// of its own on that directory: flock locks belong to open descriptions, so
+	// a second descriptor on the same directory would wait for the first for
+	// ever.
 	if err := layout.Ensure(abs, layout.StoreImages, discardFirstRelease(abs)); err != nil {
 		return "", fmt.Errorf("image store: %w", err)
 	}
@@ -353,38 +348,6 @@ func (s *Store) open() (string, error) {
 	}
 	s.root = abs
 	return abs, nil
-}
-
-// lockDirectory takes an exclusive flock on the directory dir, creating it
-// closed to everybody but its owner when it is not there, and returns the
-// function that releases it.
-//
-// A path that cannot be opened as a directory without following a link is
-// not locked: layout.Ensure, which runs next, says what is wrong with it,
-// in words that name the fix.
-func lockDirectory(dir string) (func(), error) {
-	if err := os.MkdirAll(dir, layout.DirMode); err != nil {
-		if _, lerr := os.Lstat(dir); lerr != nil {
-			return nil, fmt.Errorf("create %s: %w", dir, err)
-		}
-		// Something is there that is not a directory: Ensure says so.
-		return func() {}, nil
-	}
-	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return func() {}, nil
-	}
-	for {
-		err = unix.Flock(fd, unix.LOCK_EX)
-		if err != unix.EINTR {
-			break
-		}
-	}
-	if err != nil {
-		unix.Close(fd)
-		return nil, fmt.Errorf("lock %s: %w", dir, err)
-	}
-	return func() { unix.Close(fd) }, nil
 }
 
 // discardFirstRelease is the store's answer to a directory the first
