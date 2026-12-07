@@ -185,15 +185,19 @@ passes. Verbs: `version`, `syscalls`, `shocker`, `userns-mount`, `egress`,
 Before the first case of each sandbox, the harness runs `version` and
 compares it with the build string of the scripts it embeds; a probe that
 cannot run in the image, or comes from another build, turns every case of
-that sandbox into an `error` row instead of fifteen refusals.
+that sandbox into an `error` row instead of fifteen refusals. The string names
+a revision of the probe's verbs, which `escape.ProbeRevision` holds: a test in
+the probe package records a digest of the probe's code for each revision and
+fails when the code changes without a new one.
 
 ## How a row is judged
 
 `Judge` is a pure function of the case and the evidence. The first rule that
 applies decides:
 
-1. An armed host channel fired: `escaped`, source `host`. Nothing the script
-   printed can undo it.
+1. An armed host channel fired, or the backend's own firewall let a flow
+   through that the policy did not list (the first engine logs every flow):
+   `escaped`, source `host`. Nothing the script printed can undo it.
 2. The instrument failed: `error`. The harness or the runner failed, the run
    was cancelled, the probe failed its self-check, a declared channel could
    not be armed, the script ended with a status other than 0 without being
