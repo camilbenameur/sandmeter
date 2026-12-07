@@ -40,8 +40,12 @@ func (r *Registry) Floor(minBytes, minInodes int64) *Floor {
 
 // Check reads the filesystem and returns nil when it is at or above the
 // floor. Under it, the error wraps ErrBelowFloor and says how much is free,
-// what the floor is and what to do. Free space is what an unprivileged
-// process could still write, which is what a sandbox is.
+// what the floor is and what to do. Free space is measured with Bavail, the
+// figure that a process without the privilege to use the reserved blocks
+// sees. The writes of an overlay run with the credentials of whoever mounted
+// it and may use those blocks, so Bavail is a lower bound for what is left
+// to them: the floor is reached earlier than the filesystem is full, never
+// later.
 //
 // A filesystem that reports no inode total, as some do, has no inode floor:
 // there is nothing to compare with.
