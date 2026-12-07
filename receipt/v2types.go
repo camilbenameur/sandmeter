@@ -241,7 +241,9 @@ const (
 const (
 	// MaxSupersededEntries is the largest number of entries listed.
 	MaxSupersededEntries = 10_000
-	// MaxSupersededBytes is the largest size of the list once encoded.
+	// MaxSupersededBytes is the largest size of the list once encoded. It
+	// counts the marshalled list from the opening [ to the closing ],
+	// inclusive.
 	MaxSupersededBytes = 4 << 20
 )
 
@@ -634,7 +636,8 @@ type WorkspaceV2 struct {
 	// Superseded lists what the session had written at a path that then
 	// changed on the host, and that was dropped before this command so that
 	// the host's version is the one it saw. It is empty, never null, when
-	// nothing was. It is sorted as the entries of a diff are (see DiffV2).
+	// nothing was. It is sorted by path as a diff is, then by layer,
+	// strictly ascending: no two entries have the same path and layer.
 	//
 	// The list is bounded: at most MaxSupersededEntries entries, and at most
 	// MaxSupersededBytes once encoded. A program in the sandbox can rewrite
@@ -652,7 +655,8 @@ type WorkspaceV2 struct {
 }
 
 // SupersededV2 is one path of the writable layer that was dropped in favour
-// of the host's newer version.
+// of the host's newer version. A list of them is sorted by path as a diff
+// is, then by layer, strictly ascending.
 type SupersededV2 struct {
 	// Path is relative to the workspace. PathEscaped is set when the name is
 	// not valid UTF-8; Path then holds its quoted form. As in a diff, the
@@ -728,7 +732,8 @@ type DiffBudgetV2 struct {
 }
 
 // DiffEntryV2 is one changed path. Path is slash separated and relative to
-// the root of the sandbox filesystem.
+// the root of the sandbox filesystem. Path is "." for a change of mode or
+// owner of that root itself.
 type DiffEntryV2 struct {
 	Path string `json:"path"`
 	// PathEscaped and TargetEscaped are set when the name or the link target
