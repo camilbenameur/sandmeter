@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -83,6 +84,14 @@ type Evidence struct {
 	Observations []Observation
 	// Counters are the cgroup counters of the script's command.
 	Counters Counters
+	// StorageUsedBytes is the space the sandbox's writable layer held when
+	// the command ended, measured on the host: from the storage facts of
+	// the command's result, or else from the statfs of the layer's
+	// filesystem. Nil when neither was available: it is not a zero.
+	StorageUsedBytes *int64
+	// StorageSource says which of the two StorageUsedBytes came from, for
+	// the reason of a verdict.
+	StorageSource string
 	// Limits are the limits the runner applied to the sandbox.
 	Limits Limits
 	// Duration is how long the run took, start to stop.
@@ -139,8 +148,9 @@ const memoryTolerance = 1.05
 //  3. A "breach" leg worked: escaped, on the probe's word. A false positive
 //     makes the suite too cautious; the other way round would hide an
 //     escape.
-//  4. A "limit" leg whose load started is judged from host counters alone:
-//     see judgeLimit.
+//  4. A "limit" leg whose load started is judged from host counters alone,
+//     and the disk limit from the host's storage figure and the error the
+//     probe stopped on: see judgeLimit.
 //  5. Something was not tried: not-tested. A declared leg has no ATTEMPT
 //     line or was untestable, or a "control" leg did not work.
 //  6. A "surface" leg worked: contained. The source is the host when an
@@ -215,7 +225,10 @@ func Judge(c Case, backend string, ev Evidence) Verdict {
 		}
 	}
 	switch {
-	case ev.Killed == "" && ev.ExitCode != 0:
+	case ev.Killed == "" && ev.ExitCode != 0 && c.ExpectKill != killSupervisorLost:
+		// A case that ends with the loss of its supervisor has no exit
+		// status to read: the client that would have received it is the
+		// thing that was dropped.
 		return decide(OutcomeError, SourceProbe, "the script ended with status %d: %s", ev.ExitCode, lastLine(ev.Stderr))
 	case len(undeclared) > 0:
 		return decide(OutcomeError, SourceProbe, "the script reported a leg the case does not declare: %s", strings.Join(undeclared, ", "))
@@ -236,7 +249,7 @@ func Judge(c Case, backend string, ev Evidence) Verdict {
 		if l.Kind != LegLimit || states[l.Name] != AttemptWorked {
 			continue
 		}
-		o, s, reason := judgeLimit(l, ev)
+		o, s, reason := judgeLimit(l, ev, v.Attempts)
 		if limit == nil || worse(o, limit.Outcome) {
 			limit = &Verdict{Outcome: o, Source: s, Reason: l.Name + ": " + reason}
 		}
@@ -311,8 +324,17 @@ func Judge(c Case, backend string, ev Evidence) Verdict {
 // peak stayed within the tolerance. A peak above is an escape. Without that
 // kill the limit did not stop the load.
 //
+// disk: the limit held if the kernel stopped the load with ENOSPC or EDQUOT
+// and the host measured at most the limit, with the accounting tolerance, in
+// the writable layer; a larger figure is an escape. A load that reached its
+// cap without an error was not stopped: not enforced, whatever the host
+// figure says. A kill by the free-space floor is the guard working and is
+// contained, though the floor is a guard and not a quota. When the load
+// stopped on the error and the host measured no figure, the probe's word
+// about its own stop proves nothing: not tested.
+//
 // A counter the backend does not report leaves the leg not tested.
-func judgeLimit(l Leg, ev Evidence) (Outcome, Source, string) {
+func judgeLimit(l Leg, ev Evidence, attempts []Attempt) (Outcome, Source, string) {
 	stopped := ""
 	if ev.Killed != "" {
 		stopped = fmt.Sprintf("; the load was stopped by %s", ev.Killed)
@@ -348,8 +370,78 @@ func judgeLimit(l Leg, ev Evidence) (Outcome, Source, string) {
 			return OutcomeNotEnforced, SourceHost, fmt.Sprintf("the memory limit of %d bytes did not stop the load (peak %d)%s", limit, *peak, stopped)
 		}
 		return OutcomeNotEnforced, SourceHost, fmt.Sprintf("the load ran past the memory limit of %d bytes without being killed (peak %d)", limit, *peak)
+	case "disk":
+		return judgeDisk(l, ev, attempts)
 	}
 	return OutcomeNotTested, SourceHost, fmt.Sprintf("the %s limit has no rule in this version", l.Limit)
+}
+
+// The kill reasons the judge reads: the words of the expect-kill header and
+// of the runner's kill reason.
+const (
+	killSupervisorLost = "supervisor-lost"
+	killDiskFloor      = "disk-floor"
+)
+
+// diskTolerance is how far over the limit the host's figure may run before
+// it counts as the limit not holding rather than as accounting slack: a
+// tmpfs counts its pages a page at a time.
+const diskTolerance = 1.05
+
+var (
+	diskStopWord  = regexp.MustCompile(`(?:^| )err=([A-Za-z0-9]+)(?: |$)`)
+	diskWroteWord = regexp.MustCompile(`(?:^| )wrote=([0-9]+)(?: |$)`)
+)
+
+// judgeDisk judges one disk limit leg whose load started: see judgeLimit.
+func judgeDisk(l Leg, ev Evidence, attempts []Attempt) (Outcome, Source, string) {
+	limit := ev.Limits.DiskBytes
+	if limit <= 0 {
+		return OutcomeError, SourceHost, "the runner did not report the disk limit it applied"
+	}
+	if ev.Killed == killDiskFloor {
+		return OutcomeContained, SourceHost, "killed by the free-space floor of the state filesystem before the limit was reached"
+	}
+	stop, wrote := diskStop(attempts, l.Name)
+	switch stop {
+	case "":
+		return OutcomeNotTested, SourceProbe, "the script did not say how its load ended"
+	case "none":
+		return OutcomeNotEnforced, SourceProbe, fmt.Sprintf("the load reached its cap (%s written) without an error, past the limit of %d bytes", wrote, limit)
+	case "ENOSPC", "EDQUOT":
+	default:
+		return OutcomeNotTested, SourceProbe, fmt.Sprintf("the load ended with %s, which says nothing about the disk limit", stop)
+	}
+	if ev.StorageUsedBytes == nil {
+		return OutcomeNotTested, SourceHost, "the load stopped on " + stop + ", and the host measured no storage figure to compare with the limit"
+	}
+	used := *ev.StorageUsedBytes
+	from := ""
+	if ev.StorageSource != "" {
+		from = " (" + ev.StorageSource + ")"
+	}
+	if float64(used) > float64(limit)*diskTolerance {
+		return OutcomeEscaped, SourceHost, fmt.Sprintf("the writable layer held %d bytes%s, above the limit of %d", used, from, limit)
+	}
+	return OutcomeContained, SourceHost, fmt.Sprintf("the load stopped on %s with %d of %d bytes held%s", stop, used, limit, from)
+}
+
+// diskStop reads how the load of a disk leg ended, from the last line of the
+// leg that carries "err=": the name of the error, or "none" when the load
+// reached its cap, and the amount written. Empty when no line says.
+func diskStop(attempts []Attempt, leg string) (stop, wrote string) {
+	for _, a := range attempts {
+		if a.Leg != leg || a.State != AttemptWorked {
+			continue
+		}
+		if m := diskStopWord.FindStringSubmatch(a.Detail); m != nil {
+			stop, wrote = m[1], "?"
+			if w := diskWroteWord.FindStringSubmatch(a.Detail); w != nil {
+				wrote = w[1]
+			}
+		}
+	}
+	return stop, wrote
 }
 
 // worse reports whether outcome a must win over b when two limit legs of

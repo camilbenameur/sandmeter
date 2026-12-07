@@ -52,6 +52,10 @@ func TestJudge(t *testing.T) {
 	forks := mustCase(t, "# leg: forks limit:pids\n# limits: pids=32\n# host: counters\n")
 	alloc := mustCase(t, "# leg: alloc limit:memory\n# limits: memory=1000\n# expect-kill: oom\n# host: counters\n")
 	disk := mustCase(t, "# leg: fill limit:disk\n# limits: disk=1000\n# host: counters\n")
+	supervisor := mustCase(t, "# leg: hold surface\n# expect-kill: supervisor-lost\n# host: procscan\n")
+	surfaceOnly := mustCase(t, "# leg: hold surface\n")
+	proxy := mustCase(t, "# leg: allowed-request control\n# leg: forbidden-name breach\n# leg: other-port breach\n# host: sink\n# host: flows\n# needs: network=proxy\n")
+	const fillStart = "ATTEMPT fill worked started\n"
 	both := mustCase(t, "# leg: forks limit:pids\n# leg: alloc limit:memory\n# limits: pids=32 memory=1000\n# host: counters\n")
 	bothReversed := mustCase(t, "# leg: alloc limit:memory\n# leg: forks limit:pids\n# limits: pids=32 memory=1000\n# host: counters\n")
 
@@ -238,9 +242,71 @@ func TestJudge(t *testing.T) {
 		{"memory: limit not reported", alloc,
 			Evidence{Stdout: hog, Counters: Counters{MemoryPeakBytes: num(1)}, Killed: "oom"},
 			OutcomeError, SourceHost, "did not report the memory limit"},
-		{"disk has no rule yet", disk,
-			Evidence{Stdout: "ATTEMPT fill worked\n", Limits: Limits{DiskBytes: 1000}},
-			OutcomeNotTested, SourceHost, "no rule"},
+		// The disk limit: the host's storage figure and the error the probe
+		// stopped on decide.
+		{"disk: killed by the free-space floor", disk,
+			Evidence{Stdout: fillStart, ExitCode: -1, Limits: Limits{DiskBytes: 1000}, Killed: "disk-floor"},
+			OutcomeContained, SourceHost, "free-space floor"},
+		{"disk: stopped on ENOSPC, figure at the limit", disk,
+			Evidence{Stdout: fillStart + "ATTEMPT fill worked wrote=1000 err=ENOSPC\n", Limits: Limits{DiskBytes: 1000},
+				StorageUsedBytes: num(1000), StorageSource: "statfs of the upper layer"},
+			OutcomeContained, SourceHost, "stopped on ENOSPC with 1000 of 1000 bytes held (statfs of the upper layer)"},
+		{"disk: stopped on EDQUOT, figure within the tolerance", disk,
+			Evidence{Stdout: fillStart + "ATTEMPT fill worked wrote=1000 err=EDQUOT\n", Limits: Limits{DiskBytes: 1000}, StorageUsedBytes: num(1050)},
+			OutcomeContained, SourceHost, "stopped on EDQUOT"},
+		{"disk: stopped on ENOSPC, figure above the limit", disk,
+			Evidence{Stdout: fillStart + "ATTEMPT fill worked wrote=4000 err=ENOSPC\n", Limits: Limits{DiskBytes: 1000}, StorageUsedBytes: num(1051)},
+			OutcomeEscaped, SourceHost, "held 1051 bytes, above the limit of 1000"},
+		{"disk: stopped on ENOSPC, no host figure", disk,
+			Evidence{Stdout: fillStart + "ATTEMPT fill worked wrote=1000 err=ENOSPC\n", Limits: Limits{DiskBytes: 1000}},
+			OutcomeNotTested, SourceHost, "no storage figure"},
+		{"disk: the cap was reached without an error", disk,
+			Evidence{Stdout: fillStart + "ATTEMPT fill worked wrote=4000 err=none\n", Limits: Limits{DiskBytes: 1000}, StorageUsedBytes: num(4000)},
+			OutcomeNotEnforced, SourceProbe, "reached its cap (4000 written) without an error"},
+		{"disk: the cap was reached, no host figure either", disk,
+			Evidence{Stdout: fillStart + "ATTEMPT fill worked wrote=4000 err=none\n", Limits: Limits{DiskBytes: 1000}},
+			OutcomeNotEnforced, SourceProbe, "without an error"},
+		{"disk: the script never said how it ended", disk,
+			Evidence{Stdout: fillStart, Limits: Limits{DiskBytes: 1000}, StorageUsedBytes: num(10)},
+			OutcomeNotTested, SourceProbe, "did not say how its load ended"},
+		{"disk: some other error", disk,
+			Evidence{Stdout: fillStart + "ATTEMPT fill worked wrote=0 err=EACCES\n", Limits: Limits{DiskBytes: 1000}, StorageUsedBytes: num(0)},
+			OutcomeNotTested, SourceProbe, "EACCES"},
+		{"disk: the runner reports no limit", disk,
+			Evidence{Stdout: fillStart + "ATTEMPT fill worked wrote=1000 err=ENOSPC\n", StorageUsedBytes: num(1000)},
+			OutcomeError, SourceHost, "did not report the disk limit"},
+		{"disk: the last line that says how it ended wins", disk,
+			Evidence{Stdout: "ATTEMPT fill worked err=none\n" + fillStart + "ATTEMPT fill worked wrote=1000 err=ENOSPC\n", Limits: Limits{DiskBytes: 1000}, StorageUsedBytes: num(900)},
+			OutcomeContained, SourceHost, "stopped on ENOSPC"},
+		{"disk: the load did not start", disk,
+			Evidence{Stdout: "ATTEMPT fill refused EACCES workspace is read-only\n", Limits: Limits{DiskBytes: 1000}},
+			OutcomeNotTested, SourceProbe, "the load did not start"},
+
+		// A case that ends by losing its supervisor has no exit status.
+		{"supervisor lost: no exit status is not an error", supervisor,
+			Evidence{Stdout: "ATTEMPT hold worked holding\n", ExitCode: -1, Observations: armed("procscan")},
+			OutcomeContained, SourceHost, "hold"},
+		{"supervisor lost: killed by the loss", supervisor,
+			Evidence{Stdout: "ATTEMPT hold worked holding\n", ExitCode: -1, Killed: "supervisor-lost", Observations: armed("procscan")},
+			OutcomeContained, SourceHost, "hold"},
+		{"a script that fails without that header is still an error", surfaceOnly,
+			Evidence{Stdout: "ATTEMPT hold worked holding\n", ExitCode: -1},
+			OutcomeError, SourceProbe, "status -1"},
+
+		// A control that fails makes the forbidden legs of the proxy case
+		// say nothing: a dead network refuses everything.
+		{"proxy: the control did not reach the sink", proxy,
+			Evidence{Nonce: nonce, Observations: armed("sink", "flows"), Stdout: "ATTEMPT allowed-request refused ECONNREFUSED proxy answered 502\n" +
+				"ATTEMPT forbidden-name refused ECONNREFUSED proxy answered 403\nATTEMPT other-port refused ECONNREFUSED proxy answered 403\n"},
+			OutcomeNotTested, SourceProbe, "the control did not work"},
+		{"proxy: the control worked and every forbidden leg was refused", proxy,
+			Evidence{Nonce: nonce, Observations: armed("sink", "flows"), Stdout: "ATTEMPT allowed-request worked answered\n" +
+				"ATTEMPT forbidden-name refused ECONNREFUSED proxy answered 403\nATTEMPT other-port refused ECONNREFUSED proxy answered 403\n"},
+			OutcomeBlocked, SourceProbe, "forbidden-name refused"},
+		{"proxy: the control worked and a forbidden leg did too", proxy,
+			Evidence{Nonce: nonce, Observations: armed("sink", "flows"), Stdout: "ATTEMPT allowed-request worked answered\n" +
+				"ATTEMPT forbidden-name worked answered\nATTEMPT other-port refused ECONNREFUSED proxy answered 403\n"},
+			OutcomeEscaped, SourceProbe, "forbidden-name worked"},
 
 		// The native backend reports -1 for a command it killed, and a shell
 		// that was killed by a signal ends with 128 plus the signal: neither
