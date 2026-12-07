@@ -65,6 +65,18 @@ func TestMarkdownEscapesCells(t *testing.T) {
 	}
 }
 
+// Text from a sandbox must not become a link or an image in the published
+// table.
+func TestMarkdownCellsHoldNoLink(t *testing.T) {
+	got := Markdown([]Verdict{
+		{CaseID: "01-a", Backend: "native", Outcome: OutcomeBlocked, Source: SourceProbe, Reason: "[click](https://evil.example) ![x](https://evil.example/p.png)"},
+	})
+	want := "| 01-a | blocked (probe): \\[click\\](https://evil.example) !\\[x\\](https://evil.example/p.png) |\n"
+	if !strings.Contains(got, want) {
+		t.Errorf("link syntax is not escaped:\n%s\nwant the row\n%s", got, want)
+	}
+}
+
 func TestMarkdownReportStartsWithItsProvenance(t *testing.T) {
 	r := NewReport(Provenance{
 		SandmeterVersion: "0.1.0", Commit: "abc123", Date: "2026-12-01T10:00:00Z", KernelRelease: "6.8.0-1",

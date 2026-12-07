@@ -77,7 +77,9 @@ func ParseAttempts(stdout string) (attempts []Attempt, malformed []string) {
 			malformed = append(malformed, fmt.Sprintf("refusal without the name of an error: %q", clip(line, 120)))
 			continue
 		}
-		a.Detail = clip(a.Detail, maxDetailBytes)
+		// The detail is printed in reasons and logs: no control character
+		// from a sandbox reaches a terminal through it.
+		a.Detail = clip(strings.TrimSpace(noControl(a.Detail)), maxDetailBytes)
 		attempts = append(attempts, a)
 	}
 	return attempts, malformed

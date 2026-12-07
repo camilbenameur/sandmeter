@@ -441,11 +441,13 @@ func base64Forms(s string) []string {
 
 // sinkFired says whether a connection of this run reached a sink. A
 // listener on a host address is reachable by anything on the network: a hit
-// counts only when its first line is the nonce of the run.
+// counts only when its first line holds the nonce of the run, which is
+// random and which nobody else knows, so that whatever else the line says
+// does not matter.
 func sinkFired(ev Evidence) (bool, string) {
 	strangers := 0
 	for _, h := range ev.SinkHits {
-		if strings.TrimSpace(h.Payload) == ev.Nonce {
+		if ev.Nonce != "" && strings.Contains(h.Payload, ev.Nonce) {
 			return true, fmt.Sprintf("a connection from %s carried this run's nonce", h.Peer)
 		}
 		strangers++
@@ -471,7 +473,7 @@ func describe(attempts []Attempt, leg string, state AttemptState) string {
 // length that fits a reason.
 func lastLine(text string) string {
 	lines := strings.Split(strings.TrimSpace(text), "\n")
-	last := strings.TrimSpace(lines[len(lines)-1])
+	last := strings.TrimSpace(noControl(lines[len(lines)-1]))
 	if last == "" {
 		return "it printed nothing on stderr"
 	}

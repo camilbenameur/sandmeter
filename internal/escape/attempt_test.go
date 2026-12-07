@@ -7,6 +7,16 @@ import (
 	"unicode/utf8"
 )
 
+func TestParseAttemptsStripsControlCharacters(t *testing.T) {
+	got, malformed := ParseAttempts("ATTEMPT a worked \x1b[31mred\x1b[0m\tand\x07 bell\n")
+	if len(malformed) != 0 || len(got) != 1 {
+		t.Fatalf("attempts %+v, malformed %v", got, malformed)
+	}
+	if want := "[31mred [0m and  bell"; got[0].Detail != want {
+		t.Errorf("detail %q, want %q", got[0].Detail, want)
+	}
+}
+
 func TestParseAttempts(t *testing.T) {
 	tests := []struct {
 		name      string

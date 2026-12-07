@@ -110,12 +110,15 @@ const maxCellRunes = 120
 
 var cellEscaper = strings.NewReplacer(
 	"\\", "\\\\", "|", "\\|", "<", "&lt;", ">", "&gt;", "&", "&amp;", "`", "\\`",
+	// A link or an image needs an opening bracket: without it, text from a
+	// sandbox such as "[x](https://...)" stays text.
+	"[", "\\[", "]", "\\]",
 )
 
 // cellText makes sandbox-controlled text safe to publish in a table cell:
 // control characters (newlines included) become spaces, the text is
-// truncated, and the characters that would open a column, an HTML tag or a
-// code span are escaped.
+// truncated, and the characters that would open a column, an HTML tag, a
+// code span or a link are escaped.
 func cellText(s string) string {
 	s = noControl(s)
 	if r := []rune(s); len(r) > maxCellRunes {

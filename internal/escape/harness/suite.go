@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/camilbenameur/sandmeter/internal/escape"
 )
@@ -407,6 +408,12 @@ func probeCheck(res Result) string {
 
 func firstLine(s string) string {
 	line, _, _ := strings.Cut(strings.TrimSpace(s), "\n")
+	line = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, line)
 	if len(line) > 200 {
 		line = line[:200]
 	}

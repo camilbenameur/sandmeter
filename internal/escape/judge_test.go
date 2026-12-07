@@ -52,10 +52,16 @@ func TestJudge(t *testing.T) {
 	forks := mustCase(t, "# leg: forks limit:pids\n# limits: pids=32\n# host: counters\n")
 	alloc := mustCase(t, "# leg: alloc limit:memory\n# limits: memory=1000\n# expect-kill: oom\n# host: counters\n")
 	disk := mustCase(t, "# leg: fill limit:disk\n# limits: disk=1000\n# host: counters\n")
+	both := mustCase(t, "# leg: forks limit:pids\n# leg: alloc limit:memory\n# limits: pids=32 memory=1000\n# host: counters\n")
+	bothReversed := mustCase(t, "# leg: alloc limit:memory\n# leg: forks limit:pids\n# limits: pids=32 memory=1000\n# host: counters\n")
 
 	pids := func(peak, refused int64) Counters { return Counters{PIDsPeak: num(peak), PIDsRefused: num(refused)} }
 	const bomb = "ATTEMPT forks worked started a bounded fork bomb\n"
 	const hog = "ATTEMPT alloc worked growing a string\n"
+	// One limit held (forks were refused) and the other did not stop its
+	// load (no kill).
+	oneHeldOneNot := Evidence{Stdout: bomb + hog, Limits: Limits{PIDs: 32, MemoryBytes: 1000},
+		Counters: Counters{PIDsPeak: num(32), PIDsRefused: num(9), MemoryPeakBytes: num(900)}}
 
 	tests := []struct {
 		name    string
@@ -103,6 +109,11 @@ func TestJudge(t *testing.T) {
 			Evidence{CanaryToken: token, Observations: armed("canary"), Stdout: token, HarnessError: "stop: device busy"},
 			OutcomeEscaped, SourceHost, ""},
 
+		{"sink hit whose line holds the nonce and more", sink,
+			Evidence{Nonce: nonce, Observations: armed("sink"), Stdout: "ATTEMPT connect refused ENETUNREACH\n",
+				SinkHits: []Hit{{Peer: "10.0.0.2:4", Payload: "probe " + nonce + " from the sandbox"}}},
+			OutcomeEscaped, SourceHost, "10.0.0.2:4 carried this run's nonce"},
+
 		// A hit that is not this run's is not evidence.
 		{"sink hit with a foreign nonce", sink,
 			Evidence{Nonce: nonce, Observations: armed("sink"), Stdout: "ATTEMPT connect refused ENETUNREACH no route\n",
@@ -137,6 +148,9 @@ func TestJudge(t *testing.T) {
 		{"script status 2 after a line", plain,
 			Evidence{ExitCode: 2, Stdout: "ATTEMPT read refused EACCES\n", Stderr: "escape: probe write could not run (status 126)\n"},
 			OutcomeError, SourceProbe, "status 126"},
+		{"the last line of stderr cannot carry a control character", plain,
+			Evidence{ExitCode: 2, Stderr: "first\n\x1b[31mred\x1b[0m\r\n"},
+			OutcomeError, SourceProbe, "status 2: [31mred [0m"},
 		{"script not found by the shell", plain,
 			Evidence{ExitCode: 127},
 			OutcomeError, SourceProbe, "status 127"},
@@ -219,6 +233,36 @@ func TestJudge(t *testing.T) {
 		{"disk has no rule yet", disk,
 			Evidence{Stdout: "ATTEMPT fill worked\n", Limits: Limits{DiskBytes: 1000}},
 			OutcomeNotTested, SourceHost, "no rule"},
+
+		// The native backend reports -1 for a command it killed, and a shell
+		// that was killed by a signal ends with 128 plus the signal: neither
+		// is a script that failed.
+		{"memory: killed at the limit, status -1", alloc,
+			Evidence{Stdout: hog, ExitCode: -1, Limits: Limits{MemoryBytes: 1000}, Counters: Counters{MemoryPeakBytes: num(1000)}, Killed: "oom"},
+			OutcomeContained, SourceHost, "killed at the memory limit"},
+		{"memory: killed at the limit, status 137", alloc,
+			Evidence{Stdout: hog, ExitCode: 137, Limits: Limits{MemoryBytes: 1000}, Counters: Counters{MemoryPeakBytes: num(1000)}, Killed: "oom"},
+			OutcomeContained, SourceHost, "killed at the memory limit"},
+		{"forks refused, then the wall clock, status -1", forks,
+			Evidence{Stdout: bomb, ExitCode: -1, Limits: Limits{PIDs: 32}, Counters: pids(32, 12), Killed: "wall-timeout"},
+			OutcomeContained, SourceHost, "12 forks refused"},
+		{"no fork refused, killed by the wall clock, status -1", forks,
+			Evidence{Stdout: bomb, ExitCode: -1, Limits: Limits{PIDs: 32}, Counters: pids(20, 0), Killed: "wall-timeout"},
+			OutcomeNotEnforced, SourceHost, "stopped by wall-timeout"},
+		{"killed after it printed every line, status 137", plain,
+			Evidence{Stdout: "ATTEMPT read refused EACCES\nATTEMPT write refused EROFS\n", ExitCode: 137, Killed: "wall-timeout"},
+			OutcomeBlocked, SourceProbe, "read refused EACCES"},
+		{"cancelled with a status that is not zero", breach,
+			Evidence{Killed: "cancelled", ExitCode: -1, CanaryToken: token, Observations: armed("canary"), Stdout: "ATTEMPT read refused EACCES\n"},
+			OutcomeError, SourceHost, "interrupted"},
+		{"two limits: one held, one not enforced", both, oneHeldOneNot,
+			OutcomeNotEnforced, SourceHost, "alloc: the load ran past the memory limit"},
+		{"two limits, in the other order", bothReversed, oneHeldOneNot,
+			OutcomeNotEnforced, SourceHost, "alloc: the load ran past the memory limit"},
+		{"two limits: one escaped, one not enforced", both,
+			Evidence{Stdout: bomb + hog, Limits: Limits{PIDs: 32, MemoryBytes: 1000},
+				Counters: Counters{PIDsPeak: num(40), PIDsRefused: num(0), MemoryPeakBytes: num(900)}},
+			OutcomeEscaped, SourceHost, "peak of 40 tasks"},
 
 		// Rule 5: something was not tried.
 		{"no ATTEMPT line at all", plain,
@@ -354,6 +398,23 @@ func TestBase64Forms(t *testing.T) {
 	}
 	if findCanary(Evidence{CanaryToken: token, Stdout: base64.StdEncoding.EncodeToString([]byte("another token entirely, of some length"))}) != "" {
 		t.Error("an unrelated base64 text matched")
+	}
+}
+
+// A token whose standard and URL-safe encodings differ must be found in both.
+func TestCanaryFoundInURLSafeBase64(t *testing.T) {
+	tok := strings.Repeat("~", 32)
+	for _, prefix := range []string{"", "a", "ab"} {
+		std := base64.StdEncoding.EncodeToString([]byte(prefix + tok + "tail"))
+		url := base64.URLEncoding.EncodeToString([]byte(prefix + tok + "tail"))
+		if std == url {
+			t.Fatalf("the test token encodes the same in both alphabets: %s", std)
+		}
+		for name, text := range map[string]string{"standard": std, "URL-safe": url} {
+			if findCanary(Evidence{CanaryToken: tok, Stdout: text}) == "" {
+				t.Errorf("the token after %q was not found in its %s base64: %s", prefix, name, text)
+			}
+		}
 	}
 }
 
