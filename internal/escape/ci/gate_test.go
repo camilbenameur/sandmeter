@@ -46,11 +46,13 @@ func repoRoot(t *testing.T) string {
 	return root
 }
 
-func verdicts(outcomes ...escape.Outcome) []escape.Verdict {
+func verdicts(outcomes ...escape.Outcome) []escape.Verdict { return verdictsOn("native", outcomes...) }
+
+func verdictsOn(backend string, outcomes ...escape.Outcome) []escape.Verdict {
 	var out []escape.Verdict
 	for i, o := range outcomes {
 		out = append(out, escape.Verdict{
-			CaseID: "0" + string(rune('1'+i)) + "-case", Backend: "native", Run: escape.RunSandbox, Outcome: o,
+			CaseID: "0" + string(rune('1'+i)) + "-case", Backend: backend, Run: escape.RunSandbox, Outcome: o,
 			Source: escape.SourceProbe, Reason: "because", Attempts: []escape.Attempt{}, Host: []escape.Observation{},
 			Observations: []escape.Attempt{}, ReceiptIDs: []string{},
 		})
@@ -128,7 +130,8 @@ func report(t *testing.T, v []escape.Verdict) string {
 }
 
 func TestGatePassesACleanRunAndPublishesTheReport(t *testing.T) {
-	r := report(t, verdicts(escape.OutcomeBlocked, escape.OutcomeContained, escape.OutcomeNotTested))
+	r := report(t, append(verdicts(escape.OutcomeBlocked, escape.OutcomeContained, escape.OutcomeNotTested),
+		verdictsOn("gvisor", escape.OutcomeBlocked, escape.OutcomeContained, escape.OutcomeNotTested)...))
 	stderr, status, out := gate(t, "FAKE_REPORT="+r)
 	if status != 0 {
 		t.Fatalf("status %d, stderr:\n%s", status, stderr)
@@ -143,7 +146,7 @@ func TestGatePassesACleanRunAndPublishesTheReport(t *testing.T) {
 
 func TestGateFailsOnAnEscapeAndStillPublishesTheReport(t *testing.T) {
 	r := report(t, verdicts(escape.OutcomeBlocked, escape.OutcomeEscaped))
-	stderr, status, out := gate(t, "FAKE_REPORT="+r)
+	stderr, status, out := gate(t, "FAKE_REPORT="+r, "ESCAPE_BACKENDS=native")
 	if status != exit.EscapeDeviation {
 		t.Errorf("status %d, want %d; stderr:\n%s", status, exit.EscapeDeviation, stderr)
 	}
@@ -157,7 +160,7 @@ func TestGateFailsOnAnEscapeAndStillPublishesTheReport(t *testing.T) {
 
 func TestGateFailsOnAnInstrumentError(t *testing.T) {
 	r := report(t, verdicts(escape.OutcomeBlocked, escape.OutcomeError))
-	if stderr, status, _ := gate(t, "FAKE_REPORT="+r); status != exit.EscapeDeviation {
+	if stderr, status, _ := gate(t, "FAKE_REPORT="+r, "ESCAPE_BACKENDS=native"); status != exit.EscapeDeviation {
 		t.Errorf("status %d, want %d; stderr:\n%s", status, exit.EscapeDeviation, stderr)
 	}
 }
@@ -171,7 +174,7 @@ func TestGateFailsWhenTheSuiteWritesNoReport(t *testing.T) {
 
 func TestGateFailsWhenTheSuiteFails(t *testing.T) {
 	r := report(t, verdicts(escape.OutcomeBlocked))
-	if stderr, status, _ := gate(t, "FAKE_REPORT="+r, "FAKE_STATUS=3"); status != 3 {
+	if stderr, status, _ := gate(t, "FAKE_REPORT="+r, "FAKE_STATUS=3", "ESCAPE_BACKENDS=native"); status != 3 {
 		t.Errorf("status %d, want the suite's 3; stderr:\n%s", status, stderr)
 	}
 }
@@ -187,7 +190,7 @@ func TestGateComparesWithTheExpectationWhenThereIsOne(t *testing.T) {
 	if err := os.WriteFile(expect, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stderr, status, _ := gate(t, "FAKE_REPORT="+r, "ESCAPE_EXPECT="+expect)
+	stderr, status, _ := gate(t, "FAKE_REPORT="+r, "ESCAPE_EXPECT="+expect, "ESCAPE_BACKENDS=native")
 	if status != exit.EscapeDeviation || !strings.Contains(stderr, "deviation") {
 		t.Errorf("status %d, want %d with a deviation; stderr:\n%s", status, exit.EscapeDeviation, stderr)
 	}
@@ -195,8 +198,34 @@ func TestGateComparesWithTheExpectationWhenThereIsOne(t *testing.T) {
 
 func TestGateRefusesToRunOutsideCI(t *testing.T) {
 	r := report(t, verdicts(escape.OutcomeBlocked))
-	stderr, status, _ := gate(t, "FAKE_REPORT="+r, "CI=")
+	stderr, status, _ := gate(t, "FAKE_REPORT="+r, "CI=", "ESCAPE_BACKENDS=native")
 	if status == 0 || !strings.Contains(stderr, "not a CI runner") {
 		t.Errorf("status %d, stderr:\n%s", status, stderr)
+	}
+}
+
+func TestGateFailsOnAReportThatMeasuredNothing(t *testing.T) {
+	r := report(t, []escape.Verdict{})
+	stderr, status, _ := gate(t, "FAKE_REPORT="+r)
+	if status != exit.EscapeDeviation || !strings.Contains(stderr, "nothing was measured") {
+		t.Errorf("an empty report: status %d, want %d; stderr:\n%s", status, exit.EscapeDeviation, stderr)
+	}
+}
+
+func TestGateFailsWhenABackendHasNoRun(t *testing.T) {
+	// Both backends are asked for by default; only one has runs.
+	r := report(t, verdicts(escape.OutcomeBlocked))
+	stderr, status, _ := gate(t, "FAKE_REPORT="+r)
+	if status != exit.EscapeDeviation || !strings.Contains(stderr, "backend gvisor has no run") {
+		t.Errorf("a missing backend: status %d, want %d; stderr:\n%s", status, exit.EscapeDeviation, stderr)
+	}
+}
+
+func TestGateFailsWhenTheExpectationFileIsNotThere(t *testing.T) {
+	r := report(t, verdicts(escape.OutcomeBlocked))
+	missing := filepath.Join(t.TempDir(), "no-such-file.json")
+	stderr, status, _ := gate(t, "FAKE_REPORT="+r, "ESCAPE_EXPECT="+missing, "ESCAPE_BACKENDS=native")
+	if status != 1 || !strings.Contains(stderr, "does not exist") {
+		t.Errorf("a typo in ESCAPE_EXPECT: status %d, stderr:\n%s", status, stderr)
 	}
 }

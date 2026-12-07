@@ -233,9 +233,17 @@ outcome and source of each run per host key (or `*` for every host). CI
 compares every report with it: a changed row, a row with no run, a run with
 no row, and any `escaped` or `error` of the sandbox is a deviation, and a file
 that lists an escape of the sandbox does not parse. The comparison is made by
-`go run ./internal/escape/cmd/check [-expect FILE] REPORT.json`, which exits
-with status 5 on any deviation. `ci/gate.sh` runs the suite as root on both
-backends on a CI runner and then the checker; it refuses to run anywhere else.
+the checker, `internal/escape/cmd/check [-expect FILE] [-backends a,b]
+REPORT.json`, which exits with status 5 on any deviation. Build it with
+`go build` and run the binary: `go run` reports the status of the program it
+ran as 1. The checker also fails a report that holds no run of the sandbox (an
+empty array is not a clean run) and a backend that has no run, whether the
+report names it in its provenance or `-backends` does, so that a backend
+that vanished is not a backend nobody asked for. `ci/gate.sh` runs the suite
+as root on both backends on a CI runner and then the checker with
+`-backends`; it refuses to run anywhere else. `ESCAPE_EXPECT` names the
+expectation file and the gate fails when the file is not there; without it
+the gate uses `internal/escape/expected.json` if that exists.
 
 The suite lets sandboxed scripts try to change kernel settings of the host
 and listens on its addresses, so it refuses to start unless

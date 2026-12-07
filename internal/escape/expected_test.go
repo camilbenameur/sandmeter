@@ -90,6 +90,20 @@ func TestCompareDoesNotAskForBackendsThatWereNotRun(t *testing.T) {
 	}
 }
 
+// A backend the report says it ran, and that has no run at all, is a
+// vanished backend: its rows are missing, not "not asked for".
+func TestCompareAsksForTheBackendsOfTheProvenance(t *testing.T) {
+	x := expectedFor()
+	x.Hosts["ubuntu-24.04-amd64"] = append(x.Hosts["ubuntu-24.04-amd64"],
+		row(ModeLegacyRoot, "gvisor", RunSandbox, "01-a", OutcomeBlocked, SourceProbe))
+	r := sampleReport()
+	r.Provenance.Backends = []BackendProvenance{{Name: "native"}, {Name: "gvisor"}}
+	devs := Compare(r, x)
+	if len(devs) != 1 || devs[0].Backend != "gvisor" || !strings.Contains(devs[0].Message, "no such run") {
+		t.Errorf("deviations %v, want the missing run of gvisor", devs)
+	}
+}
+
 func TestExpectedRowsOfAnyHostAreOverriddenByTheHostsOwn(t *testing.T) {
 	x := Expected{Schema: ExpectedSchema, Hosts: map[string][]Expectation{
 		AnyHost: {

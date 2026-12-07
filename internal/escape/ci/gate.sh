@@ -18,8 +18,10 @@
 # Environment (all optional):
 #	ESCAPE_OUT      copy the JSON report to this path, for upload
 #	ESCAPE_BACKENDS backends to run, default native,gvisor
-#	ESCAPE_EXPECT   expectation file, default internal/escape/expected.json;
-#	                used only when the file exists
+#	ESCAPE_EXPECT   expectation file. When it is set, the file must exist. When
+#	                it is not, internal/escape/expected.json is used if it
+#	                exists, and the report is only checked for escapes and
+#	                errors otherwise
 #	SANDMETER_BIN   the sandmeter binary, default bin/sandmeter
 #	PROBE_BIN       the probe binary, default bin/sandmeter-probe
 #	SANDMETER_HOME  the state directory, default /var/lib/sandmeter
@@ -39,7 +41,17 @@ fi
 sandmeter=${SANDMETER_BIN:-bin/sandmeter}
 probe=${PROBE_BIN:-bin/sandmeter-probe}
 backends=${ESCAPE_BACKENDS:-native,gvisor}
-expect=${ESCAPE_EXPECT:-internal/escape/expected.json}
+expect=${ESCAPE_EXPECT:-}
+if [ -n "$expect" ]; then
+	# A path that was asked for and is not there is a typo, and the
+	# comparison it was meant to make must not be dropped silently.
+	if [ ! -f "$expect" ]; then
+		echo "escape gate: ESCAPE_EXPECT names $expect, which does not exist" >&2
+		exit 1
+	fi
+elif [ -f internal/escape/expected.json ]; then
+	expect=internal/escape/expected.json
+fi
 state=${SANDMETER_HOME:-/var/lib/sandmeter}
 
 for f in "$sandmeter" "$probe"; do
@@ -69,9 +81,9 @@ fi
 # Built, not run with "go run", which turns the checker's status into 1.
 go build -o "$work/check" ./internal/escape/cmd/check
 status=0
-if [ -f "$expect" ]; then
-	"$work/check" -expect "$expect" "$report" || status=$?
+if [ -n "$expect" ]; then
+	"$work/check" -backends "$backends" -expect "$expect" "$report" || status=$?
 else
-	"$work/check" "$report" || status=$?
+	"$work/check" -backends "$backends" "$report" || status=$?
 fi
 exit "$status"

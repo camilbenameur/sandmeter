@@ -125,9 +125,11 @@ func (d Deviation) String() string {
 //   - a run with no row for the host (neither under its key nor under
 //     AnyHost);
 //   - a run whose outcome or source differs from its row;
-//   - a row, of the report's mode and of a backend the report ran, with no
-//     run in the report (rows of other modes and of backends that were not
-//     asked for are not about this report);
+//   - a row, of the report's mode and of a backend the report says it ran
+//     (in its provenance or in one of its runs), with no run in the report:
+//     a backend that vanished altogether leaves its rows without a run, and
+//     must not read as a backend that was never asked for (rows of other
+//     modes and of backends the report does not name are not about it);
 //   - any run of the sandbox that escaped or ended in error, whatever the
 //     file says: an escape is never expected, and an error means the
 //     instrument failed and the row says nothing.
@@ -142,6 +144,9 @@ func Compare(r Report, x Expected) []Deviation {
 	}
 	hasRows := len(rows) > 0
 	backends := map[string]bool{}
+	for _, b := range r.Provenance.Backends {
+		backends[b.Name] = true
+	}
 	ran := map[[4]string]bool{}
 	for _, v := range r.Runs {
 		backends[v.Backend] = true
