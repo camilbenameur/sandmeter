@@ -9,8 +9,10 @@ import (
 
 // ProbeRevision is the revision of the probe's verbs: what each one does,
 // prints and exits with. Raise it with any such change, so that a probe
-// built before the change is not taken for one built after it.
-const ProbeRevision = 1
+// built before the change is not taken for one built after it. A test in the
+// probe package holds the digest of the probe's code for each revision and
+// fails when the code changes without a new one.
+const ProbeRevision = 2
 
 // ProbeBuild is the string "sandmeter-probe version" prints, and the string
 // the harness expects from the probe it installed in a sandbox. It names the
