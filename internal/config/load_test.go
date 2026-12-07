@@ -78,14 +78,38 @@ func TestLoadWithoutAFileIsBuiltin(t *testing.T) {
 			t.Errorf("%s: %+v, %v; want the built-in configuration", name, c, problems)
 		}
 	}
-	// A file that is not there is not judged by the directories that would
-	// hold it: nothing is read from them.
-	if err := os.Chmod(filepath.Dir(file), 0o777); err != nil {
-		t.Fatal(err)
-	}
-	c, problems := load(root, filepath.Join(filepath.Dir(file), "other.toml"), me())
-	if len(problems) != 0 || !reflect.DeepEqual(c, Builtin()) {
-		t.Errorf("no file in a directory others can write: %+v, %v", c, problems)
+}
+
+// TestLoadWithoutAFileUnderAWritableDirectoryIsRefused: whoever can write a
+// directory can remove the file from it, and the built-in configuration would
+// then replace everything the operator tightened.
+func TestLoadWithoutAFileUnderAWritableDirectoryIsRefused(t *testing.T) {
+	root, file := tree(t, sample)
+	dir := filepath.Dir(file)
+	for _, tc := range []struct {
+		name string
+		path string
+		bad  string
+	}{
+		{"no file in a directory others can write", filepath.Join(dir, "other.toml"), dir},
+		{"a file removed from it", file, dir},
+		{"no directory below a directory a group can write", filepath.Join(root, "etc", "absent", "config.toml"), filepath.Join(root, "etc")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "a file removed from it" {
+				if err := os.Remove(file); err != nil {
+					t.Fatal(err)
+				}
+			}
+			chmod(t, tc.bad, 0o777)
+			c, problems := load(root, tc.path, me())
+			if len(problems) == 0 {
+				t.Fatalf("loaded %+v: want a refusal", c)
+			}
+			if problems[0].Where != tc.bad || !strings.Contains(problems[0].Detail, "writable by its group or by others") {
+				t.Errorf("refused as %v: want %s named as writable", problems, tc.bad)
+			}
+		})
 	}
 }
 

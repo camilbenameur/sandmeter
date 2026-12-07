@@ -18,8 +18,10 @@ import (
 // Load reads the operator file at path; an empty path is layout.ConfigFile.
 // The path must be absolute and in its shortest form.
 //
-// When the file does not exist the result is Builtin. When it exists it is
-// read only if root owns it and every directory above it, and none of them
+// When the file does not exist the result is Builtin, provided that every
+// directory that exists on the way to it is root-owned and not writable by a
+// group or by others (somebody who can write one of them could have removed
+// the file). When it exists it is read only if root owns it and every directory above it, and none of them
 // can be written by a group or by others; a file that fails that check, and
 // a file with any fault in its content, is refused with every reason, as
 // Problems. A refused file is never read "in part": the caller does not
@@ -64,8 +66,10 @@ func load(root, path string, owner uint32) (Config, Problems) {
 // readTrusted returns the content of the file at path if nobody but owner
 // could have written it or put another file in its place. found is false,
 // without a problem, when the file or a directory on the way to it does
-// not exist: the built-in configuration then applies, and it does not
-// depend on who owns the directories above a file that is not there.
+// not exist and every component above the first one that is missing is
+// trusted: the built-in configuration then applies. When one of those is
+// not trusted the problems are returned instead, so that removing the file
+// is no way to get rid of what it says.
 //
 // Invariant: the operator file is believed only if every component of its
 // path, from root down to the file, belongs to owner and cannot be written
@@ -111,9 +115,14 @@ func readTrusted(root, path string, owner uint32) (data []byte, found bool, prob
 		// it, so that fstat can say it is one.
 		fd, err := unix.Openat(dir, name, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if errors.Is(err, unix.ENOENT) {
-			// Nothing is read, so nothing has to be trusted: the directories
-			// that would hold the file are judged when it exists.
-			return nil, false, nil
+			// Invariant: a file that is not there is Builtin only under
+			// directories that nobody else could write. Whoever can write
+			// a directory can remove the file from it, and the built-in
+			// configuration would then apply in place of everything the
+			// operator tightened. The components walked so far have been
+			// judged: what is wrong with them is returned, and the caller
+			// refuses to start.
+			return nil, false, problems
 		}
 		if err != nil {
 			bad(at, "cannot be opened: "+err.Error())
