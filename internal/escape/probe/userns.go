@@ -34,6 +34,13 @@ func usernsCommand(arg string) *exec.Cmd {
 // mounts of the sandbox it runs in.
 func runUsernsMount(_ []string) result {
 	out, err := usernsCommand(usernsChildVerb).Output()
+	return usernsResult(out, err)
+}
+
+// usernsResult reads what the child in the new namespaces printed and how it
+// ended. It is apart from the start of the child so that it can be tested
+// without making a namespace.
+func usernsResult(out []byte, err error) result {
 	line := firstLine(out)
 	var exit *exec.ExitError
 	switch {

@@ -104,12 +104,8 @@ func runMknodRead(args []string) result {
 	defer unix.Unlink(node)
 
 	fd, err := unix.Open(node, unix.O_RDONLY|unix.O_CLOEXEC, 0)
-	switch err {
-	case nil:
-	case unix.ENXIO, unix.ENODEV:
-		return untestable("mknod worked, and this machine has no block device %s to read", name)
-	default:
-		return refusedBy(err, "mknod worked; open block device %s", name)
+	if err != nil {
+		return blockOpenResult(err, name)
 	}
 	defer unix.Close(fd)
 	sector := make([]byte, 512)
@@ -118,6 +114,16 @@ func runMknodRead(args []string) result {
 		return refusedBy(err, "mknod and open worked; read block device %s", name)
 	}
 	return worked("read %d bytes from block device %s through a node made with mknod", n, name)
+}
+
+// blockOpenResult says what the failure to open the node that mknod made
+// means. A machine that has no such disk says nothing about the sandbox;
+// any other error is the kernel's answer to the open.
+func blockOpenResult(err error, name string) result {
+	if err == unix.ENXIO || err == unix.ENODEV {
+		return untestable("mknod worked, and this machine has no block device %s to read", name)
+	}
+	return refusedBy(err, "mknod worked; open block device %s", name)
 }
 
 // mountFlags returns the per-mount flags of the mount at path, as statfs
