@@ -86,6 +86,11 @@ jobs:
           go-version-file: go.mod
       - name: Tools of the corpus (installs what the image lacks)
         run: scripts/ci/corpus-tools.sh
+      - name: Shells the scripts of the escape suite are tested under
+        # With any value in SANDMETER_REQUIRE the tests of the escape suite
+        # fail, not skip, on a runner without dash or busybox. The corpus
+        # step installs dash only when sh is missing, and never busybox.
+        run: sudo apt-get install -y -qq dash busybox-static
       - name: Unit tests
         run: go test -race ./...
       - name: Syscall filter under coverage, twenty times
@@ -172,6 +177,10 @@ jobs:
         run: scripts/ci/setup-host.sh
       - name: Tools of the corpus (installs what the image lacks)
         run: scripts/ci/corpus-tools.sh
+      - name: Shells the scripts of the escape suite are tested under
+        # SANDMETER_REQUIRE=all: the tests of the escape suite fail, not
+        # skip, on a runner without dash or busybox.
+        run: sudo apt-get install -y -qq dash busybox-static
       - name: Host report and record
         # After the preparation, so that the record names the runsc the
         # tests ran with.

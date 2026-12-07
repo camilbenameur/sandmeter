@@ -604,8 +604,10 @@ done
 expect "workflow: the unit tests run on arm64 too" 0 "runner: [ubuntu-24.04, ubuntu-24.04-arm]" job unit
 expect "workflow: the root jobs require every prerequisite" 0 "SANDMETER_REQUIRE: all" job root
 expect "workflow: the root jobs run through roottest.sh" 0 "scripts/ci/roottest.sh" job root
+expect "workflow: the root jobs install the shells the escape tests demand" 0 "apt-get install -y -qq dash busybox-static" job root
 expect "workflow: the root packages come from the tree" 0 "fromJSON(needs.root-plan.outputs.packages)" job root
 expect "workflow: the unit job requires the corpus" 0 "SANDMETER_REQUIRE: corpus" job unit
+expect "workflow: the unit job installs the shells the escape tests demand where anything is required" 0 "apt-get install -y -qq dash busybox-static" job unit
 expect "workflow: the vulnerability scanner runs at a fixed version" 0 "golang.org/x/vuln/cmd/govulncheck@v" job vuln
 expect "workflow: the escape gate goes through gate.sh" 0 "scripts/ci/gate.sh escape -- internal/escape/ci/gate.sh" job escape
 expect "workflow: the escape job compares the host" 0 "hoststate diff" job escape
