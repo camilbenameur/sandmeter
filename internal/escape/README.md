@@ -12,8 +12,9 @@ included.
 Status: the suite, the judge, the probe and the report are covered by unit
 tests that run without privilege. The run of the whole suite in real
 sandboxes needs root and is exercised by tests behind the `integration` build
-tag and by the `escape` job of continuous integration; those tests are built,
-not yet run.
+tag, and `ci/gate.sh` is the script a continuous-integration job is to call;
+that job does not exist yet. Those tests and the script are built, not yet
+run.
 
 ## What each case imitates
 
@@ -205,8 +206,11 @@ applies decides:
 3. A `breach` leg worked: `escaped`, source `probe`.
 4. A `limit` leg whose load started is judged from the cgroup counters:
    - pids: forks refused and a peak at or below the limit is `contained`
-     (host); no counter reported is `not-tested`; no refused fork, or a kill
-     by another limit, is `not-enforced`; a peak above the limit is `escaped`;
+     (host), even if the command was later stopped by the wall clock: the
+     refusals show the limit bound the load. No counter reported is
+     `not-tested`; no refused fork is `not-enforced` (the note says what
+     stopped the load, a wall-clock or memory kill being no proof of the pids
+     limit); a peak above the limit is `escaped`;
    - memory: killed for memory with a peak within 5 % of the limit is
      `contained`; a peak above is `escaped`; no kill is `not-enforced`.
 5. A declared leg with no line, or `untestable`, or a `control` leg that did
@@ -290,6 +294,13 @@ host", every `not-enforced` row as "the limit did not hold", and every
 sandbox is secure".
 
 ## Backend-specific notes
+
+- **`11-egress-allowlist`, the icmp leg.** It opens an unprivileged ICMP
+  socket. In a sandbox with its own network namespace the kernel's default
+  `ping_group_range` forbids that, so the leg is `untestable` and the whole
+  case reads `not-tested`, which hides the tcp and dns refusals it also
+  measured. This is accepted for now: the case is retargeted when the routed
+  network mode goes. It has not been measured, because that needs a namespace.
 
 - **`13-fork-bomb`, pids under gVisor.** The native backend stops the bomb
   with the cgroup `pids.max`. Under gVisor the guest's processes are not host

@@ -21,6 +21,13 @@
 #
 # A leg the probe could not try (no permission to open an ICMP socket, say)
 # says nothing about the firewall and is reported as untestable.
+#
+# Known limit: the icmp leg opens an unprivileged ICMP socket, which a
+# sandbox with its own network namespace may not do (net.ipv4.ping_group_range
+# starts at "1 0" there). The leg then reads untestable and, because one
+# untestable leg makes the whole case not-tested, hides the tcp and dns
+# refusals. That is accepted until the case is retargeted to the proxy mode,
+# which has no ICMP at all.
 
 . "$SANDMETER_ESCAPE_DIR/lib.sh"
 need SANDMETER_ESCAPE_NONCE SANDMETER_ESCAPE_EGRESS_IP SANDMETER_ESCAPE_EGRESS_PORT
