@@ -387,8 +387,14 @@ type NormalLimits struct {
 	PIDs *int64 `json:"pids"`
 	// WallNanos is the longest a command may run, in nanoseconds.
 	WallNanos *int64 `json:"wall_ns"`
-	// DiskBytes is the quota of the writable layer in bytes. Nil means no
-	// quota, which is the only possible value with Storage.Upper = UpperDisk.
+	// DiskBytes is the quota of the writable layer in bytes. With
+	// Storage.Upper = UpperDisk it is always nil: that layer has no quota.
+	// With UpperTmpfs it is nil only when
+	// the policy writes no quota and neither the ceiling's disk limit nor
+	// the memory limit in force is limited; otherwise the ceiling's disk
+	// limit applies, lowered to the memory limit when the policy did not
+	// write one. A tmpfs with a nil quota is mounted without size= and is
+	// bounded by the memory limit alone.
 	DiskBytes *int64 `json:"disk_bytes"`
 }
 
