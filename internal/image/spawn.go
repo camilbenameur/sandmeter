@@ -79,6 +79,10 @@ type execFetcher struct {
 
 // Spawn starts the process.
 //
+// When cfg.SetIDs is false, the child runs under the id of the caller: an
+// unprivileged caller has no other to give, and the child can then do to the
+// caller's files what the caller can.
+//
 // Invariants: the environment is the one entry.Environ writes and nothing
 // of the parent's; the control channel is a pipe that carries the greeting
 // first; the child dies with its parent (Pdeathsig) and with the context;

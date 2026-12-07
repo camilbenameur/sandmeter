@@ -14,6 +14,35 @@
 // each layer with package untar and installs it only when all of that
 // holds.
 //
+// # What the isolation of the fetcher holds, and what it does not
+//
+// The separation above is complete when the process that pulls is root and
+// has an id base: the fetcher then runs under an id that owns nothing,
+// cannot open the store (its directories are closed to every id but the
+// owner's), has no file it may write, and can be bounded by a cgroup and a
+// syscall filter. When the process that pulls is an ordinary user, there is
+// no id to give: the fetcher runs under the caller's own id, and the store
+// is that id's own directory. A compromised registry client can then do to
+// the store, and to the rest of the caller's files, what the caller can do:
+// remove, rename or change the mode of what it owns (its limit on the size of
+// files only stops it from writing to a regular file). That case is for a
+// user who pulls what they chose to trust; a service that pulls for others
+// is root with an id base, FetchFilter and FetchCgroup. Pull sets
+// Image.FetchUnfiltered when no filter was installed, and a caller that
+// reports on a pull should say so.
+//
+// What the fetcher may connect to is bounded too, but not by this package
+// alone. It speaks only TLS, and only to the registry that was asked for or
+// to a host that answers from a public address: a redirect or a token realm
+// that names an address of this machine or of a private network is refused
+// where the connection is made. A registry on a private network is
+// reachable, and a token service or a blob store of that registry on another
+// private host is not. The network policy of the engine (and a filter that
+// forbids what the fetcher has no use for) is the layer that covers the
+// rest; this package does not, for example, stop the registry's own host
+// from resolving to an internal address, which is the operator's choice
+// when the registry was allowed.
+//
 // Who may ask for which image is not decided here: Access holds the rules,
 // built from the operator file, and the callers consult it before they call
 // Pull or Load.
@@ -88,7 +117,10 @@ type Store struct {
 	// installs on itself, in the kernel's layout (the bytes of an array of
 	// struct sock_filter). The engine and the image command of the service
 	// set it to the program of the default profile. Empty, the fetcher
-	// runs unfiltered, and the Image that Pull returns says so.
+	// runs unfiltered, and the Image that Pull returns says so. The
+	// isolation of the fetcher from the store holds only for a root parent
+	// with an id base: an unprivileged parent starts it under its own id,
+	// which owns the store (see the package comment).
 	FetchFilter []byte
 	// FetchCgroup is, when it is set, a descriptor of the cgroup directory
 	// the fetcher is started in, so that its memory and tasks are bounded.

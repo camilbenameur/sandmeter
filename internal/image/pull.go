@@ -52,7 +52,11 @@ import (
 // here for everybody: a registry reached without TLS is refused.
 //
 // A root process with no id base does not pull: there would be no account to
-// run the fetcher under but root's.
+// run the fetcher under but root's. A process that is not root runs the
+// fetcher under its own id, which owns the store: the fetcher then has the
+// reach of its caller, bounded by what it limits itself to and by
+// Store.FetchFilter, and no more than that. The package comment says what
+// the separation holds and where it stops.
 //
 // The binary that calls Pull must hand control to the hidden entry points
 // before it does anything else (package hidden): the fetcher is that binary,
