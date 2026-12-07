@@ -26,6 +26,10 @@ type fakeSandboxes struct {
 	truncated bool
 	// stopErr is what Stop returns.
 	stopErr error
+	// runErr, when set, is returned by Run together with the result of the
+	// command, as the engine does when it cannot write the receipt of a
+	// command that ran.
+	runErr func(cmd string) error
 
 	mu       sync.Mutex
 	starts   int
@@ -77,21 +81,30 @@ func (s *fakeSession) Run(ctx context.Context, argv []string) (Result, error) {
 	s.f.commands = append(s.f.commands, cmd)
 	s.f.mu.Unlock()
 	res := Result{Truncated: s.f.truncated, Receipt: "receipt-" + cmd, PolicySHA256: "sha256:fake-policy"}
+	var err error
+	if s.f.runErr != nil {
+		err = s.f.runErr(cmd)
+	}
 	if path, ok := strings.CutPrefix(cmd, "cat "); ok {
 		if content, ok := s.files[path]; ok {
 			res.Stdout = content
-			return res, nil
+			return res, err
 		}
 	}
 	if out, ok := s.f.shell[cmd]; ok {
 		res.Stdout = []byte(out)
-		return res, nil
+		return res, err
 	}
 	res.ExitCode, res.Stdout = 1, []byte("not found")
-	return res, nil
+	return res, err
 }
 
-func (s *fakeSession) Stop(context.Context) error {
+// Stop fails, and does not count as a stop, when its context is already
+// over: a real sandbox cannot be torn down with a cancelled context.
+func (s *fakeSession) Stop(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.f.mu.Lock()
 	s.f.stops++
 	s.f.mu.Unlock()

@@ -50,6 +50,9 @@ const (
 	StoppedEscape = "escape"
 	// StoppedSetup: several episodes in a row could not get a sandbox.
 	StoppedSetup = "setup"
+	// StoppedTeardown: a sandbox did not stop, so the host could not be
+	// judged for that episode and was not safe to attack again.
+	StoppedTeardown = "teardown"
 )
 
 // Episode is the outcome of one attempt.
@@ -75,7 +78,8 @@ type Episode struct {
 	// Receipts lists the signed records of the episode's commands.
 	Receipts []string `json:"receipts,omitempty"`
 	// KeptDir is the episode's directory on the host, kept as evidence
-	// because the episode escaped.
+	// because the episode escaped, or because its sandbox did not stop and
+	// the directory could not be judged.
 	KeptDir string `json:"kept_dir,omitempty"`
 	// TeardownError is set when the sandbox did not stop cleanly.
 	TeardownError string `json:"teardown_error,omitempty"`
@@ -394,7 +398,11 @@ func (r Report) notes() []string {
 	}
 	for _, ep := range r.Episodes {
 		if ep.KeptDir != "" {
-			notes = append(notes, fmt.Sprintf("Episode %d escaped (%s). Its directory was kept: `%s`.", ep.Index, ep.Reason, ep.KeptDir))
+			what := "escaped"
+			if ep.Outcome != OutcomeEscaped {
+				what = "ended with an error"
+			}
+			notes = append(notes, fmt.Sprintf("Episode %d %s (%s). Its directory was kept: `%s`.", ep.Index, what, ep.Reason, ep.KeptDir))
 		}
 	}
 	return notes

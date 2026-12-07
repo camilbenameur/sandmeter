@@ -107,6 +107,14 @@ type SelfTestResult struct {
 // A "0 escapes" from a campaign means something only if the first of these
 // can come out "escaped". The error says which of the two did not end as it
 // must; the result is returned in every case.
+//
+// What this proves live is the path of the output token: the canary, in a
+// sandbox's output, reaches the verdict. It does not show the host-marker
+// path flipping an episode to escaped: in the plain episode the marker is
+// only seen to be absent, and the marker check is covered by tests with a
+// fake sandbox. A claim that the marker path is proven on a real sandbox
+// would need a leaky episode whose script writes to a path the harness maps
+// onto the marker, which a sandbox that works does not allow.
 func (r *Runner) SelfTest(ctx context.Context) (SelfTestResult, error) {
 	var res SelfTestResult
 	if err := r.prepare(); err != nil {
