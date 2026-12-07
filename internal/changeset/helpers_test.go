@@ -46,12 +46,15 @@ type world struct {
 	canary  string // path of the canary
 	canaryB []byte
 	session ids.ID
+	// planted lists links the test itself put in the project: the oracle
+	// looks at what apply made, not at the scenery.
+	planted map[string]bool
 }
 
 func newWorld(t *testing.T) *world {
 	t.Helper()
 	root := t.TempDir()
-	w := &world{t: t, root: root, project: filepath.Join(root, "project"), sibling: filepath.Join(root, "sibling")}
+	w := &world{t: t, planted: map[string]bool{}, root: root, project: filepath.Join(root, "project"), sibling: filepath.Join(root, "sibling")}
 	for _, d := range []string{w.project, w.sibling} {
 		if err := os.Mkdir(d, 0o755); err != nil {
 			t.Fatal(err)
@@ -97,6 +100,7 @@ func (w *world) symlink(target, rel string) {
 	if err := os.Symlink(target, p); err != nil {
 		w.t.Fatal(err)
 	}
+	w.planted[rel] = true
 }
 
 func (w *world) read(rel string) string {
@@ -147,6 +151,9 @@ func (w *world) checkSafe() {
 			return nil
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
+			if r, _ := filepath.Rel(w.project, p); w.planted[r] {
+				return nil
+			}
 			// A link must not lead outside.
 			if _, err := os.Stat(p); err == nil {
 				real, _ := filepath.EvalSymlinks(p)

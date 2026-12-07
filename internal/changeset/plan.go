@@ -418,8 +418,11 @@ func (p *planner) named(i int, e ExportEntry) bool {
 func tierOf(e ExportEntry) (Tier, string) {
 	t, rule := Classify(e.Path)
 	if e.Type == TypeSymlink && t != TierRefused {
-		if tt, trule := Classify(targetAsPath(e.Target)); tt == TierRefused {
-			return tt, "link target: " + trule.Why
+		// A target that only moves around ("..", ".") names nothing.
+		if name := targetAsPath(e.Target); name != "" {
+			if tt, trule := Classify(name); tt == TierRefused {
+				return tt, "link target: " + trule.Why
+			}
 		}
 	}
 	return t, rule.Why
