@@ -223,6 +223,10 @@ func TestRequire(t *testing.T) {
 		{name: "no directory of binaries", host: fakeHost("", true), need: []string{Binaries}, skipped: EnvBin + " is not set"},
 		{name: "a directory that lacks two commands", host: fakeHost("binaries", true, EnvBin+"=/w/bin", "/w/bin/sandmeter", "/w/bin/sandmeterd"), need: []string{Binaries}, failed: "holds no executable sandmeter-probe, sandmeter-lab"},
 		{name: "the four commands", host: fakeHost("all", true, EnvBin+"=/w/bin", "/w/bin/sandmeter", "/w/bin/sandmeterd", "/w/bin/sandmeter-probe", "/w/bin/sandmeter-lab"), need: []string{Binaries}, completed: true},
+		{name: "probes are a demand: a host that has nothing meets it", host: fakeHost("probes", false), need: []string{Probes}, completed: true},
+		{name: "probes are met where all is required", host: fakeHost("all", true, everything...), need: []string{Root, Probes}, completed: true},
+		{name: "a corpus without gpg", host: fakeHost("corpus", false, corpus("gpg")...), need: []string{Corpus}, failed: "not installed: gpg"},
+		{name: "a corpus without getent and gzip", host: fakeHost("corpus", false, corpus("getent", "gzip")...), need: []string{Corpus}, failed: "not installed: getent, gzip"},
 		{name: "a misspelt prerequisite in the call", host: fakeHost("", true, everything...), need: []string{"rooot"}, failed: `"rooot" is not a prerequisite`},
 		{name: "a misspelt prerequisite after a missing one", host: fakeHost("", false), need: []string{Root, "cgroups"}, failed: `"cgroups" is not a prerequisite`},
 		{name: "a misspelt prerequisite in the variable", host: fakeHost("root,runc", true, everything...), need: []string{Root}, failed: `names "runc"`},
@@ -263,15 +267,71 @@ func TestAllRequiresEverythingButThePackage(t *testing.T) {
 		t.Errorf("all stands for %d prerequisites of %d", len(required), len(Prerequisites))
 	}
 	// Every name of the closed list has a probe: none falls through to "not a
-	// prerequisite" on a host that has nothing.
+	// prerequisite" on a host that has nothing. Probes is the exception that
+	// proves the rule: it is a demand, which every host meets.
 	nothing := fakeHost("", false)
 	for _, p := range Prerequisites {
+		if p == Probes {
+			if ok, why := nothing.has(p, nil); !ok {
+				t.Errorf("has(%s) on an empty host = false, %q: a demand is not a property of the host", p, why)
+			}
+			continue
+		}
 		if ok, why := nothing.has(p, nil); ok || why == "" || why == "not a prerequisite" {
 			t.Errorf("has(%s) on an empty host = %v, %q", p, ok, why)
 		}
 	}
 	if _, err := parseRequired("all,everything"); err == nil {
 		t.Error("an unknown name beside all is accepted")
+	}
+}
+
+// TestRequired: the tests of other packages read the job's demand through
+// Required, in the same way Require does.
+func TestRequired(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		name  string
+		want  bool
+	}{
+		{"", Probes, false},
+		{"root", Probes, false},
+		{"probes", Probes, true},
+		{"root, probes ,corpus", Probes, true},
+		{"all", Probes, true},
+		{"all", Corpus, true},
+		{"all", Package, false},
+		{"all,package", Package, true},
+		{"corpus", Probes, false},
+		{"corpus", Corpus, true},
+		{"probe", Probes, false},
+		// A name that is not a prerequisite is never required, whatever the
+		// variable says; so is any name when the variable cannot be read.
+		{"all", "nonsense", false},
+		{"probes,nonsense", Probes, false},
+		{"all,everything", Corpus, false},
+	} {
+		t.Setenv(EnvRequire, tc.value)
+		if got := Required(tc.name); got != tc.want {
+			t.Errorf("Required(%q) with %s=%q = %v, want %v", tc.name, EnvRequire, tc.value, got, tc.want)
+		}
+	}
+}
+
+// TestCorpusToolsHoldWhatTheCorpusRuns: the programs that entries of the
+// syscall-filter corpus run beyond the shell and the language runtimes.
+func TestCorpusToolsHoldWhatTheCorpusRuns(t *testing.T) {
+	have := map[string]bool{}
+	for _, tool := range CorpusTools {
+		if have[tool] {
+			t.Errorf("%s is listed twice", tool)
+		}
+		have[tool] = true
+	}
+	for _, tool := range []string{"sh", "python3", "git", "go", "gcc", "node", "curl", "tar", "ssh", "gpg", "getent", "gzip"} {
+		if !have[tool] {
+			t.Errorf("CorpusTools lacks %s, which an entry of the corpus runs: a runner without it would skip that entry", tool)
+		}
 	}
 }
 

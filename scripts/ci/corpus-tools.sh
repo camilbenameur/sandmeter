@@ -12,7 +12,7 @@ set -euo pipefail
 
 # tool:package, in the order of testhost.CorpusTools. The Go toolchain comes
 # from the job, not from the distribution.
-tools="sh:dash python3:python3 git:git go: gcc:gcc node:nodejs curl:curl tar:tar ssh:openssh-client"
+tools="sh:dash python3:python3 git:git go: gcc:gcc node:nodejs curl:curl tar:tar ssh:openssh-client gpg:gnupg getent:libc-bin gzip:gzip"
 
 if [ "${1:-}" = "--list" ]; then
   for entry in $tools; do

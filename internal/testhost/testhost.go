@@ -97,15 +97,21 @@ const (
 	// Package: the release package is installed: /usr/bin/sandmeterd and the
 	// socket unit of systemd.
 	Package = "package"
+	// Probes: the checks of the host that a package runs from its own tests
+	// (the syscall-filter trials, for one) must not skip. It is a demand and
+	// not a property of the host: Require finds it present everywhere, and
+	// the word in SANDMETER_REQUIRE (or "all") is read by the package's own
+	// tests through Required, to turn a check that cannot run into a failure.
+	Probes = "probes"
 )
 
 // Prerequisites is the closed list of prerequisites.
-var Prerequisites = []string{Root, Cgroup2, Overlay, Runsc, IP, Systemd, Internet, Corpus, Throwaway, Binaries, Package}
+var Prerequisites = []string{Root, Cgroup2, Overlay, Runsc, IP, Systemd, Internet, Corpus, Throwaway, Binaries, Package, Probes}
 
 // CorpusTools lists the programs that the tests of the syscall filter run
 // under it: what a coding agent runs most. The prerequisite Corpus holds
 // when each of them is found in PATH.
-var CorpusTools = []string{"sh", "python3", "git", "go", "gcc", "node", "curl", "tar", "ssh"}
+var CorpusTools = []string{"sh", "python3", "git", "go", "gcc", "node", "curl", "tar", "ssh", "gpg", "getent", "gzip"}
 
 // Commands lists the commands of the module, by the names their built files
 // have in the directory of SANDMETER_BIN.
@@ -255,6 +261,18 @@ func require(t TB, h host, prerequisites []string) {
 	passed.Add(1)
 }
 
+// Required reports whether SANDMETER_REQUIRE lists the named prerequisite,
+// or says "all" (which stands for every prerequisite but Package). It is for
+// the tests that need to know the job's demand beyond what Require checks,
+// such as a package that may skip one of its own checks only where nothing
+// asks for it. A variable that cannot be read (an unknown name in it) and a
+// name that is not a prerequisite are both false here; Require, which every
+// such test also calls, fails on the first of these.
+func Required(name string) bool {
+	required, err := parseRequired(os.Getenv(EnvRequire))
+	return err == nil && required[name]
+}
+
 // parseRequired reads the value of SANDMETER_REQUIRE.
 func parseRequired(v string) (map[string]bool, error) {
 	required := map[string]bool{}
@@ -374,6 +392,9 @@ func (h host) has(p string, required map[string]bool) (ok bool, why string) {
 			return true, ""
 		}
 		return false, fmt.Sprintf("%s=%s holds no executable %s", EnvBin, dir, strings.Join(missing, ", "))
+	case Probes:
+		// A demand, not a property of the host: see Probes.
+		return true, ""
 	case Package:
 		if !h.isExec("/usr/bin/sandmeterd") {
 			return false, "the package is not installed: no /usr/bin/sandmeterd"
