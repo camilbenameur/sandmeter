@@ -1,11 +1,13 @@
 package egress
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -203,6 +205,107 @@ func FuzzTarget(f *testing.F) {
 			if !admitted {
 				t.Fatalf("the proxy went past its allow list for %+v", fl)
 			}
+		}
+	})
+}
+
+// FuzzReadFlows: whatever a proxy that was taken over writes as its
+// account, reading it does not panic, keeps at most MaxFlowRecords records
+// and at most half of them for each verdict, never calls an account
+// complete without its closing line, and reports no error for an account
+// it calls complete.
+func FuzzReadFlows(f *testing.F) {
+	var good bytes.Buffer
+	w := NewFlowWriter(&good)
+	for _, fl := range someFlows() {
+		w.Record(fl)
+	}
+	w.Close()
+	f.Add(good.Bytes(), uint8(0))
+	f.Add(good.Bytes(), uint8(5))
+	f.Add(good.Bytes()[:good.Len()/2], uint8(1))
+	f.Add(bytes.TrimSuffix(good.Bytes(), []byte("\n")), uint8(0))
+	f.Add(append(append([]byte(nil), good.Bytes()...), good.Bytes()...), uint8(0))
+	f.Add([]byte(`{"end":{"allowed":1,"denied":0,"recorded":0}}`+"\n"), uint8(0))
+	f.Add([]byte(`{"flow":{"name":"a.example","port":80,"verdict":"allowed"}}{"end":{}}`+"\n"), uint8(0))
+	f.Add([]byte(`{"flow":{"seq":18446744073709551615,"name":"a.example","port":80,"verdict":"allowed"}}`+"\n"), uint8(2))
+	f.Add(bytes.Repeat([]byte("{"), 5000), uint8(0))
+	f.Fuzz(func(t *testing.T, data []byte, chunk uint8) {
+		size := int(chunk)
+		if size == 0 {
+			size = len(data) + 1
+		}
+		got, err := ReadFlows(&chunked{b: data, size: size})
+		if !got.Recorded {
+			t.Fatalf("Recorded is false")
+		}
+		if len(got.Records) > MaxFlowRecords {
+			t.Fatalf("%d records kept, more than %d", len(got.Records), MaxFlowRecords)
+		}
+		var allowed, denied int
+		for _, r := range got.Records {
+			if r.Verdict == sandbox.VerdictAllowed {
+				allowed++
+			} else {
+				denied++
+			}
+		}
+		if allowed > maxRecordsPerVerdict || denied > maxRecordsPerVerdict {
+			t.Fatalf("%d allowed and %d denied records kept, more than %d of a verdict", allowed, denied, maxRecordsPerVerdict)
+		}
+		if got.Complete && (err != nil || got.Incomplete != "" || !bytes.Contains(data, []byte(`"end"`)) || !bytes.HasSuffix(data, []byte("\n"))) {
+			t.Fatalf("complete without a closing line, or with an error %v and the reason %q", err, got.Incomplete)
+		}
+		if !got.Complete && got.Incomplete == "" {
+			t.Fatalf("incomplete without a reason")
+		}
+	})
+}
+
+// FuzzReadHead: however a client splits and shapes the head of its
+// request, readHead never reads more than its bound, keeps what it read,
+// and ends the head where the parser of the standard library does.
+func FuzzReadHead(f *testing.F) {
+	for _, seed := range []string{
+		"GET / HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\n\n", "GET / HTTP/1.1\r\n\n", "GET / HTTP/1.1\n\r\n",
+		"GET / HTTP/1.1\r\nHost: a\r\n\r\nbody", "GET / HTTP/1.1\r\n\r\n\r\n", "CONNECT a:1 HTTP/1.1\r\r\n\r\r\n",
+		"GET / HTTP/1.1\r\nHost: a\r\n", "\n\n", "\r\n\r\n", "",
+	} {
+		f.Add([]byte(seed), uint8(0), uint16(64))
+		f.Add([]byte(seed), uint8(1), uint16(8))
+	}
+	f.Fuzz(func(t *testing.T, data []byte, chunk uint8, bound uint16) {
+		max := int(bound)%8192 + 1
+		size := int(chunk)
+		if size == 0 {
+			size = len(data) + 1
+		}
+		src := &chunked{b: data, size: size}
+		buf, n, err := readHead(src, max)
+		if len(buf) > max {
+			t.Fatalf("read %d bytes, more than the bound %d", len(buf), max)
+		}
+		if !bytes.HasPrefix(data, buf) {
+			t.Fatalf("the bytes returned are not the start of the input")
+		}
+		if err != nil {
+			if n != 0 {
+				t.Fatalf("a head of %d bytes and the error %v", n, err)
+			}
+			if end := headEnd(buf, 0); end != 0 {
+				t.Fatalf("the error %v, and a head ends at %d in what was read", err, end)
+			}
+			return
+		}
+		if n <= 0 || n > len(buf) || headEnd(buf, 0) != n || headEnd(buf[:n-1], 0) != 0 {
+			t.Fatalf("the head is %d bytes of %d, and the first blank line ends at %d", n, len(buf), headEnd(buf, 0))
+		}
+		// Where the standard library accepts the head, it ends it where
+		// readHead does: nothing of the head is left unread, and the
+		// head does not end before its last byte.
+		br := bufio.NewReader(bytes.NewReader(buf[:n]))
+		if _, err := http.ReadRequest(br); err == nil && br.Buffered() != 0 {
+			t.Fatalf("readHead ends the head at %d bytes, and the standard library left %d of them unread", n, br.Buffered())
 		}
 	})
 }
