@@ -151,7 +151,14 @@ fi
 
 pkg=$1
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# TMPDIR for the test binary: some root tests (the differ's trusted
+# attributes, its overlay mounts) need a directory on a disk filesystem that
+# keeps trusted attributes, and a path an overlay option string can carry
+# (no comma, no colon). The default one may be a tmpfs or have either in it.
+# What root tests leave there may be owned by root, so root removes it.
+TMPDIR=$(mktemp -d /var/tmp/sandmeter-root.XXXXXX)
+export TMPDIR
+trap 'rm -rf "$work"; sudo rm -rf "$TMPDIR"' EXIT
 
 root_tests "$pkg" > "$work/names"
 if [ ! -s "$work/names" ]; then

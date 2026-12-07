@@ -197,6 +197,20 @@ rootfix 'func TestRoot(t *testing.T) {
 	t.Log("testing: warning: no tests to run")
 }'
 expect "roottest: the real path, a test that prints the words of go test" 0 "passed 2" rootrun SANDMETER_REQUIRE=all
+# The root tests that need a disk path get one: TMPDIR names a fresh
+# directory under /var/tmp with a plain name, and it is gone afterwards,
+# with what the tests left in it.
+rootfix 'func TestRoot(t *testing.T) {
+	if err := os.WriteFile(os.Getenv("ROOTFIX_TMPDIR_FILE"), []byte(os.Getenv("TMPDIR")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(os.Getenv("TMPDIR")+"/left", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}'
+expect "roottest: the real path, a test that writes into its TMPDIR" 0 "passed 2" rootrun SANDMETER_REQUIRE=all ROOTFIX_TMPDIR_FILE="$work/seen-tmpdir"
+expect "roottest: the root tests get a TMPDIR on a disk with a plain name" 0 "" sh -c 'grep -Eq "^/var/tmp/sandmeter-root\.[A-Za-z0-9]{6}$" "$1"' sh "$work/seen-tmpdir"
+expect "roottest: the TMPDIR of the root tests is removed with what they left in it" 0 "" sh -c '[ -n "$(cat "$1")" ] && [ ! -e "$(cat "$1")" ]' sh "$work/seen-tmpdir"
 printf 'package pkg\n' > "$fixmod/pkg/root_integration_test.go"
 expect "roottest: the real path, a package without a root test" 1 "declares no test in a file built only with the integration tag" rootrun SANDMETER_REQUIRE=all
 rm -f "$fixmod/pkg/root_integration_test.go"
