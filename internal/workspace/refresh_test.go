@@ -344,8 +344,16 @@ func TestRefreshFileReplacedByADirectoryBetweenTwoWalks(t *testing.T) {
 	if !swapped {
 		t.Fatal("the hook did not run")
 	}
-	if d2.bodies["src/util/util.go"] != "package util // edited\n" {
-		t.Fatalf("body %q", d2.bodies["src/util/util.go"])
+	// The old file that was opened is sent, or the swap was seen: the path
+	// is then left out and deleted for now (or already sent as a directory).
+	// Every one of them converges on the host with the next refresh.
+	h := d2.entries["src/util/util.go"]
+	gone := false
+	for _, p := range d2.header.Deleted {
+		gone = gone || p == "src/util/util.go"
+	}
+	if !gone && (h == nil || (h.Typeflag != tar.TypeDir && d2.bodies["src/util/util.go"] != "package util // edited\n")) {
+		t.Fatalf("delta: %s deleted %v body %q", keys(d2.entries), d2.header.Deleted, d2.bodies["src/util/util.go"])
 	}
 	ap, err := ApplyDelta(context.Background(), bytes.NewReader(d2.raw), s2.layer, s2.manifest, ImportOptions{noSync: true, IDBase: idBase})
 	if err != nil {
@@ -353,9 +361,10 @@ func TestRefreshFileReplacedByADirectoryBetweenTwoWalks(t *testing.T) {
 	}
 	s2.manifest = ap.Manifest
 	s2.opt.afterOpen = nil
-	d2, _ = s2.sync()
-	if keys(d2.entries) != "src/util/util.go" || d2.entries["src/util/util.go"].Typeflag != tar.TypeDir {
-		t.Fatalf("the next delta: %s", keys(d2.entries))
+	s2.sync()
+	equalTrees(t, layerTree(t, s2.layer), snapshot(t, s2.dir))
+	if fi, err := os.Lstat(filepath.Join(s2.layer, Dir, "src/util/util.go")); err != nil || !fi.IsDir() {
+		t.Errorf("the layer holds %v %v where the host has a directory", fi, err)
 	}
 }
 
