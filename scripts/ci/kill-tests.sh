@@ -12,13 +12,23 @@
 # For each of SIGKILL, SIGHUP and a closed output pipe:
 #   1. read the host (hoststate snapshot);
 #   2. start a command that would run for 30 seconds;
-#   3. end the client that way;
+#   3. end the client that way, and check that it ended that way (status 137
+#      or 129 for a signal; for the pipe, that the command ran and head read
+#      its first line);
 #   4. run "sandmeterd gc", which is what an operator runs after a crash;
 #   5. compare the host with step 1: no mount, cgroup, process, link or
 #      state directory may be left.
 #
-# Exit status 127 means that the commands this script drives are not built
-# yet, so that a pending gate reads "absent" and not "failed".
+# Exit status 127 means that the commands this script drives do not exist
+# yet in the binaries (the subcommand is unknown, or the binary says it is
+# not built), so that a pending gate reads "absent" and not "failed". Any
+# other failure of those commands is a failure of the script: while the gate
+# is pending, a regression of direct mode or of the collector must still
+# read "failed".
+#
+# KILL_TESTS_SECONDS (default 30) is how long the command runs, and
+# KILL_TESTS_GRACE (default 20) how long a killed client and its workload
+# are given to be gone; the tests of this script shorten them.
 set -euo pipefail
 
 if [ "${CI:-}" != "true" ]; then
@@ -35,6 +45,9 @@ for name in sandmeter sandmeterd hoststate; do
   [ -x "$bin/$name" ] || { echo "kill-tests.sh: $bin/$name is not built" >&2; exit 127; }
 done
 
+seconds=${KILL_TESTS_SECONDS:-30}
+grace=${KILL_TESTS_GRACE:-20}
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -49,23 +62,48 @@ fail() {
   exit 1
 }
 
+# snapshot: reads the host as root. The helpers the root side starts are
+# re-executions of /proc/self/exe, which the kernel names "exe": they are
+# found only through the files the snapshot is told to look for, so every
+# binary a command of this script can run is named, the built ones and the
+# installed ones.
+snapshot() {
+  as_root hoststate snapshot \
+    -binary "$bin/sandmeter" -binary "$bin/sandmeterd" \
+    -binary /usr/bin/sandmeter -binary /usr/bin/sandmeterd > "$work/before.json"
+}
+
+# available WHAT CMD...: runs a command this script depends on. Only a
+# binary that does not have the command yet (a usage error, or its own
+# "unknown command" or "not built" message) is absent, status 127. Any other
+# failure is a defect of the command, and a failure of the gate.
+available() {
+  local what=$1 status=0
+  shift
+  as_root "$@" > "$work/available.out" 2>&1 || status=$?
+  if [ "$status" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$status" -eq 2 ] || grep -qiE 'unknown (sub)?command|not built in this version|not implemented' "$work/available.out"; then
+    echo "kill-tests.sh: $what: the binaries do not have this command yet (status $status):" >&2
+    cat "$work/available.out" >&2
+    exit 127
+  fi
+  cat "$work/available.out" >&2
+  fail "$what failed with status $status: a defect of the command, not an absent one"
+}
+
 # The collector and direct mode are the subject of this script. Without
 # them there is nothing to test yet.
-if ! as_root sandmeterd gc; then
-  echo "kill-tests.sh: \"sandmeterd gc\" does not work here: the collector is not built yet" >&2
-  exit 127
-fi
+available '"sandmeterd gc"' sandmeterd gc
 # A first command, so that the image store and the keys exist before the
 # first snapshot and a slow first pull is not mistaken for a hang.
-if ! as_root sandmeter run -- true; then
-  echo "kill-tests.sh: \"sudo sandmeter run -- true\" does not work here: direct mode is not built yet" >&2
-  exit 127
-fi
+available '"sudo sandmeter run -- true"' sandmeter run -- true
 
-# workload_running: whether the 30-second command of a sandbox is running.
-# The native backend runs it as a process of the host's process table.
+# workload_running: whether the command of a sandbox is running. The native
+# backend runs it as a process of the host's process table.
 workload_running() {
-  pgrep -a -x sleep | grep -q ' 30$'
+  pgrep -a -x sleep | grep -q " $seconds\$"
 }
 
 # wait_for CONDITION SECONDS WHAT
@@ -79,6 +117,10 @@ wait_for() {
 
 workload_gone() { ! workload_running; }
 
+# client_gone: whether the process of the client is gone. The client runs as
+# root, so a signal 0 sent from here could not tell: its entry in /proc does.
+client_gone() { [ ! -d "/proc/$client" ]; }
+
 # collect_and_compare WHAT: steps 4 and 5.
 collect_and_compare() {
   as_root sandmeterd gc || fail "sandmeterd gc failed after $1"
@@ -88,42 +130,57 @@ collect_and_compare() {
   echo "kill tests: $1: the host is clean"
 }
 
+client=
 for signal in KILL HUP; do
   echo "::group::kill tests: SIG$signal"
-  as_root hoststate snapshot > "$work/before.json"
+  snapshot
   # The shell writes its own pid and then becomes the client, so the pid in
   # the file is the pid of sandmeter itself and not of sudo.
   # shellcheck disable=SC2016 # the inner shell expands its own $$ and arguments
-  as_root sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$work/pid" sandmeter run -- sleep 30 &
+  as_root sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$work/pid" sandmeter run -- sleep "$seconds" &
+  client=$!
   wait_for workload_running 60 "the command did not start within 60 s"
   sudo kill "-$signal" "$(cat "$work/pid")"
-  # The status of a killed client is not judged here; that it ends is.
-  wait || true
-  wait_for workload_gone 20 "the workload still runs 20 s after SIG$signal of the client"
+  # The client must end by the signal: one that ignores it and lets the
+  # command finish would leave the host clean for the wrong reason.
+  wait_for client_gone "$grace" "the client was still there $grace s after SIG$signal"
+  status=0
+  wait "$client" || status=$?
+  case $signal in KILL) want=137 ;; HUP) want=129 ;; esac
+  if [ "$status" -ne "$want" ]; then
+    fail "the client ended with status $status after SIG$signal, want $want (128 plus the signal): it did not end by the signal"
+  fi
+  wait_for workload_gone "$grace" "the workload still runs $grace s after SIG$signal of the client"
   collect_and_compare "SIG$signal"
   echo "::endgroup::"
 done
 
 echo "::group::kill tests: closed output pipe"
-as_root hoststate snapshot > "$work/before.json"
+snapshot
 # head exits after one line and closes the pipe: the client's next write
 # fails, as it does when a user pipes into head or quits a pager. The client
-# must then end by itself; two minutes without that is a hang.
+# must then end by itself; two minutes without that is a hang. The command
+# must have run, and head must have read its line: a client that failed at
+# once would leave the host clean too.
 set +o pipefail
-as_root timeout 120 sandmeter run -- sh -c 'yes' | head -1 > /dev/null
+as_root timeout 120 sandmeter run -- sh -c 'yes' 2> "$work/pipe.err" | head -1 > "$work/pipe.out"
 client=${PIPESTATUS[0]}
 set -o pipefail
 if [ "$client" -eq 124 ]; then
   fail "the client still ran two minutes after its output pipe was closed"
 fi
+if [ "$(cat "$work/pipe.out")" != y ]; then
+  cat "$work/pipe.err" >&2
+  fail "the command did not run: head received \"$(cat "$work/pipe.out")\" instead of its first line (client status $client)"
+fi
 collect_and_compare "a closed output pipe"
 echo "::endgroup::"
 
 echo "::group::kill tests: two commands at once"
-as_root hoststate snapshot > "$work/before.json"
-as_root sandmeter run -- sh -c 'sleep 2; echo one' > "$work/one" &
+snapshot
+as_root timeout 120 sandmeter run -- sh -c 'sleep 2; echo one' > "$work/one" &
 first=$!
-as_root sandmeter run -- sh -c 'sleep 2; echo two' > "$work/two" &
+as_root timeout 120 sandmeter run -- sh -c 'sleep 2; echo two' > "$work/two" &
 second=$!
 wait "$first" || fail "the first of two concurrent commands failed"
 wait "$second" || fail "the second of two concurrent commands failed"

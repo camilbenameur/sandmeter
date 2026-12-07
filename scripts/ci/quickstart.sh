@@ -55,12 +55,18 @@ fi
 
 # The service starts on the first connection and stays. It is started here,
 # before the snapshot, so that it is part of what the host looked like and
-# only what the commands leave behind is a difference.
+# only what the commands leave behind is a difference. A service that cannot
+# be started is a failure here, not a baseline without it: the documented
+# commands would start it and the comparison would report it as a leftover.
+# The documented commands must not restart it either: a restart changes the
+# pid that its process line carries.
 if systemctl cat sandmeter.service > /dev/null 2>&1; then
   sudo systemctl start sandmeter.service
 fi
 # shellcheck disable=SC2024 # the file is this user's on purpose; only the reading needs root
-sudo "$bin/hoststate" snapshot > "$work/before.json"
+# The helpers of the root side are named "exe" by the kernel: only the files
+# the snapshot is told to look for find them.
+sudo "$bin/hoststate" snapshot -binary /usr/bin/sandmeter -binary /usr/bin/sandmeterd > "$work/before.json"
 
 status=0
 for script in "$work/scripts"/*; do
