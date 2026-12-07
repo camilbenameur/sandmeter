@@ -552,7 +552,9 @@ func TestRootReclaimGroups(t *testing.T) {
 	worker := startInLeaf(t, liveLeaf, exec.Command("sleep", "300"))
 
 	// Both groups were made a moment ago: with the production patience the
-	// kernel's own timestamps say so, and neither is taken for abandoned.
+	// modification time of their directories, which the kernel sets when it
+	// makes them, says so, and neither is taken for abandoned. The test does
+	// not rely on the time being set again when a group is made below.
 	if got, err := p.ReclaimGroups(deadline(t, 20*time.Second)); err != nil || len(got) != 0 {
 		t.Fatalf("a group made a moment ago was reclaimed: %v, %v", got, err)
 	}

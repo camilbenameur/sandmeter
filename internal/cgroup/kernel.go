@@ -84,8 +84,9 @@ type kernel struct {
 	// before ReclaimGroups removes it.
 	poll, retry, grace time.Duration
 	// young is how old a worker group must be before ReclaimGroups may take
-	// it for abandoned: a group that is being set up has no process in its
-	// worker leaf yet, however long the host takes to start the worker.
+	// it for abandoned, counted from the creation of its directory: a group
+	// that is being set up has no process in its worker leaf yet. It is the
+	// longest time a worker may take to enter its leaf.
 	young time.Duration
 }
 

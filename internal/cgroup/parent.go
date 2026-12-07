@@ -250,10 +250,12 @@ func (p *Parent) Destroy(ctx context.Context) error {
 // moment it looks like a group without an owner. How long that moment lasts
 // depends on the load of the host, so no look can tell it from a death. Two
 // rules together keep it from being taken for one. A group whose directory
-// was stamped less than half a minute ago is never considered: the kernel
-// stamps the directory of a group when it is created and again when a group
-// is made below it, and the worker's own leaf is made right after the group,
-// so the stamp is the time the worker was last being set up. And
+// was made less than half a minute ago is never considered: the age is read
+// from the directory's modification time, which the kernel sets when it
+// makes the directory. The kernel may or may not set it again when a group
+// is made below, so nothing here depends on that: the rule bounds the time
+// a worker may take to enter its leaf, counted from the creation of its
+// group, and a worker that takes longer is taken for dead. And
 // ReclaimGroups looks twice, some hundred milliseconds apart, and removes
 // only what had no owner both times.
 func (p *Parent) ReclaimGroups(ctx context.Context) (reclaimed []string, err error) {
