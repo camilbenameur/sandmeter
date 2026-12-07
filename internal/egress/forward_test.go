@@ -414,8 +414,10 @@ func TestNoMoreThanEightAddressesAreTried(t *testing.T) {
 	h.serve([]string{"many.example:8080"})
 	h.do("CONNECT many.example:8080 HTTP/1.1\r\n\r\n")
 	h.flow()
-	if got := h.dialledAddrs(); len(got) != maxAddrs || got[0] != "203.0.113.1:8080" || got[maxAddrs-1] != fmt.Sprintf("203.0.113.%d:8080", maxAddrs) {
-		t.Errorf("tried %q, want the first %d distinct addresses", got, maxAddrs)
+	// Eight, written out: the bound is part of what the proxy promises, and
+	// a test that read it from the constant would follow it wherever it went.
+	if got := h.dialledAddrs(); len(got) != 8 || got[0] != "203.0.113.1:8080" || got[7] != "203.0.113.8:8080" {
+		t.Errorf("tried %q, want the first 8 distinct addresses", got)
 	}
 }
 

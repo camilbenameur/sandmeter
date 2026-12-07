@@ -82,6 +82,38 @@ func hiddenHello(t testing.TB, publicName, realName string) []byte {
 	})
 }
 
+// withExtension returns hello, a ClientHello in one record, with one more
+// extension at the end of its list, and the lengths of the three levels
+// that hold it (extensions, handshake message and record) corrected.
+func withExtension(t testing.TB, hello []byte, id uint16, data []byte) []byte {
+	t.Helper()
+	// Record header (5), handshake header (4), version (2), random (32).
+	at := 5 + 4 + 2 + 32
+	skip := func(lengthSize int) {
+		n := 0
+		for _, b := range hello[at : at+lengthSize] {
+			n = n<<8 | int(b)
+		}
+		at += lengthSize + n
+	}
+	skip(1) // session id
+	skip(2) // cipher suites
+	skip(1) // compression methods
+	extLen := int(binary.BigEndian.Uint16(hello[at:]))
+	if at+2+extLen != len(hello) {
+		t.Fatalf("the ClientHello of the test is not one record that ends with its extensions")
+	}
+	ext := binary.BigEndian.AppendUint16(nil, id)
+	ext = binary.BigEndian.AppendUint16(ext, uint16(len(data)))
+	ext = append(ext, data...)
+	out := append(append([]byte(nil), hello...), ext...)
+	binary.BigEndian.PutUint16(out[at:], uint16(extLen+len(ext)))
+	binary.BigEndian.PutUint16(out[3:], uint16(len(out)-5))
+	hs := len(out) - 9
+	out[6], out[7], out[8] = byte(hs>>16), byte(hs>>8), byte(hs)
+	return out
+}
+
 func TestReadHello(t *testing.T) {
 	plain := helloFor(t, "tls.example")
 	for _, tc := range []struct {
@@ -97,6 +129,9 @@ func TestReadHello(t *testing.T) {
 		{name: "no name", bytes: helloFor(t, ""), parsed: true},
 		{name: "an address, which a client does not send as a name", bytes: helloFor(t, "203.0.113.7"), parsed: true},
 		{name: "a hidden name", bytes: hiddenHello(t, "tls.example", "secret.example"), parsed: true, serverName: "tls.example", hidden: true},
+		{name: "the extension of the drafts before Encrypted Client Hello", bytes: withExtension(t, plain, 0xffce, []byte{1, 2, 3}), parsed: true, serverName: "tls.example", hidden: true},
+		{name: "an unknown extension next to those", bytes: withExtension(t, plain, 0xffcf, []byte{1, 2, 3}), parsed: true, serverName: "tls.example"},
+		{name: "an unknown extension before them", bytes: withExtension(t, plain, 0xfe0c, []byte{1, 2, 3}), parsed: true, serverName: "tls.example"},
 		{name: "followed by more", bytes: append(append([]byte(nil), plain...), "more bytes"...), parsed: true, serverName: "tls.example"},
 		{name: "cut short", bytes: plain[:len(plain)-1]},
 		{name: "only a record header", bytes: plain[:5]},
@@ -139,6 +174,17 @@ func TestSameName(t *testing.T) {
 		{"tls.example:443", "tls.example", false},
 		{"xtls.example", "tls.example", false},
 		{"tls.exampl", "tls.example", false},
+		// Names of the same length that differ in one byte, wherever it
+		// is: a check that compared lengths only, or stopped one byte
+		// short, would let them through.
+		{"tlz.example", "tls.example", false},
+		{"uls.example", "tls.example", false},
+		{"tls.exampld", "tls.example", false},
+		{"tls.examplf", "tls.example", false},
+		{"tls-example", "tls.example", false},
+		{"tls.exampLf", "tls.example", false},
+		{"Uls.example", "tls.example", false},
+		{"TLS.EXAMPLF", "tls.example", false},
 		{"", "tls.example", false},
 		// The Kelvin sign lower-cases to "k" in Unicode. It is not the
 		// letter.
@@ -155,6 +201,15 @@ func TestSameName(t *testing.T) {
 // destination that hands the test what it received.
 func tlsHarness(t *testing.T, allow ...string) (*harness, <-chan []byte) {
 	t.Helper()
+	return tlsHarnessWith(t, nil, allow...)
+}
+
+// tlsHarnessWith is tlsHarness with the limits changed by change. The
+// tests that send a ClientHello slowly, in many pieces, run under the
+// ordinary limits: a shorter wait would make them depend on how busy the
+// machine is. Only the test that waits for the limit shortens it.
+func tlsHarnessWith(t *testing.T, change func(*Limits), allow ...string) (*harness, <-chan []byte) {
+	t.Helper()
 	h := newHarness(t)
 	back, got := capture(t, "from the destination")
 	h.resolve("tls.example", "203.0.113.40")
@@ -167,7 +222,9 @@ func tlsHarness(t *testing.T, allow ...string) (*harness, <-chan []byte) {
 		allow = []string{"tls.example:443"}
 	}
 	h.serve(allow, func(s *Server) {
-		s.Limits.HelloTimeout = 300 * time.Millisecond
+		if change != nil {
+			change(&s.Limits)
+		}
 	})
 	return h, got
 }
@@ -264,10 +321,14 @@ func TestTheServerNameMustBeTheRequestsHost(t *testing.T) {
 		reason sandbox.FlowReason
 	}{
 		{"another name", [][]byte{helloFor(t, "evil.example")}, sandbox.FlowSNIMismatch},
+		{"a name of the same length that differs in the first byte", [][]byte{helloFor(t, "uls.example")}, sandbox.FlowSNIMismatch},
+		{"a name of the same length that differs in the middle", [][]byte{helloFor(t, "tls-example")}, sandbox.FlowSNIMismatch},
+		{"a name of the same length that differs in the last byte", [][]byte{helloFor(t, "tls.examplf")}, sandbox.FlowSNIMismatch},
 		{"a longer name", [][]byte{helloFor(t, "tls.example.evil.test")}, sandbox.FlowSNIMismatch},
 		{"a name above", [][]byte{helloFor(t, "example")}, sandbox.FlowSNIMismatch},
 		{"no name", [][]byte{helloFor(t, "")}, sandbox.FlowSNIMismatch},
 		{"the right name in clear and another one hidden", [][]byte{hiddenHello(t, "tls.example", "evil.example")}, sandbox.FlowSNIMismatch},
+		{"the right name in clear and the extension of the older drafts", [][]byte{withExtension(t, good, 0xffce, []byte{0, 1, 2})}, sandbox.FlowSNIMismatch},
 		{"plain HTTP", [][]byte{[]byte("GET / HTTP/1.1\r\nHost: tls.example\r\n\r\n")}, sandbox.FlowNotTLS},
 		{"16 KiB of something else", [][]byte{bytes.Repeat([]byte{0x16, 0x03, 0x01, 0x40, 0x00, 0xAA, 0x55, 0x00}, 2048)}, sandbox.FlowNotTLS},
 		{"16 KiB of noise", [][]byte{noise(16 << 10)}, sandbox.FlowNotTLS},
@@ -301,16 +362,19 @@ func noise(n int) []byte {
 // and then sends half a handshake, or nothing, holds a connection only for
 // as long as the limit says.
 func TestAStalledClientHelloEndsAtTheDeadline(t *testing.T) {
-	h, _ := tlsHarness(t)
+	h, _ := tlsHarnessWith(t, func(l *Limits) { l.HelloTimeout = 300 * time.Millisecond })
+	// The limit starts when the proxy has answered the CONNECT, so the
+	// time is taken before the request: what the client measures is then
+	// never shorter than the limit, whatever the machine is doing.
+	start := time.Now()
 	conn, br, resp := h.tunnel("tls.example:443")
 	if resp.StatusCode != 200 {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
 	good := helloFor(t, "tls.example")
 	conn.Write(good[:40])
-	start := time.Now()
 	expectClosed(t, br)
-	if waited := time.Since(start); waited < 200*time.Millisecond || waited > 5*time.Second {
+	if waited := time.Since(start); waited < 290*time.Millisecond || waited > 5*time.Second {
 		t.Errorf("the tunnel was closed after %v, want about the 300ms of the limit", waited)
 	}
 	wantFlow(t, h.flow(), sandbox.Flow{Name: "tls.example", Port: 443, Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowNotTLS})
