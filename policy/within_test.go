@@ -249,6 +249,63 @@ func TestViolationsFollowTheSchema(t *testing.T) {
 	}
 }
 
+// TestViolationsAreCappedPerKey: a hostile policy must not get a reply many
+// times longer than itself. Each list lists its first violations, counts the
+// rest in one line, and still refuses.
+func TestViolationsAreCappedPerKey(t *testing.T) {
+	const entries = 5000
+	var allow, names []string
+	for i := 0; i < entries; i++ {
+		allow = append(allow, "bad name "+strings.Repeat("x", 20))
+		names = append(names, "not a name")
+	}
+	p := Policy{
+		Version: Version2,
+		Network: Network{Mode: NetworkProxy, Allow: allow},
+		Process: Process{EnvPass: names},
+		Limits:  Limits{CPU: Num(-1)},
+	}
+	var fromParse Violations
+	doc := "version = 2\n[network]\nmode = \"proxy\"\nallow = [\"" + strings.Join(allow, "\", \"") + "\"]\n"
+	if _, err := Parse([]byte(doc)); !errors.As(err, &fromParse) {
+		t.Fatalf("Parse: %v, want Violations", err)
+	}
+	for name, vs := range map[string]Violations{
+		"Parse":   fromParse,
+		"Within":  Within(p, wideCeiling()),
+		"Resolve": mustViolations(t, p),
+	} {
+		counts := map[string]int{}
+		for _, v := range vs {
+			counts[strings.SplitN(v.Key, "[", 2)[0]]++
+		}
+		for key, n := range counts {
+			if n > mostPerKey+1 {
+				t.Errorf("%s: %d lines for %s", name, n, key)
+			}
+		}
+		if len(vs) == 0 || len(vs.Error()) > 8<<10 {
+			t.Errorf("%s: %d violations, %d bytes of text", name, len(vs), len(vs.Error()))
+		}
+	}
+	// What is counted is the whole number of faults.
+	var summary string
+	for _, v := range fromParse {
+		if strings.Contains(v.Reason, "more like these") {
+			summary = v.Reason
+		}
+	}
+	if !strings.Contains(summary, "and 4980 more like these (5000 in all)") {
+		t.Errorf("summary %q", summary)
+	}
+}
+
+func mustViolations(t *testing.T, p Policy) Violations {
+	t.Helper()
+	_, _, vs := Resolve(p, wideCeiling(), enforcingAll())
+	return vs
+}
+
 // TestCeilingViolationsFollowTheSchema: the faults of a ceiling are in the
 // order of the schema too, and not grouped by the index of a list.
 func TestCeilingViolationsFollowTheSchema(t *testing.T) {

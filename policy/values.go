@@ -424,8 +424,18 @@ func placeOf(key string) int {
 	return len(schemaOrder)
 }
 
+// mostPerKey is the number of violations listed for one key, or for the
+// elements of one list: a policy of a few hundred kilobytes can have tens of
+// thousands of entries wrong, and the message that says so must not be a
+// multiple of the file that caused it. Further violations of the key are
+// counted in one line that follows the last one listed; a key with any
+// violation always has at least one, so what is decided does not depend on
+// the cap.
+const mostPerKey = 20
+
 // inSchemaOrder sorts violations by the place of their key, keeping the
-// order in which the violations of one key were found.
+// order in which the violations of one key were found, and lists at most
+// mostPerKey of each key or list (see mostPerKey).
 func inSchemaOrder(vs Violations) Violations {
 	sort.SliceStable(vs, func(i, j int) bool {
 		ri, si, ii := place(vs[i].Key)
@@ -438,5 +448,34 @@ func inSchemaOrder(vs Violations) Violations {
 		}
 		return ii < ij
 	})
-	return vs
+	if len(vs) <= mostPerKey {
+		return vs
+	}
+	family := func(key string) string {
+		if open := strings.IndexByte(key, '['); open > 0 && strings.HasSuffix(key, "]") {
+			return key[:open]
+		}
+		return key
+	}
+	seen := map[string]int{}
+	lastShown := map[string]int{}
+	for i, v := range vs {
+		f := family(v.Key)
+		seen[f]++
+		if seen[f] <= mostPerKey {
+			lastShown[f] = i
+		}
+	}
+	out := make(Violations, 0, len(vs))
+	for i, v := range vs {
+		f := family(v.Key)
+		if lastShown[f] < i {
+			continue
+		}
+		out = append(out, v)
+		if lastShown[f] == i && seen[f] > mostPerKey {
+			out = append(out, Violation{Key: f, Reason: fmt.Sprintf("and %d more like these (%d in all): only the first %d are listed", seen[f]-mostPerKey, seen[f], mostPerKey)})
+		}
+	}
+	return out
 }
