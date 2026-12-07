@@ -1118,3 +1118,49 @@ func TestAssertCleanTakesTurns(t *testing.T) {
 		t.Errorf("the lock file is %s", real)
 	}
 }
+
+// TestInheritedDescriptorsDoNotReachChildren opens a descriptor without the
+// close-on-exec mark, as a runner hands one to the test binary, and checks
+// that a child sees it before closeInheritedOnExec and not after.
+func TestInheritedDescriptorsDoNotReachChildren(t *testing.T) {
+	fd, err := syscall.Open(os.DevNull, syscall.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	childSees := func() bool {
+		t.Helper()
+		err := exec.Command("/bin/sh", "-c", `[ -e "/proc/self/fd/$1" ]`, "sh", strconv.Itoa(fd)).Run()
+		var exit *exec.ExitError
+		switch {
+		case err == nil:
+			return true
+		case errors.As(err, &exit) && exit.ExitCode() == 1:
+			return false
+		default:
+			t.Fatal(err)
+			return false
+		}
+	}
+	if !childSees() {
+		t.Fatalf("descriptor %d opened without the mark did not reach the child: the test shows nothing", fd)
+	}
+	closeInheritedOnExec()
+	if childSees() {
+		t.Errorf("descriptor %d still reaches a child after closeInheritedOnExec", fd)
+	}
+	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	if flags&syscall.FD_CLOEXEC == 0 {
+		t.Errorf("descriptor %d has flags %#x, want FD_CLOEXEC", fd, flags)
+	}
+	// The standard streams keep reaching children.
+	for std := 0; std <= 2; std++ {
+		flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(std), syscall.F_GETFD, 0)
+		if errno == 0 && flags&syscall.FD_CLOEXEC != 0 {
+			t.Errorf("standard descriptor %d was marked close-on-exec", std)
+		}
+	}
+}

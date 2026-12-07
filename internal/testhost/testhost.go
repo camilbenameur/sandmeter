@@ -433,7 +433,12 @@ func (h host) has(p string, required map[string]bool) (ok bool, why string) {
 // A TestMain that hands control to a hidden entry point does so before it
 // calls Main, and removes nothing of its own after Main returned: what it
 // would remove then was a difference.
+//
+// Main first marks close-on-exec every descriptor above the standard streams
+// that the test binary inherited (see closeInheritedOnExec), so that a child
+// a test starts gets only the descriptors the test hands it.
 func Main(m *testing.M, more ...Scope) int {
+	closeInheritedOnExec()
 	return mainRun{
 		run:        m.Run,
 		requireEnv: realHost.getenv(EnvRequire),
@@ -1247,4 +1252,29 @@ func lockHost(path string) (unlock func(), err error) {
 		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
 	return func() { f.Close() }, nil
+}
+
+// closeInheritedOnExec marks every open descriptor above the standard
+// streams close-on-exec. The descriptors Go opens carry the mark already;
+// those the test binary inherited may not: a GitHub runner leaves a pipe
+// open as descriptor 142 in every step, and a shell or an editor can leave
+// others. Without the mark every child a test starts inherits them, and the
+// programs that refuse a descriptor their parent did not give them (the
+// egress proxy, the init of a sandbox) fail for a reason that is the
+// harness's, not theirs. The product's own parents give a child only what
+// they list; this makes the test process one of them. A descriptor that is
+// gone by the time it is marked (the one that read the directory) is
+// skipped.
+func closeInheritedOnExec() {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		fd, err := strconv.Atoi(e.Name())
+		if err != nil || fd <= 2 {
+			continue
+		}
+		syscall.CloseOnExec(fd)
+	}
 }
