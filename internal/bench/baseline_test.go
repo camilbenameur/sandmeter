@@ -14,7 +14,7 @@ import (
 // binary is.
 func TestMain(m *testing.M) {
 	BaselineMain()
-	os.Exit(m.Run())
+	os.Exit(runTests(m))
 }
 
 func TestCheckIdentityRefusesRootOfTheHost(t *testing.T) {

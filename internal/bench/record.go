@@ -160,9 +160,10 @@ type Backend struct {
 }
 
 // Overhead is one workload measured on both sides, from the host: the wall
-// time of the call that runs it in a started sandbox (which includes one
-// sandbox start, the teardown and the record), and the wall time of the
-// baseline child that runs the same script.
+// time of the call that runs it in a session that is already started (which
+// includes that command's signed record and no sandbox start), and the wall
+// time of the baseline child that runs the same script (which includes
+// starting the child and mounting its root).
 type Overhead struct {
 	// Work sizes the workload: loop iterations for CPU, bytes for IO.
 	Work     int64   `json:"work"`
@@ -235,9 +236,9 @@ func (r Record) Markdown() string {
 	fmt.Fprintf(&b, "- **Command only, as reported by the backend**: the duration the backend itself reports for the commands of the first column. It leaves out what the backend does before the command starts and after it ends, and the record; it is here to show how much of the first column is not the command.\n")
 	fmt.Fprintf(&b, "- **Snapshot**: freeze the writable layer after one small write. **Restore, empty layer**: go back to a snapshot when nothing was written since, the best case. **Restore after files**: the same after a command created that many files. Samples per backend: %s.\n", r.snapshotCounts())
 	fmt.Fprintf(&b, "- **Concurrent sandboxes**: %d sessions started at once, each running `sleep %g`; the figure is the wall time of the whole above the %g s of sleep.\n", r.Settings.Concurrency, r.Settings.SleepSeconds, r.Settings.SleepSeconds)
-	fmt.Fprintf(&b, "- **CPU loop**: a shell counting loop sized to run about %g s, n=%d on each side. The sandbox side is one command in a started session, so it includes one sandbox start, its teardown and its record (the first column gives its p50); the baseline side includes starting its child and mounting its root.%s\n",
+	fmt.Fprintf(&b, "- **CPU loop**: a shell counting loop sized to run about %g s, n=%d on each side. The sandbox side is one command in a session that is already started, so its wall time includes that command's signed record (compare the warm exec p50 in the first table) and no sandbox start; the baseline side includes starting its child and mounting its root.%s\n",
 		r.Settings.CPUSeconds, r.Settings.OverheadRuns, r.shortCPUWarning())
-	fmt.Fprintf(&b, "- **Copy with fsync**: `dd conv=fsync` of a %d MiB file created beforehand, to the writable layer, n=%d on each side.\n", r.Settings.IOBytes>>20, r.Settings.OverheadRuns)
+	fmt.Fprintf(&b, "- **Copy with fsync**: `dd conv=fsync` of a %d MiB file created beforehand, to the writable layer, n=%d on each side. The sandbox side includes the signed record of the command; the file being copied sits in a snapshot, so the record does not hash it again.\n", r.Settings.IOBytes>>20, r.Settings.OverheadRuns)
 	fmt.Fprintf(&b, "- **Baseline**: %s\n", BaselineDescription)
 	for _, x := range r.Backends {
 		if x.Error != "" {

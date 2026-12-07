@@ -47,7 +47,7 @@ func cmdBench(ctx context.Context, args []string, stdout io.Writer, sur *surroun
 	snaps := fs.Int("snapshots", 20, "snapshot and restore cycles")
 	conc := fs.Int("concurrency", 20, "sandboxes started at once")
 	overhead := fs.Int("overhead-runs", bench.MinOverheadRuns, fmt.Sprintf("samples of each overhead workload on each side, at least %d", bench.MinOverheadRuns))
-	cpuSeconds := fs.Float64("cpu-seconds", 6, "how long the CPU loop is sized to run; a ratio from a loop under 5 s is marked as unfit to publish")
+	cpuSeconds := fs.Float64("cpu-seconds", 8, "how long the CPU loop is sized to run; a ratio from a loop under 5 s is marked as unfit to publish")
 	allowMissing := fs.Bool("allow-missing-baseline", false, "succeed even if the baseline could not be measured: no ratio is printed, the reason is")
 	out := fs.String("out", "", "write the record as JSON to this file")
 	if err := parse(fs, args); err != nil {

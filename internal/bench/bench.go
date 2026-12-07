@@ -152,6 +152,9 @@ const (
 	// sleepSeconds is how long each sandbox of the concurrency measure
 	// sleeps.
 	sleepSeconds = 2
+	// pilotSeconds is how long the pilot loop that sizes the CPU workload is
+	// meant to run.
+	pilotSeconds = 1.0
 	// calibrationLoops is the size of the loop that is timed once to size
 	// the CPU workload.
 	calibrationLoops = 300_000
@@ -352,7 +355,11 @@ func measure(ctx context.Context, sb Sandboxes, opts Options, br *Backend) (err 
 	}
 	br.ColdSession = summarise(cold)
 
-	if err := measureSnapshots(ctx, s, opts, br); err != nil {
+	base, err := prepareWorkspace(ctx, s)
+	if err != nil {
+		return err
+	}
+	if err := measureSnapshots(ctx, s, base, opts, br); err != nil {
 		return err
 	}
 	if err := measureOverhead(ctx, s, info, opts, br); err != nil {
@@ -361,17 +368,36 @@ func measure(ctx context.Context, sb Sandboxes, opts Options, br *Backend) (err 
 	return measureConcurrency(ctx, sb, start, opts, br)
 }
 
-// measureSnapshots times snapshots and the two kinds of restore.
-func measureSnapshots(ctx context.Context, s Session, opts Options, br *Backend) error {
-	br.RestoreFileCount = restoreFileCount
-	// Something of a realistic size below the snapshots.
+// prepareWorkspace writes the two files the later measures work with and
+// freezes them in a snapshot, whose id it returns: the blob, something of a
+// realistic size below the snapshots, and the seed the I/O workload copies.
+//
+// Both go below the snapshot on purpose. The signed record of every command
+// lists what the command changed in the writable layer by walking and
+// hashing every file in it, so a file left in the writable layer would be
+// hashed again by each of the twenty or more commands of the overhead
+// workloads. That is a cost of the record that the baseline has no
+// counterpart of, and it would grow with the size of the seed instead of
+// with the isolation.
+func prepareWorkspace(ctx context.Context, s Session) (string, error) {
 	if _, _, err := timed(ctx, s, "sh", "-c", "dd if=/dev/zero of=/workspace/blob bs=1M count=64 2>/dev/null"); err != nil {
-		return err
+		return "", err
+	}
+	if _, _, err := timed(ctx, s, "sh", "-c", fmt.Sprintf("dd if=/dev/zero of=/workspace/seed bs=1M count=%d 2>/dev/null", ioBytes>>20)); err != nil {
+		return "", err
 	}
 	base, err := s.Snapshot(ctx)
 	if err != nil {
-		return fmt.Errorf("snapshot: %w", err)
+		return "", fmt.Errorf("snapshot: %w", err)
 	}
+	return base, nil
+}
+
+// measureSnapshots times snapshots and the two kinds of restore, relative
+// to the snapshot base that prepareWorkspace took. It leaves the session
+// restored to base.
+func measureSnapshots(ctx context.Context, s Session, base string, opts Options, br *Backend) error {
+	br.RestoreFileCount = restoreFileCount
 	var snaps, empty, files []time.Duration
 	defer func() {
 		br.Snapshot, br.RestoreEmpty, br.RestoreFiles = summarise(snaps), summarise(empty), summarise(files)
@@ -419,27 +445,47 @@ func cpuScript(loops int64) string {
 
 const ioScript = "dd if=/workspace/seed of=/workspace/bench.bin bs=1M conv=fsync 2>&1 && rm /workspace/bench.bin"
 
+// sizeCPULoop returns the number of iterations that runs for about seconds
+// in the sandbox, by the backend's own clock.
+//
+// A first loop of a third of a second is too short to size the real one
+// from: on a cold machine it runs slow (empty caches, a processor that has
+// not yet clocked up), and a loop sized from it comes out far shorter than
+// asked, which would put every sample below the 5 s the record needs. That
+// first loop only warms the machine and gives a rough size; a pilot of
+// about a second, sized from it, gives the size that is used.
+func sizeCPULoop(ctx context.Context, s Session, seconds float64) (int64, error) {
+	scale := func(loops int64, took time.Duration, want float64) (int64, error) {
+		if took <= 0 {
+			return 0, errors.New("the backend reported no duration for a calibration loop")
+		}
+		return max(int64(float64(loops)*want/took.Seconds()), calibrationLoops), nil
+	}
+	_, took, err := timed(ctx, s, "sh", "-c", cpuScript(calibrationLoops))
+	if err != nil {
+		return 0, err
+	}
+	pilot, err := scale(calibrationLoops, took, pilotSeconds)
+	if err != nil {
+		return 0, err
+	}
+	_, took, err = timed(ctx, s, "sh", "-c", cpuScript(pilot))
+	if err != nil {
+		return 0, err
+	}
+	return scale(pilot, took, seconds)
+}
+
 // measureOverhead runs the CPU and I/O workloads in the sandbox and in the
 // baseline, interleaved, so that both sides see the same machine load.
 func measureOverhead(ctx context.Context, s Session, info SessionInfo, opts Options, br *Backend) error {
-	// Size the CPU loop on this machine: time a short loop in the sandbox,
-	// by the backend's own clock, and scale it to the time asked for.
-	_, reported, err := timed(ctx, s, "sh", "-c", cpuScript(calibrationLoops))
+	loops, err := sizeCPULoop(ctx, s, opts.CPUSeconds)
 	if err != nil {
 		return err
 	}
-	if reported <= 0 {
-		return errors.New("the backend reported no duration for the calibration loop")
-	}
-	loops := int64(float64(calibrationLoops) * opts.CPUSeconds / reported.Seconds())
-	loops = max(loops, calibrationLoops)
 	cpu := cpuScript(loops)
 	br.CPU.Work, br.IO.Work = loops, ioBytes
 
-	// The file the I/O workload copies, made once on each side.
-	if _, _, err := timed(ctx, s, "sh", "-c", fmt.Sprintf("dd if=/dev/zero of=/workspace/seed bs=1M count=%d 2>/dev/null", ioBytes>>20)); err != nil {
-		return err
-	}
 	newBaseline := opts.newBaseline
 	if newBaseline == nil {
 		newBaseline = func(info SessionInfo) (baselineRunner, error) {
@@ -538,8 +584,15 @@ func measureConcurrency(ctx context.Context, sb Sandboxes, start StartOptions, o
 	wg.Wait()
 	wall := float64(time.Since(t0).Microseconds()) / 1000
 	br.Concurrency = Concurrency{Requested: n, OK: ok, WallMS: wall, SleepMS: sleepSeconds * 1000, AboveSleepMS: wall - sleepSeconds*1000}
-	if firstErr != nil {
-		br.Concurrency.Error = firstErr.Error()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return ctx.Err()
+	if firstErr != nil {
+		// The figure of a run in which sandboxes failed measures something
+		// other than what was asked, so the run fails, with the figure and
+		// the first error kept in the record.
+		br.Concurrency.Error = firstErr.Error()
+		return fmt.Errorf("concurrency: %d of %d sandboxes failed, the first with: %w", n-ok, n, firstErr)
+	}
+	return nil
 }

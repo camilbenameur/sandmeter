@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -27,12 +29,28 @@ type fakeSandboxes struct {
 	runTakes    time.Duration
 	reported    time.Duration
 	layers      []string
+	// startTakes and stopTakes are how long starting and stopping a session
+	// take, on the clock of the caller.
+	startTakes, stopTakes time.Duration
+	// loopTime, when set, is the duration the backend reports for a CPU
+	// loop of that many iterations; n counts the loops run so far, from 0.
+	loopTime func(loops int64, n int) time.Duration
 
 	mu       sync.Mutex
 	probes   []string
 	starts   map[string]int
 	stops    int
 	commands []string
+	// events is every call that reaches a session, in order: "run <argv>",
+	// "snapshot <id>" and "restore <id>".
+	events    []string
+	loopCalls int
+}
+
+func (f *fakeSandboxes) event(e string) {
+	f.mu.Lock()
+	f.events = append(f.events, e)
+	f.mu.Unlock()
 }
 
 func newFake() *fakeSandboxes {
@@ -60,6 +78,7 @@ func (f *fakeSandboxes) Start(_ context.Context, backend string, _ StartOptions)
 			return nil, err
 		}
 	}
+	time.Sleep(f.startTakes)
 	return &fakeSession{f: f, backend: backend}, nil
 }
 
@@ -76,6 +95,13 @@ func (s *fakeSession) Info() SessionInfo {
 func (s *fakeSession) Run(_ context.Context, argv []string) (Result, error) {
 	s.f.mu.Lock()
 	s.f.commands = append(s.f.commands, strings.Join(argv, " "))
+	s.f.events = append(s.f.events, "run "+strings.Join(argv, " "))
+	reported := s.f.reported
+	if m := cpuLoop.FindStringSubmatch(strings.Join(argv, " ")); m != nil && s.f.loopTime != nil {
+		loops, _ := strconv.ParseInt(m[1], 10, 64)
+		reported = s.f.loopTime(loops, s.f.loopCalls)
+		s.f.loopCalls++
+	}
 	s.f.mu.Unlock()
 	if s.f.runErr != nil {
 		if err := s.f.runErr(s.backend, argv); err != nil {
@@ -83,20 +109,29 @@ func (s *fakeSession) Run(_ context.Context, argv []string) (Result, error) {
 		}
 	}
 	time.Sleep(s.f.runTakes)
-	return Result{Duration: s.f.reported}, nil
+	return Result{Duration: reported}, nil
 }
+
+// cpuLoop matches the CPU workload and captures its size.
+var cpuLoop = regexp.MustCompile(`^sh -c i=0; while \[ \$i -lt (\d+) \]; do i=\$\(\(i\+1\)\); done$`)
 
 func (s *fakeSession) Snapshot(context.Context) (string, error) {
 	if s.f.snapshotCap > 0 && s.snapshots >= s.f.snapshotCap {
 		return "", errors.New("too many snapshots")
 	}
 	s.snapshots++
-	return fmt.Sprintf("snap-%d", s.snapshots), nil
+	id := fmt.Sprintf("snap-%d", s.snapshots)
+	s.f.event("snapshot " + id)
+	return id, nil
 }
 
-func (s *fakeSession) Restore(context.Context, string) error { return nil }
+func (s *fakeSession) Restore(_ context.Context, id string) error {
+	s.f.event("restore " + id)
+	return nil
+}
 
 func (s *fakeSession) Stop(context.Context) error {
+	time.Sleep(s.f.stopTakes)
 	s.f.mu.Lock()
 	s.f.stops++
 	s.f.mu.Unlock()
@@ -200,13 +235,14 @@ func TestStartLatencyIsHostSideWallTimeIncludingTheReceipt(t *testing.T) {
 	for _, want := range []string{
 		"Exec in a warm session p50 / p90 / p99", "Cold session p50 / p90 / p99", "Command only, as reported by the backend p50",
 		"the signed record of the command included", "start a session, run `true` once, stop the session",
-		"includes one sandbox start, its teardown and its record",
+		"one command in a session that is already started",
+		"includes that command's signed record",
 	} {
 		if !strings.Contains(md, want) {
 			t.Errorf("the rendered record lacks %q", want)
 		}
 	}
-	for _, old := range []string{"fresh sandbox", "chroot"} {
+	for _, old := range []string{"fresh sandbox", "chroot", "includes one sandbox start", "its teardown and its record"} {
 		if strings.Contains(md, old) {
 			t.Errorf("the rendered record still says %q", old)
 		}
@@ -214,16 +250,17 @@ func TestStartLatencyIsHostSideWallTimeIncludingTheReceipt(t *testing.T) {
 }
 
 func TestCPULoopIsSizedFromTheCalibration(t *testing.T) {
-	// 300,000 loops reported at 1 ms: 6 s need 6,000 times as many.
+	// A loop takes a microsecond per iteration: 6 s need 6 million.
 	f := newFake()
+	f.loopTime = func(loops int64, _ int) time.Duration { return time.Duration(loops) * time.Microsecond }
 	rec, err := Run(context.Background(), f, options(&fakeBaseline{takes: time.Millisecond}, "native"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := rec.Backends[0].CPU.Work; got != 300_000*6000 {
+	if got := rec.Backends[0].CPU.Work; got != 6_000_000 {
 		t.Fatalf("%d loops", got)
 	}
-	want := cpuScript(300_000 * 6000)
+	want := cpuScript(6_000_000)
 	n := 0
 	for _, c := range f.commands {
 		if c == "sh -c "+want {
@@ -422,5 +459,146 @@ func TestSnapshotCapIsReportedNotHidden(t *testing.T) {
 	md := rec.Markdown()
 	if !strings.Contains(md, "native 2 snapshots, 2 and 5 restores") || !strings.Contains(md, "2 of the 5 snapshots asked for were measured") {
 		t.Fatalf("rendered:\n%s", md)
+	}
+}
+
+func TestColdSessionIsStartRunAndStop(t *testing.T) {
+	// Start, run and stop take 20, 5 and 25 ms. The cold session is all
+	// three; the warm exec is the run alone.
+	f := newFake()
+	f.startTakes, f.runTakes, f.stopTakes = 20*time.Millisecond, 5*time.Millisecond, 25*time.Millisecond
+	rec, err := Run(context.Background(), f, options(&fakeBaseline{takes: time.Millisecond}, "native"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := rec.Backends[0]
+	if b.ColdSession.Min < 50 {
+		t.Errorf("cold session: min %.2f ms, below the 50 ms of start, run and stop: the clock does not cover all three", b.ColdSession.Min)
+	}
+	if b.ExecWarm.Min < 5 || b.ExecWarm.Min >= 20 {
+		t.Errorf("warm exec: min %.2f ms, want the 5 ms of the run, with neither the start (20 ms) nor the stop (25 ms)", b.ExecWarm.Min)
+	}
+}
+
+func TestSeedIsFrozenBelowASnapshotBeforeAnyWorkloadRuns(t *testing.T) {
+	// A file left in the writable layer is hashed by the record of every
+	// command that follows: the seed must be below a snapshot before the
+	// first CPU or I/O sample.
+	f := newFake()
+	f.loopTime = func(loops int64, _ int) time.Duration { return time.Duration(loops) * time.Microsecond }
+	if _, err := Run(context.Background(), f, options(&fakeBaseline{takes: time.Millisecond}, "native")); err != nil {
+		t.Fatal(err)
+	}
+	seed, workload := -1, -1
+	for i, e := range f.events {
+		switch {
+		case seed < 0 && strings.Contains(e, "of=/workspace/seed"):
+			seed = i
+		case workload < 0 && (strings.HasSuffix(e, "-lt 6000000 ]; do i=$((i+1)); done") || strings.HasSuffix(e, ioScript)):
+			workload = i
+		}
+	}
+	if seed < 0 || workload < 0 {
+		t.Fatalf("seed at %d, first workload at %d in %q", seed, workload, f.events)
+	}
+	// Replay what happens to the seed: a snapshot taken after it holds it;
+	// going back to a snapshot taken before it, or to none, loses it.
+	snapAt := map[string]int{}
+	frozen := false
+	for i, e := range f.events[:workload] {
+		id := strings.TrimPrefix(strings.TrimPrefix(e, "snapshot "), "restore ")
+		switch {
+		case strings.HasPrefix(e, "snapshot "):
+			snapAt[id] = i
+			frozen = i > seed
+		case strings.HasPrefix(e, "restore ") && i > seed:
+			at, known := snapAt[id]
+			frozen = known && at > seed
+		}
+	}
+	if !frozen {
+		t.Errorf("no snapshot between the creation of the seed and the first workload: %q", f.events[seed:workload+1])
+	}
+}
+
+func TestCPULoopIsNotSizedFromASlowFirstSample(t *testing.T) {
+	// The first loop runs at a third of the speed of the rest, as on a
+	// machine that has not clocked up yet. A loop sized from it alone would
+	// come out three times too short.
+	f := newFake()
+	f.loopTime = func(loops int64, n int) time.Duration {
+		d := time.Duration(loops) * time.Microsecond
+		if n == 0 {
+			d *= 3
+		}
+		return d
+	}
+	rec, err := Run(context.Background(), f, options(&fakeBaseline{takes: time.Millisecond}, "native"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.Backends[0].CPU.Work; got < 5_900_000 || got > 6_100_000 {
+		t.Fatalf("the loop has %d iterations, want about 6 million (6 s at 1 microsecond each)", got)
+	}
+}
+
+func TestRestoreAfterFilesFollowsTheFilesBeingCreated(t *testing.T) {
+	f := newFake()
+	o := options(&fakeBaseline{takes: time.Millisecond}, "native")
+	if _, err := Run(context.Background(), f, o); err != nil {
+		t.Fatal(err)
+	}
+	filled := 0
+	for i, e := range f.events {
+		if !strings.HasPrefix(e, "restore ") || i == 0 {
+			continue
+		}
+		if prev := f.events[i-1]; strings.HasPrefix(prev, "run ") && strings.Contains(prev, "-lt 1000 ") && strings.Contains(prev, ": > /workspace/f$i") {
+			filled++
+		}
+	}
+	if filled != o.SnapRuns {
+		t.Errorf("%d restores directly follow the command that creates %d files, want %d: the row would be a second best case", filled, restoreFileCount, o.SnapRuns)
+	}
+}
+
+func TestConcurrencyFailuresAreRecordedAndFailTheRun(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		failed func(n int) bool
+		ok     int
+	}{
+		{"every sandbox", func(n int) bool { return n >= 4 }, 0},
+		{"one sandbox", func(n int) bool { return n == 4 }, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake()
+			// Start 0 is the warm session, 1 to 3 the cold ones, the rest
+			// are the concurrent sandboxes.
+			f.startErr = func(_ string, n int) error {
+				if tc.failed(n) {
+					return errors.New("cgroup: no space left on device")
+				}
+				return nil
+			}
+			rec, err := Run(context.Background(), f, options(&fakeBaseline{takes: time.Millisecond}, "native"))
+			if err == nil || !strings.Contains(err.Error(), "concurrency") || !strings.Contains(err.Error(), "no space left on device") {
+				t.Fatalf("a run in which sandboxes failed to start must fail: %v", err)
+			}
+			b := rec.Backends[0]
+			if c := b.Concurrency; c.Requested != 2 || c.OK != tc.ok || !strings.Contains(c.Error, "no space left on device") {
+				t.Errorf("concurrency %+v", c)
+			}
+			if !strings.Contains(b.Error, "concurrency") || !strings.Contains(rec.Error, "no space left on device") {
+				t.Errorf("backend error %q, record error %q", b.Error, rec.Error)
+			}
+			if md := rec.Markdown(); !strings.Contains(md, fmt.Sprintf("%d of 2 ok", tc.ok)) || !strings.Contains(md, "first error: cgroup: no space left on device") {
+				t.Errorf("the cell does not show the failure:\n%s", md)
+			}
+			// What was measured before is still there.
+			if b.ExecWarm.N == 0 || b.CPU.Sandbox.N != MinOverheadRuns {
+				t.Errorf("the earlier measures were lost: %+v", b.ExecWarm)
+			}
+		})
 	}
 }
