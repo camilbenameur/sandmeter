@@ -137,6 +137,17 @@ func TestRootEnterPrivateMountNSStartsTheProgramAgain(t *testing.T) {
 		}
 	})
 
+	t.Run("what the new process inherits", func(t *testing.T) {
+		h := startEnterHelper(t, "inherit")
+		got := h.expect(t, "inherit ")
+		if want := `fd="/dev/null" guard=""`; got != want {
+			t.Errorf("the new process reports %q, want %q: a descriptor that is not close-on-exec passes to it, and the variable that marks it is removed before EnterPrivateMountNS returns", got, want)
+		}
+		if code := h.wait(t); code != 0 {
+			t.Errorf("the helper exited with %d, want 0", code)
+		}
+	})
+
 	t.Run("SIGTERM reaches the process in the new namespace", func(t *testing.T) {
 		h := startEnterHelper(t, "wait")
 		h.expect(t, "ready")

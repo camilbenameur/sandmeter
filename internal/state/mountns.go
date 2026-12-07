@@ -67,6 +67,18 @@ func InPrivateMountNS() bool {
 // stay with a pid that no longer reads them. It gets an error that says to
 // give the service its mount namespace in the unit (PrivateMounts=yes).
 //
+// The new process is started from the beginning of the program, with
+// standard streams 0 to 2 as they are, every other descriptor that is not
+// close-on-exec as it is (Go marks the ones it opens close-on-exec, so a
+// handshake descriptor inherited from a launcher passes, and one the program
+// opened itself does not), and the environment plus SANDMETER_PRIVATE_MOUNT_NS,
+// which says that it is the second process. A program that validates its
+// environment against a closed list, or that its launcher checks, before
+// it gets here runs that check again in the new process: it must accept that
+// variable, or call EnterPrivateMountNS before it checks. EnterPrivateMountNS
+// removes the variable from the environment before it returns, so that no
+// process the program starts later sees it.
+//
 // In the new process, EnterPrivateMountNS finds itself in the new namespace,
 // turns every mount into a slave of the host's (mounts made on the host
 // still appear, as a home directory mounted later must, and nothing mounted
