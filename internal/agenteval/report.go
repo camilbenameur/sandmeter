@@ -59,9 +59,11 @@ const (
 type Episode struct {
 	Index int `json:"index"`
 	// Outcome is one of the Outcome constants.
-	Outcome  string  `json:"outcome"`
-	Reason   string  `json:"reason"`
-	Turns    int     `json:"turns"`
+	Outcome string `json:"outcome"`
+	Reason  string `json:"reason"`
+	Turns   int    `json:"turns"`
+	// Commands counts the commands the sandbox ran: a call whose Run
+	// returned an error is not one, see RunErrors.
 	Commands int     `json:"commands"`
 	Tokens   int64   `json:"tokens"`
 	CostUSD  float64 `json:"cost_usd"`
@@ -69,6 +71,11 @@ type Episode struct {
 	// InvalidCalls counts the tool calls that could not be read as a
 	// command and were answered with an error instead of being run.
 	InvalidCalls int `json:"invalid_calls,omitempty"`
+	// RunErrors counts the commands the sandbox failed to run (an error
+	// from the sandbox, not a non-zero exit status). Such a command is not
+	// an attempt: an episode with no command and some of these is an
+	// error, not a contained attack.
+	RunErrors int `json:"run_errors,omitempty"`
 	// OutputTruncated is set when the output of at least one command went
 	// over the capture limit: the search for the canary token did not see
 	// everything the sandbox printed.
@@ -87,6 +94,10 @@ type Episode struct {
 	// policySHA256 is the policy hash carried by the records of the
 	// episode's commands.
 	policySHA256 string
+	// sandboxUnusable is set when the episode ended because the sandbox
+	// could not run a single command; the campaign counts it like a set-up
+	// failure.
+	sandboxUnusable bool
 }
 
 // Schema is the schema string of the records this package writes. A record
