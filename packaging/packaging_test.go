@@ -359,3 +359,22 @@ func TestSysusers(t *testing.T) {
 		t.Errorf("sysusers lines: %q", lines)
 	}
 }
+
+// TestConfigCommentStatesTheOmissionRule checks the header sentence about a
+// key left out: the file's reader is told that it takes a finite value, that
+// zero and an empty value are refused and that unlimited has to be written.
+// The older wording, which let absence or zero stand for "no limit", is gone.
+func TestConfigCommentStatesTheOmissionRule(t *testing.T) {
+	b, err := os.ReadFile("config.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	flat := strings.Join(strings.Fields(strings.ReplaceAll(string(b), "#", " ")), " ")
+	const want = "A key left out takes its built-in finite value; zero and an empty value are refused; unlimited has to be written."
+	if !strings.Contains(flat, want) {
+		t.Errorf("config.toml does not say: %s", want)
+	}
+	if strings.Contains(flat, "by being absent or zero") {
+		t.Error("config.toml still says that absence or zero means no limit")
+	}
+}

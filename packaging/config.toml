@@ -10,8 +10,8 @@
 # typing mistake cannot switch a protection off.
 #
 # Sizes are written "512MiB", "2GiB"; durations "60s", "10m". A limit is a
-# value or the word "unlimited", which has to be written: no key means "no
-# limit" by being absent or zero.
+# value or the word "unlimited". A key left out takes its built-in finite
+# value; zero and an empty value are refused; unlimited has to be written.
 
 # Version of this file's format.
 version = 1
