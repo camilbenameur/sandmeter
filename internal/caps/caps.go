@@ -83,6 +83,17 @@ func Mask() uint64 {
 	return mask
 }
 
+// InitMask returns Init as a bit mask, in the form of Mask: the value the
+// kernel prints in the capability lines of the status file of the first
+// process of a sandbox once it has given up what it does not keep.
+func InitMask() uint64 {
+	var mask uint64
+	for _, c := range initKept {
+		mask |= 1 << c.Number
+	}
+	return mask
+}
+
 // OCINames returns the names of Kept as an OCI runtime configuration
 // writes them: "CAP_CHOWN".
 func OCINames() []string {

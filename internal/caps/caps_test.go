@@ -147,3 +147,20 @@ func TestNeverKept(t *testing.T) {
 		}
 	}
 }
+
+func TestInitMaskEqualsTheNumbers(t *testing.T) {
+	var want uint64
+	for _, c := range Init() {
+		want |= 1 << c.Number
+	}
+	if got := InitMask(); got != want {
+		t.Errorf("InitMask() = %#x, want %#x", got, want)
+	}
+	// CAP_KILL is number 5; the init of a sandbox keeps it and nothing else.
+	if got, byHand := InitMask(), uint64(0x20); got != byHand {
+		t.Errorf("InitMask() = %#x, want %#x", got, byHand)
+	}
+	if InitMask()&^Mask() != 0 {
+		t.Errorf("the init keeps %#x, which the command does not: the init must hold nothing the command lacks", InitMask()&^Mask())
+	}
+}
