@@ -49,8 +49,17 @@ type child struct {
 
 // serviceID is the id the proxy process runs under on a default
 // installation: just above the ids of the sandboxes, an id that no sandbox
-// maps and no account of the host has.
-const serviceID = layout.DefaultIDBase + layout.EgressIDOffset
+// maps and no account of the host has. It comes from layout.ServiceIDs, the
+// one place that adds the offset and checks that the result fits.
+var serviceID = defaultEgressID()
+
+func defaultEgressID() uint32 {
+	_, egress, err := layout.ServiceIDs(layout.DefaultIDBase)
+	if err != nil {
+		panic(err) // the default base is a constant that always fits
+	}
+	return egress
+}
 
 // underServiceID starts the process with the service id as its user and
 // group and no other group. Only root can.
