@@ -163,6 +163,11 @@ func TestWhatTheCommandFindsIsWhatWasAsked(t *testing.T) {
 	if res.Counters.Scope != sandbox.ScopeInitAndWorkload {
 		t.Errorf("counter scope %q", res.Counters.Scope)
 	}
+	// The sandbox's own name resolves.
+	_, hosts := helper(t, sb, sandbox.ExecOptions{}, "cat", "/etc/hosts")
+	if !strings.Contains(hosts.out.String(), "native-test") {
+		t.Errorf("/etc/hosts does not name the sandbox: %q", hosts.out.String())
+	}
 }
 
 func TestEveryWayACommandEnds(t *testing.T) {

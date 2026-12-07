@@ -87,6 +87,9 @@ func (b *nativeBackend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.S
 	if !state.InPrivateMountNS() {
 		return nil, errNotPrivate
 	}
+	if err := checkSelfExecutable(spec.IDBase); err != nil {
+		return nil, err
+	}
 	parent, err := cgroup.OpenParent(b.cfg.CgroupParent)
 	if err != nil {
 		return nil, fmt.Errorf("open the cgroup parent: %w", err)
