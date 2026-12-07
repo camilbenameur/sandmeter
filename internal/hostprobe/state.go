@@ -384,15 +384,19 @@ func (p *probe) checkOverlay(ctx context.Context) Check {
 		return unknown("", "%s", reason)
 	}
 	rb, err := p.host.MountOverlay(ctx, p.home.State())
+	err, left := splitLeftover(err)
+	var c Check
 	switch {
 	case errors.Is(err, errNotReady):
-		return unknown("", "%v", err)
+		c = unknown("", "%v", err)
 	case err != nil && ctx.Err() != nil:
-		return unknown("", "the trial did not finish in time: %v", err)
+		c = unknown("", "the trial did not finish in time: %v", err)
 	case err != nil:
-		return no(fixOverlay, "an overlay with the options %s does not work on the state directory: %v", overlayOptions, err)
+		c = no(fixOverlay, "an overlay with the options %s does not work on the state directory: %v", overlayOptions, err)
+	default:
+		c = judgeOverlay(rb)
 	}
-	return judgeOverlay(rb)
+	return withLeftover(c, left)
 }
 
 func (p *probe) checkTmpfsUpper(ctx context.Context) Check {
@@ -400,13 +404,39 @@ func (p *probe) checkTmpfsUpper(ctx context.Context) Check {
 		return unknown("", "%s", reason)
 	}
 	err := p.host.MountTmpfsUpper(ctx, p.home.State())
+	err, left := splitLeftover(err)
+	var c Check
 	switch {
 	case errors.Is(err, errNotReady):
-		return unknown("", "%v", err)
+		c = unknown("", "%v", err)
 	case err != nil && ctx.Err() != nil:
-		return unknown("", "the trial did not finish in time: %v", err)
+		c = unknown("", "the trial did not finish in time: %v", err)
 	case err != nil:
-		return no("keep the writable layer on disk (storage.upper = \"disk\"), which needs no tmpfs", "an overlay whose writable layer is a size-capped tmpfs does not work here: %v", err)
+		c = no("keep the writable layer on disk (storage.upper = \"disk\"), which needs no tmpfs", "an overlay whose writable layer is a size-capped tmpfs does not work here: %v", err)
+	default:
+		c = yes("an overlay whose writable layer is a tmpfs of a fixed size and inode count mounts, takes a write and deletes a file of a lower layer")
 	}
-	return yes("an overlay whose writable layer is a tmpfs of a fixed size and inode count mounts, takes a write and deletes a file of a lower layer")
+	return withLeftover(c, left)
+}
+
+// splitLeftover separates what a trial left behind from what the trial
+// itself ended with. The trial's own error is nil when it went through, and
+// then what it found is still read.
+func splitLeftover(err error) (trial error, left *leftoverError) {
+	if errors.As(err, &left) {
+		return left.trial, left
+	}
+	return err, nil
+}
+
+// withLeftover makes what a trial left behind the answer of its check: a
+// mount that stays below the state directory, or a directory that stays in
+// the store, is a failure of its own whatever the trial found, even when
+// the deadline passed in the meantime, and the filesystem is not to blame
+// for it. What the trial itself found is kept in the detail.
+func withLeftover(c Check, left *leftoverError) Check {
+	if left == nil {
+		return c
+	}
+	return no(left.fix(), "the probe left something behind: %s (what the trial itself found: %s)", left.what, c.Detail)
 }

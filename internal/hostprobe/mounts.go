@@ -82,11 +82,49 @@ func (s *scratch) mount(source, name, fstype, data string) error {
 	return nil
 }
 
+// leftoverError is what a trial returns when it could not undo itself: a
+// mount that would not go, or a directory that would not be removed. It is
+// a problem of its own, whatever the trial found: the check reports it as a
+// failure with its own fix, and still judges what the trial saw.
+type leftoverError struct {
+	// trial is what the trial itself ended with: nil when it went through,
+	// so that what it found is still read.
+	trial error
+	// what says what was left, and dir is the scratch directory it was left
+	// in.
+	what string
+	dir  string
+}
+
+func (e *leftoverError) Error() string {
+	msg := "the probe left something behind: " + e.what + "; unmount it and remove " + e.dir
+	if e.trial != nil {
+		msg += " (before that, the trial ended with: " + e.trial.Error() + ")"
+	}
+	return msg
+}
+
+// Unwrap returns the error of the trial, so that errors.Is sees through it.
+func (e *leftoverError) Unwrap() error { return e.trial }
+
+// fix is the line that tells the operator what to do about it.
+func (e *leftoverError) fix() string {
+	return "unmount what is listed and remove " + e.dir + ", then run the check again"
+}
+
+// undo runs the cleanup of a trial and folds what it leaves behind into the
+// error the trial is returning.
+func (s *scratch) undo(err error) error {
+	if left := s.close(); left != nil {
+		left.trial = err
+		return left
+	}
+	return err
+}
+
 // close undoes the trial: the mounts, last first, then the directory. It
-// returns an error when anything is left behind, and the error says what:
-// a mount the probe could not undo is a problem of its own, whatever the
-// trial found.
-func (s *scratch) close() error {
+// returns an error when anything is left behind, and the error says what.
+func (s *scratch) close() *leftoverError {
 	var left []string
 	for i := len(s.mounts) - 1; i >= 0; i-- {
 		if err := unmount(s.mounts[i]); err != nil {
@@ -104,12 +142,12 @@ func (s *scratch) close() error {
 	if len(left) > 0 {
 		// The directory is left alone: removing it would reach into what is
 		// mounted there.
-		return fmt.Errorf("the probe left something behind: %s; unmount it and remove %s", strings.Join(left, "; "), s.dir)
+		return &leftoverError{what: strings.Join(left, "; "), dir: s.dir}
 	}
 	// Everything below is what this trial created, in a directory only root
 	// can write to.
 	if err := os.RemoveAll(s.dir); err != nil {
-		return fmt.Errorf("the probe left its scratch directory behind: %w", err)
+		return &leftoverError{what: "its scratch directory could not be removed (" + why(err) + ")", dir: s.dir}
 	}
 	return nil
 }
@@ -186,7 +224,7 @@ func realMountOverlay(ctx context.Context, stateDir string) (rb MountReadBack, e
 	if err != nil {
 		return rb, err
 	}
-	defer func() { err = errors.Join(err, s.close()) }()
+	defer func() { err = s.undo(err) }()
 
 	if err := s.mkdir("lower1", "lower2", "upper", "work", "merged"); err != nil {
 		return rb, err
@@ -219,7 +257,7 @@ func realMountTmpfsUpper(ctx context.Context, stateDir string) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, s.close()) }()
+	defer func() { err = s.undo(err) }()
 
 	if err := s.mkdir("lower", "tmp", "merged"); err != nil {
 		return err

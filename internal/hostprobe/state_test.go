@@ -354,15 +354,14 @@ func TestMountTrialsThatFail(t *testing.T) {
 		if dir != stateDir {
 			t.Errorf("the trial was sent to %s", dir)
 		}
-		return errors.New("the probe left something behind: /var/lib/sandmeter/state/.hostprobe-1/tmp is still mounted (EBUSY)")
+		return errors.New("mount tmpfs: EINVAL (invalid argument)")
 	}
 	r := runOptions(t, o)
 	c := want(t, r, CheckOverlay, No, "EINVAL", overlayOptions)
 	if c.Fix == "" {
 		t.Error("no fix line for a state filesystem that carries no overlay")
 	}
-	// A mount that was left behind is reported, not swallowed.
-	want(t, r, CheckTmpfsUpper, No, "left something behind", "still mounted")
+	want(t, r, CheckTmpfsUpper, No, "EINVAL", "size-capped tmpfs")
 	if c := r.Control(policy.ControlTmpfsUpper, policy.BackendNative); c.Enforced {
 		t.Error("storage.tmpfs is enforced after a failed trial")
 	}
@@ -504,4 +503,105 @@ func TestSweepStale(t *testing.T) {
 	}
 	// A state directory that does not exist is nothing to sweep.
 	sweepStale(filepath.Join(state, "missing"), now)
+}
+
+// TestLeftoverIsNotTheFilesystemsFault: a trial that worked and could not
+// clean up after itself is reported as what it is, with the fix that
+// belongs to it, and what the trial found is not thrown away.
+func TestLeftoverIsNotTheFilesystemsFault(t *testing.T) {
+	const dir = "/var/lib/sandmeter/state/.hostprobe-1"
+	still := &leftoverError{what: dir + "/merged is still mounted (EBUSY)", dir: dir}
+	for _, tc := range []struct {
+		name    string
+		overlay error
+		tmpfs   error
+		slow    bool
+		says    []string
+		saysNot []string
+	}{
+		{"the trial worked, the cleanup did not", still, still, false,
+			[]string{"the probe left something behind", "is still mounted (EBUSY)", "what the trial itself found: an overlay"},
+			[]string{"does not work"}},
+		{"the trial failed and the cleanup too", &leftoverError{trial: errors.New("mount overlay: EINVAL (invalid argument)"), what: dir + "/merged is still mounted (EBUSY)", dir: dir},
+			&leftoverError{trial: errors.New("mount tmpfs: EINVAL (invalid argument)"), what: dir + "/tmp is still mounted (EBUSY)", dir: dir}, false,
+			[]string{"the probe left something behind", "EINVAL"}, nil},
+		{"the deadline passed as well", &leftoverError{trial: context.DeadlineExceeded, what: dir + "/merged is still mounted (EBUSY)", dir: dir},
+			&leftoverError{trial: context.DeadlineExceeded, what: dir + "/tmp is still mounted (EBUSY)", dir: dir}, true,
+			[]string{"the probe left something behind", "is still mounted"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake()
+			o := f.options()
+			if tc.slow {
+				o.timeout = 50 * time.Millisecond
+			}
+			o.Host.MountOverlay = func(ctx context.Context, _ string) (MountReadBack, error) {
+				if tc.slow {
+					<-ctx.Done()
+				}
+				return f.readBack, tc.overlay
+			}
+			o.Host.MountTmpfsUpper = func(ctx context.Context, _ string) error {
+				if tc.slow {
+					<-ctx.Done()
+				}
+				return tc.tmpfs
+			}
+			r := runOptions(t, o)
+			for _, id := range []CheckID{CheckOverlay, CheckTmpfsUpper} {
+				c := want(t, r, id, No, tc.says...)
+				for _, s := range tc.saysNot {
+					if strings.Contains(c.Detail, s) {
+						t.Errorf("%s: the detail %q says %q", id, c.Detail, s)
+					}
+				}
+				if !strings.Contains(c.Fix, "unmount") || !strings.Contains(c.Fix, dir) {
+					t.Errorf("%s: the fix %q does not say to unmount and remove %s", id, c.Fix, dir)
+				}
+				if strings.Contains(c.Fix, "ext4") {
+					t.Errorf("%s: the fix %q blames the filesystem", id, c.Fix)
+				}
+			}
+		})
+	}
+}
+
+// TestCloseReportsWhatIsLeft: a scratch directory that cannot be removed is
+// reported as a leftover, with the directory named, and not as a failure of
+// the trial.
+func TestCloseReportsWhatIsLeft(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root removes what a directory mode forbids")
+	}
+	state := t.TempDir()
+	s := &scratch{dir: filepath.Join(state, scratchPrefix+"x")}
+	hold := filepath.Join(s.dir, "held")
+	if err := os.MkdirAll(filepath.Join(hold, "inner"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A directory that cannot be written to cannot lose its entries.
+	if err := os.Chmod(hold, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(hold, 0o700) })
+
+	left := s.close()
+	if left == nil {
+		t.Fatal("close reported nothing for a directory it could not remove")
+	}
+	if left.dir != s.dir || !strings.Contains(left.what, "could not be removed") {
+		t.Errorf("close reported %+v", left)
+	}
+	if err := s.undo(nil); !errors.As(err, new(*leftoverError)) {
+		t.Errorf("undo returned %v, want the leftover", err)
+	}
+	trialErr := errors.New("mount overlay: EINVAL (invalid argument)")
+	err := s.undo(trialErr)
+	if !errors.Is(err, trialErr) {
+		t.Errorf("the error of the trial is lost: %v", err)
+	}
+	var lo *leftoverError
+	if !errors.As(err, &lo) || lo.trial != trialErr {
+		t.Errorf("undo with an error returned %v", err)
+	}
 }
