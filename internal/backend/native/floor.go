@@ -3,7 +3,6 @@
 package native
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -69,23 +68,3 @@ func (f *floorGuard) check() error {
 
 // floorInterval is how often a running command's floor is read.
 const floorInterval = 250 * time.Millisecond
-
-// watch checks the floor every interval until ctx ends or a check fails, and
-// calls onCross once with the first failure. It blocks.
-func (f *floorGuard) watch(ctx context.Context, interval time.Duration, onCross func(error)) {
-	t := time.NewTicker(interval)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-		if err := f.check(); err != nil {
-			if ctx.Err() == nil {
-				onCross(err)
-			}
-			return
-		}
-	}
-}

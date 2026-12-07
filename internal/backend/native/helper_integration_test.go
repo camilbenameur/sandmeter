@@ -36,6 +36,9 @@ type report struct {
 	Hostname2 string
 }
 
+// oomHold keeps what the oom mode allocates reachable.
+var oomHold [][]byte
+
 func runHelper(mode string) int {
 	args := os.Args[2:]
 	switch mode {
@@ -117,13 +120,12 @@ func runHelper(mode string) int {
 		fmt.Println("ok")
 		return 0
 	case "oom":
-		var hold [][]byte
 		for {
 			b := make([]byte, 8<<20)
 			for i := 0; i < len(b); i += 4096 {
 				b[i] = 1
 			}
-			hold = append(hold, b)
+			oomHold = append(oomHold, b)
 		}
 	case "stdout-flood":
 		// Write much more than a pipe holds.
