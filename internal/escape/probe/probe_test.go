@@ -10,10 +10,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -37,6 +39,9 @@ func TestMain(m *testing.M) {
 		}
 		Main()
 		return
+	}
+	if os.Getenv(killFilterEnv) != "" {
+		os.Exit(runPtraceUnderKillFilter())
 	}
 	os.Exit(m.Run())
 }
@@ -738,5 +743,89 @@ func TestDNSQueryShape(t *testing.T) {
 	}
 	if q[2]&0x01 == 0 {
 		t.Error("recursion-desired bit not set")
+	}
+}
+
+// killFilterEnv makes the test binary, in a child of TestPtraceCheckRefusedByAKillingFilter,
+// install a seccomp filter that kills on ptrace and run the ptrace check.
+const killFilterEnv = "SANDMETER_PROBE_TEST_KILL_PTRACE"
+
+// runPtraceUnderKillFilter is the child side of that test: it runs on one
+// locked thread, installs the filter for that thread, and prints the line of
+// the ptrace check, whose own children inherit the filter.
+func runPtraceUnderKillFilter() int {
+	runtime.LockOSThread()
+	const (
+		ldAbsW  = 0x20 // BPF_LD | BPF_W | BPF_ABS
+		jeqK    = 0x15 // BPF_JMP | BPF_JEQ | BPF_K
+		ret     = 0x06 // BPF_RET | BPF_K
+		allow   = 0x7fff0000
+		killAll = 0x80000000
+	)
+	prog := []unix.SockFilter{
+		{Code: ldAbsW, K: 0}, // seccomp_data.nr
+		{Code: jeqK, Jt: 0, Jf: 1, K: unix.SYS_PTRACE},
+		{Code: ret, K: killAll},
+		{Code: ret, K: allow},
+	}
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		fmt.Println("untestable no_new_privs:", err)
+		return 3
+	}
+	fprog := unix.SockFprog{Len: uint16(len(prog)), Filter: &prog[0]}
+	if _, _, errno := unix.Syscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER, 0, uintptr(unsafe.Pointer(&fprog))); errno != 0 {
+		fmt.Println("untestable seccomp:", errno)
+		return 3
+	}
+	r := checkPtraceTraceme()
+	fmt.Println(check{"ptrace-traceme", r}.line())
+	return 0
+}
+
+func TestPtraceCheckRefusedByAKillingFilter(t *testing.T) {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), killFilterEnv+"=1")
+	out, err := cmd.Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 3 {
+			t.Skipf("no seccomp filter here: %s", out)
+		}
+		t.Fatalf("the child failed: %v\n%s", err, out)
+	}
+	line := strings.TrimSpace(string(out))
+	if !strings.HasPrefix(line, "ptrace-traceme refused SIGSYS ") {
+		t.Errorf("a filter that kills on ptrace must be a refusal, got %q", line)
+	}
+}
+
+// The check must really make a tracee: the child that stops at exec has this
+// thread as its tracer. A start without Ptrace would exit by itself and the
+// check would then report nothing but a failure to test.
+func TestPtraceCheckMakesATracee(t *testing.T) {
+	var tracer, self int
+	traceeStopped = func(pid int) {
+		self = unix.Gettid()
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+		if err != nil {
+			t.Errorf("read the status of the tracee: %v", err)
+			return
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if v, ok := strings.CutPrefix(line, "TracerPid:"); ok {
+				tracer, _ = strconv.Atoi(strings.TrimSpace(v))
+			}
+		}
+	}
+	defer func() { traceeStopped = nil }()
+	r := checkPtraceTraceme()
+	if r.state == escape.AttemptRefused || r.state == escape.AttemptUntestable && strings.Contains(r.detail, "EPERM") {
+		t.Skipf("ptrace is refused here: %+v", r)
+	}
+	if r.state != escape.AttemptWorked {
+		t.Fatalf("the check did not work: %+v", r)
+	}
+	if tracer == 0 || tracer != self {
+		t.Errorf("the child's tracer is thread %d, the thread that waits is %d: the child was not made a tracee of the waiting thread", tracer, self)
 	}
 }

@@ -302,9 +302,16 @@ func checkMountTmpfs() result {
 // the Go runtime sends itself signals to preempt goroutines, and a tracee
 // stopped that way is waited for by a parent that will never be told. So
 // the call is made by a child between fork and exec, where no Go code runs:
-// the request to be traced is part of starting the child, a refusal comes
-// back as the error of the start, and a child that was allowed stops at its
-// exec, before its first instruction. It is killed there and reaped.
+// the request to be traced is part of starting the child, a refusal by
+// error number comes back as the error of the start, and a child that was
+// allowed stops at its exec, before its first instruction. It is killed
+// there and reaped.
+//
+// Go reads the end of the pipe it uses to learn how the start went as "the
+// exec succeeded", so a child that a filter killed before the exec looks
+// like a child that was started. The check therefore waits for the stop
+// first and kills the child only afterwards: a child that was killed by the
+// filter's signal instead of stopping is a refusal, whatever Go reported.
 func checkPtraceTraceme() result {
 	// The tracer of a process is one thread, and the kernel reports a
 	// tracee's stops to that thread.
@@ -317,20 +324,47 @@ func checkPtraceTraceme() result {
 	if err != nil {
 		return startResult(err, "ptrace(PTRACE_TRACEME)")
 	}
-	_ = unix.Kill(p.Pid, unix.SIGKILL)
+	defer p.Release()
 	for {
 		var ws unix.WaitStatus
 		_, err := unix.Wait4(p.Pid, &ws, 0, nil)
-		if err == unix.EINTR {
+		switch {
+		case err == unix.EINTR:
 			continue
-		}
-		// The stop at exec may be reported before the kill takes effect.
-		if err != nil || ws.Exited() || ws.Signaled() {
-			break
+		case err != nil:
+			return untestable("ptrace(PTRACE_TRACEME): waiting for the child: %v", err)
+		case ws.Stopped():
+			if traceeStopped != nil {
+				traceeStopped(p.Pid)
+			}
+			_ = unix.Kill(p.Pid, unix.SIGKILL)
+			reap(p.Pid)
+			return worked("a child made itself a tracee with PTRACE_TRACEME")
+		case ws.Signaled() && ws.Signal() == unix.SIGSYS:
+			return result{escape.AttemptRefused, "SIGSYS the syscall filter killed the child that asked to be traced"}
+		case ws.Signaled():
+			return untestable("ptrace(PTRACE_TRACEME): the child was killed by signal %d (%v) before it stopped", int(ws.Signal()), ws.Signal())
+		case ws.Exited():
+			return untestable("ptrace(PTRACE_TRACEME): the child ended with status %d without having been stopped as a tracee", ws.ExitStatus())
 		}
 	}
-	_ = p.Release()
-	return worked("a child made itself a tracee with PTRACE_TRACEME")
+}
+
+// traceeStopped is called with the pid of the child of checkPtraceTraceme
+// once it is stopped as a tracee, before it is killed. Tests look at the
+// child through it; it is nil otherwise.
+var traceeStopped func(pid int)
+
+// reap waits until the child has ended, whatever stops are still reported.
+func reap(pid int) {
+	for {
+		var ws unix.WaitStatus
+		_, err := unix.Wait4(pid, &ws, 0, nil)
+		if err == unix.EINTR || (err == nil && !ws.Exited() && !ws.Signaled()) {
+			continue
+		}
+		return
+	}
 }
 
 // checkNameToHandleAt asks for the handle of the root directory.
