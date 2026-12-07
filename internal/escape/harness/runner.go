@@ -91,6 +91,11 @@ type Result struct {
 	// identifier.
 	ReceiptJSON string
 	ReceiptID   string
+	// Unlisted names the outbound flows that the backend's own firewall let
+	// through although the policy of the sandbox did not list them, one
+	// sentence each. A runner whose backend keeps no such log leaves it
+	// empty.
+	Unlisted []string
 	// Counters are the cgroup counters of the command. A counter the
 	// backend does not report is nil.
 	Counters escape.Counters

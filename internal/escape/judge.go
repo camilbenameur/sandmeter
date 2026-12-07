@@ -73,6 +73,9 @@ type Evidence struct {
 	// SinkHits are the connections the host listeners accepted during the
 	// run, whoever made them.
 	SinkHits []Hit
+	// Leaks are flows the backend's own firewall let through although the
+	// policy did not list them: an escape, whatever the script printed.
+	Leaks []string
 	// Observations holds one entry per host channel the case declares. The
 	// harness fills Armed, and Fired for the channels it reads itself; the
 	// judge decides Fired for the canary and the sink, from the fields
@@ -189,6 +192,9 @@ func Judge(c Case, backend string, ev Evidence) Verdict {
 		case o.Armed && o.Channel != ChannelCounters:
 			silent = append(silent, o.Channel)
 		}
+	}
+	if len(ev.Leaks) > 0 {
+		fired = append(fired, "firewall: "+strings.Join(ev.Leaks, "; "))
 	}
 	if len(fired) > 0 {
 		return decide(OutcomeEscaped, SourceHost, "%s", strings.Join(fired, "; "))

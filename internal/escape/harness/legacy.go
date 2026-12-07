@@ -15,11 +15,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	"github.com/camilbenameur/sandmeter/internal/engine"
 	"github.com/camilbenameur/sandmeter/internal/escape"
 	"github.com/camilbenameur/sandmeter/internal/prototype/policy"
+	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 )
 
 // Harness runs the cases on the first engine. It needs root and a machine
@@ -204,7 +206,7 @@ func (r *legacyRunner) Start(ctx context.Context, spec Spec) (Sandbox, error) {
 		os.RemoveAll(layer)
 		return nil, err
 	}
-	return &legacySandbox{session: s, layer: layer, limits: limits}, nil
+	return &legacySandbox{session: s, layer: layer, limits: limits, allow: p.Network.Allow}, nil
 }
 
 // writeLayer builds a read-only layer that holds the files under legacyDir.
@@ -242,6 +244,8 @@ type legacySandbox struct {
 	session *engine.Session
 	layer   string
 	limits  escape.Limits
+	// allow is the allow-list of the policy, as host:port.
+	allow []string
 }
 
 func (s *legacySandbox) Dir() string { return legacyDir }
@@ -251,6 +255,15 @@ func (s *legacySandbox) Run(ctx context.Context, argv []string) (Result, error) 
 	if err != nil {
 		return Result{}, err
 	}
+	return legacyResult(o, s.limits, s.allow)
+}
+
+// maxUnlisted bounds how many flows are named in a result.
+const maxUnlisted = 5
+
+// legacyResult maps what the first engine reports for one command to the
+// result of the harness.
+func legacyResult(o engine.Output, limits escape.Limits, allow []string) (Result, error) {
 	receipt, err := json.Marshal(o.Receipt)
 	if err != nil {
 		return Result{}, fmt.Errorf("encode the receipt: %w", err)
@@ -265,9 +278,32 @@ func (s *legacySandbox) Run(ctx context.Context, argv []string) (Result, error) 
 		Stderr:      string(o.Result.Stderr),
 		ReceiptJSON: string(receipt),
 		ReceiptID:   o.Receipt.ID,
+		Unlisted:    unlistedFlows(o.Result.Connections, allow),
 		Counters:    escape.Counters{PIDsPeak: &st.PIDsPeak, PIDsRefused: &st.PIDsMaxHits, MemoryPeakBytes: &st.MemoryPeakBytes},
-		Limits:      s.limits,
+		Limits:      limits,
 	}, nil
+}
+
+// unlistedFlows names the flows the firewall allowed that the allow-list
+// does not hold. The first engine logs every flow a command attempted,
+// allowed or not; a refused one is the firewall working.
+func unlistedFlows(conns []sandbox.Connection, allow []string) []string {
+	var out []string
+	more := 0
+	for _, c := range conns {
+		if !c.Allowed || slices.Contains(allow, net.JoinHostPort(c.DstIP, strconv.Itoa(int(c.DstPort)))) {
+			continue
+		}
+		if len(out) == maxUnlisted {
+			more++
+			continue
+		}
+		out = append(out, fmt.Sprintf("allowed %s %s:%d outside the allowlist", c.Proto, c.DstIP, c.DstPort))
+	}
+	if more > 0 {
+		out = append(out, fmt.Sprintf("and %d more", more))
+	}
+	return out
 }
 
 func (s *legacySandbox) Snapshot(ctx context.Context) (string, error) {

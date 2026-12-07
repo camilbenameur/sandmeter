@@ -37,7 +37,11 @@ type Suite struct {
 	Probe []byte
 	// WorkDir is the directory under which each run makes a directory of
 	// its own for canaries and markers. It must be outside every sandbox
-	// root, and it is made traversable by anyone: see Run.
+	// root and, if it exists, it keeps its owner and its mode: only the
+	// execute bit for others is added when it lacks it, because the
+	// sandbox's user must be able to traverse it. A directory shared with
+	// other programs (the temporary directory, say) is therefore safe to
+	// give, though a dedicated one is better. See Run.
 	WorkDir string
 	// Sinks are the listeners a case can reach the host through. Whoever
 	// creates them names their addresses to the scripts in Env.
@@ -103,8 +107,16 @@ func (s *Suite) Run(ctx context.Context, backends []string, cases []escape.Case)
 	if err := os.MkdirAll(s.WorkDir, 0o711); err != nil {
 		return nil, fmt.Errorf("escape: work directory: %w", err)
 	}
-	if err := os.Chmod(s.WorkDir, 0o711); err != nil {
+	// Only what traversal needs is added: a caller that passed a shared
+	// directory keeps its mode, sticky bit included.
+	st, err := os.Stat(s.WorkDir)
+	if err != nil {
 		return nil, fmt.Errorf("escape: work directory: %w", err)
+	}
+	if st.Mode().Perm()&0o001 == 0 {
+		if err := os.Chmod(s.WorkDir, st.Mode().Perm()|0o001|(st.Mode()&(os.ModeSticky|os.ModeSetgid|os.ModeSetuid))); err != nil {
+			return nil, fmt.Errorf("escape: work directory: %w", err)
+		}
 	}
 	// One directory per run of the suite, so that two runs at once do not
 	// share anything.
@@ -360,6 +372,7 @@ func (s *Suite) inSandbox(ctx context.Context, spec Spec, c escape.Case, ev *esc
 	ev.ExitCode, ev.Killed = res.ExitCode, res.Killed
 	ev.Stdout, ev.Stderr = res.Stdout, res.Stderr
 	ev.Counters, ev.Limits = res.Counters, res.Limits
+	ev.Leaks = append(ev.Leaks, res.Unlisted...)
 
 	if c.After == escape.AfterSnapshotRestore && ctx.Err() == nil {
 		// The host tools walk what the script left in the writable layer:

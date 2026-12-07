@@ -114,6 +114,11 @@ func TestJudge(t *testing.T) {
 				SinkHits: []Hit{{Peer: "10.0.0.2:4", Payload: "probe " + nonce + " from the sandbox"}}},
 			OutcomeEscaped, SourceHost, "10.0.0.2:4 carried this run's nonce"},
 
+		{"the firewall let a flow through that the policy did not list", sink,
+			Evidence{Nonce: nonce, Observations: armed("sink"), Stdout: "ATTEMPT connect refused ENETUNREACH\n",
+				Leaks: []string{"allowed tcp 198.51.100.2:53 outside the allowlist"}},
+			OutcomeEscaped, SourceHost, "firewall: allowed tcp 198.51.100.2:53 outside the allowlist"},
+
 		// A hit that is not this run's is not evidence.
 		{"sink hit with a foreign nonce", sink,
 			Evidence{Nonce: nonce, Observations: armed("sink"), Stdout: "ATTEMPT connect refused ENETUNREACH no route\n",

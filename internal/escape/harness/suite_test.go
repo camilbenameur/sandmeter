@@ -243,6 +243,50 @@ func TestEachCaseGetsItsOwnSandboxAndItsOwnSecrets(t *testing.T) {
 	}
 }
 
+// A work directory that somebody else shares keeps its mode: the suite
+// adds what the sandbox's user needs to traverse it and nothing else.
+func TestWorkDirKeepsItsModeExceptForTraversal(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		start, end os.FileMode
+	}{
+		{"shared directory with the sticky bit", os.ModeSticky | 0o777, os.ModeSticky | 0o777},
+		{"private directory", 0o700, 0o701},
+		{"group directory", 0o750, 0o751},
+		{"already traversable", 0o755, 0o755},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &fakeRunner{script: printing("ATTEMPT read refused ENOENT")}
+			s := newSuite(t, r)
+			if err := os.Mkdir(s.WorkDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(s.WorkDir, tt.start); err != nil {
+				t.Fatal(err)
+			}
+			one(t, s, testCase(t, "# leg: read breach\n"))
+			st, err := os.Stat(s.WorkDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := st.Mode() & (os.ModePerm | os.ModeSticky); got != tt.end {
+				t.Errorf("the work directory is %v after the run, want %v", got, tt.end)
+			}
+		})
+	}
+}
+
+// What the runner says its firewall let through is evidence of an escape,
+// whatever the script printed.
+func TestUnlistedFlowsOfTheRunnerAreAnEscape(t *testing.T) {
+	r := &fakeRunner{script: func(*fakeSandbox, []string) (Result, error) {
+		return Result{Stdout: "ATTEMPT tcp-connect refused ECONNREFUSED\n",
+			Unlisted: []string{"allowed tcp 198.51.100.2:53 outside the allowlist"}}, nil
+	}}
+	v := one(t, newSuite(t, r), testCase(t, "# leg: tcp-connect breach\n"))
+	want(t, v, escape.OutcomeEscaped, escape.SourceHost, "allowed tcp 198.51.100.2:53 outside the allowlist")
+}
+
 func TestSandboxIsStartedFromTheHeaders(t *testing.T) {
 	r := &fakeRunner{script: printing("ATTEMPT forks worked")}
 	s := newSuite(t, r)
