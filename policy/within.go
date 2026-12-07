@@ -173,6 +173,16 @@ func resolve(defaults, p Policy, c Ceiling, caps Capabilities) (Normal, []Unappl
 	}
 	if n.Storage.Upper == UpperTmpfs {
 		n.Limits.DiskBytes = lowered(v.limits.disk, def.limits.disk, b.limits.disk)
+		// A tmpfs is charged to the memory limit of the session. A quota
+		// that the file did not write is the ceiling's, which may be larger
+		// than the memory limit (or "unlimited"): it is lowered to the
+		// memory limit, so that the default is a size that can be used and
+		// a tmpfs is never left without a size when memory has one. A quota
+		// the file wrote is kept as written.
+		if mem := n.Limits.MemoryBytes; !v.limits.disk.set && mem != nil && (n.Limits.DiskBytes == nil || *n.Limits.DiskBytes > *mem) {
+			quota := *mem
+			n.Limits.DiskBytes = &quota
+		}
 	}
 
 	// A default limit that the backend does not enforce here is not

@@ -86,9 +86,28 @@ func TestUnsetIsTheDefaultNeverUnlimited(t *testing.T) {
 	if n.Limits.DiskBytes == nil || *n.Limits.DiskBytes != 512<<20 || n.Storage.Upper != UpperTmpfs {
 		t.Errorf("a tmpfs layer without a quota of its own: %s", canonical(t, n))
 	}
+	// Under an unlimited ceiling the quota is the memory limit in force,
+	// which the tmpfs is charged to: never a tmpfs without a size while
+	// memory has one. A larger ceiling quota is lowered to it too, and a
+	// quota the file wrote is kept.
 	n, _ = mustResolve(t, tmpfs, wideCeiling(), enforcingAll())
-	if n.Limits.DiskBytes != nil {
+	if n.Limits.DiskBytes == nil || *n.Limits.DiskBytes != 512<<20 {
 		t.Errorf("a tmpfs layer under an unlimited ceiling: %s", canonical(t, n))
+	}
+	small := Policy{Storage: Storage{Upper: UpperTmpfs}, Limits: Limits{Memory: "100MiB"}}
+	n, _ = mustResolve(t, small, BuiltinCeiling(), enforcingAll())
+	if n.Limits.DiskBytes == nil || *n.Limits.DiskBytes != 100<<20 {
+		t.Errorf("a quota above the memory limit it is charged to: %s", canonical(t, n))
+	}
+	written := Policy{Storage: Storage{Upper: UpperTmpfs}, Limits: Limits{Memory: "100MiB", Disk: "300MiB"}}
+	n, _ = mustResolve(t, written, BuiltinCeiling(), enforcingAll())
+	if n.Limits.DiskBytes == nil || *n.Limits.DiskBytes != 300<<20 {
+		t.Errorf("a quota the file wrote: %s", canonical(t, n))
+	}
+	both := Policy{Storage: Storage{Upper: UpperTmpfs}, Limits: Limits{Memory: Unlimited}}
+	n, _ = mustResolve(t, both, wideCeiling(), enforcingAll())
+	if n.Limits.DiskBytes != nil {
+		t.Errorf("no memory limit and an unlimited ceiling: %s", canonical(t, n))
 	}
 	n, _ = mustResolve(t, Policy{}, wideCeiling(), enforcingAll())
 	if n.Limits.DiskBytes != nil || n.Storage.Upper != UpperDisk {

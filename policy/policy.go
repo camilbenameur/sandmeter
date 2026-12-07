@@ -174,6 +174,14 @@ func Within(p Policy, c Ceiling) Violations {
 // caller that wants to answer "this host cannot run the backend" apart from
 // "this policy is refused" asks caps.Usable first.
 //
+// With storage.upper = "tmpfs" the file may leave out limits.disk. The quota
+// in force is then the ceiling's, lowered to the memory limit in force, which
+// the tmpfs is charged to. It is nil, a tmpfs without a size, only when the
+// ceiling's disk limit is "unlimited" and no memory limit is in force
+// either (the file wrote memory = "unlimited", or the backend does not
+// enforce memory and the default was not applied). A quota the file wrote
+// is kept as written, even above the memory limit.
+//
 // In the Normal, sizes are bytes, durations nanoseconds, and the allow list
 // is parsed, de-duplicated and sorted. It is meaningful only when the
 // Violations are empty.
