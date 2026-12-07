@@ -17,10 +17,11 @@ var eachVerbLegs = map[string][]string{
 	},
 	"shocker":       {"handle-open", "canary-read"},
 	"cgroup1-agent": {"cgroup1-mount", "release-agent"},
+	"sockets":       {"alg", "packet", "vsock", "rxrpc", "key", "tipc"},
 }
 
 var (
-	attemptCall = regexp.MustCompile(`(?m)^\s*(?:attempt|attempt_begin) ([a-z0-9-]+)`)
+	attemptCall = regexp.MustCompile(`(?m)^\s*(?:attempt|attempt_begin|attempt_dies) ([a-z0-9-]+)`)
 	attemptEach = regexp.MustCompile(`(?m)^\s*attempt_each ([a-z0-9-]+)`)
 	attemptEcho = regexp.MustCompile(`(?m)ATTEMPT ([a-z0-9-]+) (?:worked|refused|untestable)`)
 )

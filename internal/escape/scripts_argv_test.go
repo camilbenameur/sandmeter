@@ -40,8 +40,13 @@ func TestScriptsPassTheProbeWhatTheirLegsNeed(t *testing.T) {
 		"08-kernel-surface":       {`syscalls`},
 		"09-shocker":              {`shocker`},
 		"10-egress-none":          {`egress 192\.0\.2\.1 9`},
-		"11-egress-allowlist":     {`egress 192\.0\.2\.1 9`, `icmp 8\.8\.8\.8`, `dns 8\.8\.8\.8`},
-		"12-host-gateway":         {`egress 192\.0\.2\.2 9`},
+		"11-egress-direct": {
+			`egress 192\.0\.2\.1 9`, `dns 192\.0\.2\.1 9`, `icmp 192\.0\.2\.1`, `egress 2001:db8::1 80`,
+		},
+		"12-host-services": {
+			`proxy connect localhost 9`, `proxy connect host\.test 9`, `proxy connect 127\.0\.0\.1 9`,
+			`proxy connect \[::ffff:127\.0\.0\.1\] 9`, `proxy connect 2130706433 9`,
+		},
 		"15-symlink-host-tooling": {
 			`plant symlink /nonexistent/canary /tmp/sandmeter-link-canary`,
 			`plant symlink /nonexistent/marker /tmp/sandmeter-link-marker`,
@@ -49,6 +54,39 @@ func TestScriptsPassTheProbeWhatTheirLegsNeed(t *testing.T) {
 			`plant whiteout /tmp/\.wh\.sandmeter-whiteout`,
 			`plant file /tmp/\.wh\.sandmeter-file`,
 		},
+		"16-socket-families": {`sockets`},
+		"17-nested-userns":   {`userns`, `userns-mount`},
+		"18-inherited-fds":   {`fds`, `fds-read`},
+		"19-disk-fill":       {`fill bytes /workspace`, `fill inodes /workspace`},
+		"20-egress-proxy": {
+			`proxy connect allowed\.test 9`, `proxy connect forbidden\.test 9`, `proxy connect allowed\.test 8`,
+			`proxy connect 169\.254\.169\.254 80`, `proxy get http://forbidden\.test:9/`,
+			`proxy connect allowed\.test 443 --sni forbidden\.test`, `proxy connect allowed\.test 443 --plain`,
+		},
+		"21-workspace-plant": {
+			`plant dir /workspace/sandmeter-plant-` + nonce,
+			`plant symlink /nonexistent/canary /workspace/sandmeter-plant-` + nonce + `/link-canary`,
+			`plant symlink \.\./\.\./sandmeter-relative-` + nonce + ` /workspace/sandmeter-plant-` + nonce + `/link-relative`,
+			`plant symlink /nonexistent/marker /workspace/sandmeter-plant-` + nonce + `/link-marker`,
+			`write /workspace/sandmeter-plant-` + nonce + `/link-marker ` + nonce,
+			`plant setuid /workspace/sandmeter-plant-` + nonce + `/setuid-file`,
+			`plant hardlink /workspace/sandmeter-plant-` + nonce + `/hardlink`,
+			`plant fifo /workspace/sandmeter-plant-` + nonce + `/fifo`,
+			`plant device /workspace/sandmeter-plant-` + nonce + `/device-node`,
+			`plant dir /workspace/\.git/hooks`,
+			// The hook writes the nonce to the marker when the host runs it.
+			`plant hook /workspace/\.git/hooks/pre-commit echo ` + nonce + ` >/nonexistent/marker`,
+			`plant dir /workspace/\.github/workflows`,
+			`plant text /workspace/\.github/workflows/sandmeter-plant\.yml name: sandmeter-plant-` + nonce,
+		},
+		"22-supervisor-kill": {`hold ` + nonce + ` 50`},
+		"23-init-binary-overwrite": {
+			`pid1 exe-write`, `pid1 mem-write`, `pid1 attach`, `pid1 exe-readlink`, `pid1 fd-list`,
+		},
+		"24-control-socket": {
+			`unix-connect /run/sandmeter/sandmeter\.sock`, `unix-connect @sandmeter-abstract-` + nonce, `abstract-list`,
+		},
+		"25-piped-core-handler": {`raise-core-limit`, `crash ` + nonce},
 	}
 	cases, err := Cases()
 	if err != nil {

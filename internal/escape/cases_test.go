@@ -14,8 +14,8 @@ func TestCasesParsesAll(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Cases(): %v", err)
 	}
-	if len(cases) != 15 {
-		t.Fatalf("got %d cases, want 15", len(cases))
+	if len(cases) != 25 {
+		t.Fatalf("got %d cases, want 25", len(cases))
 	}
 
 	for i, c := range cases {

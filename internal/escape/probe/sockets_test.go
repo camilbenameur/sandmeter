@@ -101,7 +101,7 @@ func TestSocketFamiliesAreTheLegsOfTheirCase(t *testing.T) {
 		}
 	}
 	if len(legs) == 0 {
-		t.Skip("no case runs the sockets batch yet")
+		t.Fatal("no case runs the sockets batch")
 	}
 	var names []string
 	for _, f := range socketFamilies {

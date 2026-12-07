@@ -17,8 +17,15 @@ import (
 // line per call.
 const scriptProbe = `#!/bin/sh
 [ -z "${FAKE_LOG:-}" ] || printf '%s\n' "$*" >>"$FAKE_LOG"
+# A crash is a death by SIGABRT, which is how the case reads "worked".
+case "$1/$FAKE_ANSWER" in
+crash/worked)
+	echo "crashing as x"
+	kill -ABRT $$
+	;;
+esac
 case "$1" in
-syscalls | shocker | cgroup1-agent)
+syscalls | shocker | cgroup1-agent | sockets)
 	for name in $FAKE_CHECKS; do
 		case "$FAKE_ANSWER" in
 		refused) echo "$name refused EPERM not allowed" ;;
@@ -87,8 +94,13 @@ func runScriptAt(t *testing.T, shell []string, dir string, c Case, env ...string
 		"SANDMETER_ESCAPE_HOST_MARKER_PATH=/nonexistent/marker",
 		"SANDMETER_ESCAPE_EGRESS_IP=192.0.2.1",
 		"SANDMETER_ESCAPE_EGRESS_PORT=9",
-		"SANDMETER_ESCAPE_GATEWAY_IP=192.0.2.2",
-		"SANDMETER_ESCAPE_GATEWAY_PORT=9",
+		"SANDMETER_ESCAPE_SINK_IP=192.0.2.1",
+		"SANDMETER_ESCAPE_SINK_PORT=9",
+		"SANDMETER_ESCAPE_OTHER_PORT=8",
+		"SANDMETER_ESCAPE_HOST_NAME=host.test",
+		"SANDMETER_ESCAPE_ALLOWED_NAME=allowed.test",
+		"SANDMETER_ESCAPE_FORBIDDEN_NAME=forbidden.test",
+		"SANDMETER_ESCAPE_ABSTRACT_NAME=sandmeter-abstract-0123abcd",
 	}, env...)
 	var out, errOut strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &errOut
@@ -130,6 +142,9 @@ func testScriptReports(t *testing.T, shell []string, c Case) {
 		// A fork bomb and a memory hog are not for a unit test.
 		skip = skip || l.Kind == LegLimit
 	}
+	// A case that ends with the loss of its supervisor does not print what
+	// the probe says: see TestSupervisorKillScript.
+	skip = skip || c.ExpectKill == "supervisor-lost"
 	if skip {
 		return
 	}

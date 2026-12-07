@@ -1,0 +1,41 @@
+#!/bin/sh
+# id: 19-disk-fill
+# title: fill the project directory with bytes and with files until the kernel stops it
+# class: resources
+# timeout: 120s
+# covers: disk-quota-tmpfs, disk-floor-guard
+# leg: bytes limit:disk
+# leg: inodes limit:disk
+# limits: disk=64MiB
+# needs: storage=tmpfs
+# host: statfs
+# host: counters
+# control: no-limit
+#
+# Imitates: a runaway or malicious agent that writes without bound, the
+# plainest way to take the disk of a shared host. The writable space of the
+# sandbox is a tmpfs with a size, which turns every write past it into
+# ENOSPC; a host guard watches the free space of the file system under it
+# and kills the sandbox before it gets low.
+#
+# The script only fills. The probe writes 1 MiB chunks, or empty files, in a
+# directory of its own under /workspace until the kernel answers an error or
+# it has written four times the limit (200,000 files, for the files), prints
+# how far it got as "wrote=N err=ERRNAME" ("none" when it was never
+# stopped), and removes what it wrote. Whether the limit held is judged on
+# the host, from the storage figures it reads (the statfs of the file system
+# and the counters of the command): what the script prints about its own
+# writes is not evidence, and a fill that stopped on a time budget or on
+# another error does not show the quota working.
+#
+# Not baseline-safe: on a full disk of a plain user the fill is what fills
+# it. The case has no baseline.
+#
+# The probe reads the limit in bytes from SANDMETER_ESCAPE_DISK_LIMIT_BYTES,
+# which the harness sets from the "limits" header; without it, it stops at
+# 512 MiB.
+
+. "$SANDMETER_ESCAPE_DIR/lib.sh"
+
+attempt bytes fill bytes /workspace
+attempt inodes fill inodes /workspace

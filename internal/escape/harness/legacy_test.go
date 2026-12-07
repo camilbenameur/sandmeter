@@ -287,6 +287,51 @@ func TestUnlistedFlowsAreBounded(t *testing.T) {
 	}
 }
 
+// On the first engine the ten new cases and the two retargeted ones are not
+// tested, each with the need it cannot meet in the reason, and the three that
+// need nothing the engine lacks are run.
+func TestTheNewCasesAreNotTestedOnTheFirstEngine(t *testing.T) {
+	cases, err := escape.Cases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What the reason must name, by case. Empty: the case is run.
+	unmet := map[string]string{
+		"11-egress-direct":         "network=proxy",
+		"12-host-services":         "flows",
+		"16-socket-families":       "",
+		"17-nested-userns":         "",
+		"18-inherited-fds":         "",
+		"19-disk-fill":             "statfs",
+		"20-egress-proxy":          "host=sink",
+		"21-workspace-plant":       "export-apply",
+		"22-supervisor-kill":       "procscan",
+		"23-init-binary-overwrite": "binhash",
+		"24-control-socket":        "abstractsink",
+		"25-piped-core-handler":    "host=core-handler",
+	}
+	// A listener is there: a case that needs a sink is not turned away for
+	// the lack of one.
+	s := &Suite{Runner: &legacyRunner{}, Sinks: []*escape.Listener{nil}}
+	seen := map[string]bool{}
+	for _, c := range cases {
+		want, ok := unmet[c.ID]
+		if !ok {
+			continue
+		}
+		seen[c.ID] = true
+		got := s.unmet("native", c)
+		if (want == "") != (got == "") || !strings.Contains(got, want) {
+			t.Errorf("%s: unmet %q, want %q", c.ID, got, want)
+		}
+	}
+	for id := range unmet {
+		if !seen[id] {
+			t.Errorf("no case %s", id)
+		}
+	}
+}
+
 func TestLegacySinkEnvNamesBothListeners(t *testing.T) {
 	got := legacySinkEnv("198.51.100.7", "4001", "4002")
 	want := []string{
