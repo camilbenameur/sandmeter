@@ -35,7 +35,8 @@ const (
 // the child runs as an unprivileged id of the host.
 func staticRoot(t *testing.T) string {
 	t.Helper()
-	if _, err := exec.LookPath("go"); err != nil {
+	goBin, err := goTool()
+	if err != nil {
 		t.Fatalf("the go tool is needed to build the helper that stands in for the image's shell: %v", err)
 	}
 	root, err := os.MkdirTemp("", "bench-static-root-")
@@ -51,7 +52,7 @@ func staticRoot(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
-	build := exec.Command("go", "build", "-o", filepath.Join(root, "bin", "sh"), "./testdata/fakesh")
+	build := exec.Command(goBin, "build", "-o", filepath.Join(root, "bin", "sh"), "./testdata/fakesh")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build the helper: %v\n%s", err, out)

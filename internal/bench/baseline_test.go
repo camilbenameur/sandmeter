@@ -126,7 +126,8 @@ func TestBaselineAsAPlainUser(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("this test is the plain user's; as root the baseline is exercised by the benchmark's own root test")
 	}
-	if _, err := exec.LookPath("go"); err != nil {
+	goBin, err := goTool()
+	if err != nil {
 		t.Skip("the go tool is needed to build the helper that stands in for the image's shell")
 	}
 	// A root directory that holds one static program, as /bin/sh.
@@ -134,7 +135,7 @@ func TestBaselineAsAPlainUser(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, "bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	build := exec.Command("go", "build", "-o", filepath.Join(root, "bin", "sh"), "./testdata/fakesh")
+	build := exec.Command(goBin, "build", "-o", filepath.Join(root, "bin", "sh"), "./testdata/fakesh")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build the helper: %v\n%s", err, out)
