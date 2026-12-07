@@ -205,7 +205,6 @@ type built struct {
 
 func (w *world) build(t *testing.T, s spec) built {
 	t.Helper()
-	priv, _ := testKey()
 	if s.session.IsZero() {
 		s.session = w.session
 	}
@@ -256,6 +255,13 @@ func (w *world) build(t *testing.T, s spec) built {
 			t.Fatal(err)
 		}
 	}
+	return signSet(t, s, impBytes, canon, m, stream.Bytes())
+}
+
+// signSet signs the export record of a set whose stream is written.
+func signSet(t testing.TB, s spec, impBytes, canon []byte, m Export, streamBytes []byte) built {
+	t.Helper()
+	priv, _ := testKey()
 	entries, skipped, nbytes := m.Totals()
 	rec := receipt.RecordV2{
 		Schema: receipt.SchemaV2,
@@ -284,7 +290,7 @@ func (w *world) build(t *testing.T, s spec) built {
 	if err != nil {
 		t.Fatalf("sign the test record: %v", err)
 	}
-	b := built{stream: stream.Bytes(), export: m, exp: canon, imp: impBytes, env: env}
+	b := built{stream: streamBytes, export: m, exp: canon, imp: impBytes, env: env}
 	b.set = &Set{
 		Session: s.session, Seq: s.seq, Source: "test",
 		importBytes: impBytes, envelope: env, size: int64(len(b.stream)),

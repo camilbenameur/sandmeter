@@ -58,6 +58,9 @@ type ApplyOptions struct {
 	AllowRoot bool
 
 	geteuid func() int
+	// noSync skips the flush of each file before its rename, for tests that
+	// write thousands of files on a slow disk.
+	noSync bool
 }
 
 // Outcome is what happened to one entry.
@@ -162,11 +165,12 @@ func enterParent(root *os.Root, rel string) (dir *os.Root, name string, closeAll
 }
 
 type applier struct {
-	ctx   context.Context
-	root  *os.Root
-	plan  *Plan
-	res   Result
-	links []string // paths of links that were created
+	ctx    context.Context
+	root   *os.Root
+	plan   *Plan
+	noSync bool
+	res    Result
+	links  []string // paths of links that were created
 }
 
 // Apply writes the plan into the project directory and says what it did.
@@ -188,7 +192,7 @@ func Apply(ctx context.Context, plan *Plan, opts ApplyOptions) (Result, error) {
 		return Result{}, fmt.Errorf("apply: open the project: %w", err)
 	}
 	defer root.Close()
-	a := &applier{ctx: ctx, root: root, plan: plan}
+	a := &applier{ctx: ctx, root: root, plan: plan, noSync: opts.noSync}
 	for _, it := range plan.Items {
 		switch it.Action {
 		case ActionSkip:
@@ -364,9 +368,11 @@ func (a *applier) writeFile(it Item, body io.Reader) error {
 		a.failed(it, err)
 		return nil
 	}
-	if err := f.Sync(); err != nil {
-		a.failed(it, err)
-		return nil
+	if !a.noSync {
+		if err := f.Sync(); err != nil {
+			a.failed(it, err)
+			return nil
+		}
 	}
 	if err := f.Close(); err != nil {
 		a.failed(it, err)
