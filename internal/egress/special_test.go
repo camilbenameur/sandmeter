@@ -223,7 +223,7 @@ func TestTheRealDialerRefusesBeforeConnecting(t *testing.T) {
 			var p uint16
 			fmt.Sscan(port, &p)
 			wantFlow(t, h.flow(), sandbox.Flow{
-				Name: host, Port: p, Address: addr(tc.address),
+				Name: host, Port: p,
 				Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowSpecialAddress,
 			})
 		}
@@ -268,7 +268,7 @@ func TestAnAllowedNameThatAnswersASpecialAddress(t *testing.T) {
 			t.Errorf("%s (%s): status %d, %s %q; want 403 special-address", p.name, p.address, resp.StatusCode, headerDenied, resp.Header.Get(headerDenied))
 		}
 		wantFlow(t, h.flow(), sandbox.Flow{
-			Name: p.name, Port: 8080, Address: addr(p.address),
+			Name: p.name, Port: 8080,
 			Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowSpecialAddress,
 		})
 	}

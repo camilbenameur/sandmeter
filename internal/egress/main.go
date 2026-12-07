@@ -59,7 +59,8 @@ const stopGrace = 2 * time.Second
 type Config struct {
 	// Allow is the allow list of the sandbox's policy.
 	Allow []policy.Dest `json:"allow"`
-	// DenyExtra is the operator's list of forbidden address prefixes.
+	// DenyExtra is the operator's list of forbidden address prefixes, IPv4
+	// (a mapped one is converted, another IPv6 prefix is refused).
 	DenyExtra []netip.Prefix `json:"deny_extra"`
 	// Limits bounds the proxy. Zero fields take the defaults.
 	Limits Limits `json:"limits"`
@@ -143,9 +144,11 @@ func parseConfig(line []byte) (Config, []unix.SockFilter, error) {
 		}
 	}
 	for i, p := range c.DenyExtra {
-		if !p.IsValid() {
-			return c, nil, fmt.Errorf("denied prefix %d is not a prefix", i)
+		q, err := denyPrefix(i, p)
+		if err != nil {
+			return c, nil, err
 		}
+		c.DenyExtra[i] = q
 	}
 	lim, err := c.Limits.withDefaults()
 	if err == nil {

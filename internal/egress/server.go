@@ -41,7 +41,8 @@ type Server struct {
 	Allow []policy.Dest
 	// DenyExtra lists address prefixes the operator forbids, on top of the
 	// special-purpose blocks and the host's own addresses, which are always
-	// refused.
+	// refused. The prefixes are IPv4: an IPv4-mapped prefix is converted,
+	// and an IPv6 one is an error, because it would forbid nothing.
 	DenyExtra []netip.Prefix
 	// Limits bounds the proxy; zero fields take the defaults.
 	Limits Limits
@@ -88,12 +89,18 @@ func (s *Server) proxy() (*proxy, error) {
 	if err != nil {
 		return nil, err
 	}
+	deny := make([]netip.Prefix, len(s.DenyExtra))
+	for i, q := range s.DenyExtra {
+		if deny[i], err = denyPrefix(i, q); err != nil {
+			return nil, fmt.Errorf("egress: %w", err)
+		}
+	}
 	p := &proxy{
 		allow:    s.Allow,
 		lim:      lim,
 		sink:     s.Sink,
 		resolver: s.Resolver,
-		guard:    &guard{denyExtra: s.DenyExtra, hostAddrs: s.HostAddrs},
+		guard:    &guard{denyExtra: deny, hostAddrs: s.HostAddrs},
 		dial:     s.Dial,
 		log:      s.Log,
 	}
@@ -549,10 +556,10 @@ func closeWrite(conn net.Conn) {
 
 // reach resolves an allowed destination and connects to it. It notes the
 // outcome in the record: the address, and on failure the verdict and the
-// reason. When the guard refuses an address, the record holds it, with the
-// reason special-address: it is the address the name resolved to and the
-// proxy did not connect to, and the one fact in the record that names
-// where the sandbox tried to go.
+// reason. When the guard refuses an address, the record holds no address:
+// Flow.Address is the address that was dialled, and nothing was, so a
+// receipt must not read the refused address as a connection. The refused
+// address goes to the debug log of the proxy, not to the account.
 func (p *proxy) reach(ctx context.Context, dest policy.Dest, fl *sandbox.Flow) (net.Conn, error) {
 	addrs, err := p.resolve(ctx, dest)
 	if err != nil {
@@ -570,9 +577,11 @@ func (p *proxy) reach(ctx context.Context, dest policy.Dest, fl *sandbox.Flow) (
 		var forbidden *forbiddenError
 		if errors.As(err, &forbidden) {
 			// An answer that holds a forbidden address is refused where
-			// it is found, not worked around with the next address: the
-			// record then shows the address, and a name that points at
-			// the inside of a network is not served by halves.
+			// it is found, not worked around with the next address: a
+			// name that points at the inside of a network is not served
+			// by halves.
+			p.log.Debug("egress: address refused", "name", dest.Host, "port", dest.Port, "address", addr)
+			fl.Address = netip.Addr{}
 			fl.Verdict, fl.Reason = sandbox.VerdictDenied, sandbox.FlowSpecialAddress
 			return nil, err
 		}

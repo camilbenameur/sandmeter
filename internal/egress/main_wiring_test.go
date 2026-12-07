@@ -169,7 +169,7 @@ func TestTheProcessAppliesItsConfiguration(t *testing.T) {
 	}
 	<-c.read
 	want := []sandbox.Flow{
-		{Name: "198.51.100.9", Port: 8080, Address: addr("198.51.100.9"), Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowSpecialAddress},
+		{Name: "198.51.100.9", Port: 8080, Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowSpecialAddress},
 		{Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowLimit},
 		{Name: "ok.example", Port: 443, Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowNotTLS},
 		{Name: "203.0.113.9", Port: 8080, Address: addr("203.0.113.9"), Verdict: sandbox.VerdictAllowed, Reason: sandbox.FlowDialFailed},

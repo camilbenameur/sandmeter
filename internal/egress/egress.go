@@ -44,10 +44,11 @@
 // were received, not the order they ended: each carries the number it was
 // given on arrival, and ReadFlows puts them back in that order.
 //
-// A record whose reason is special-address names, in Address, the address
-// the guard refused: the proxy resolved the name to it and did not connect.
-// In every other record Address is an address the proxy connected to, or
-// tried to.
+// Address in a record is the address the proxy dialled, and is empty when
+// it dialled none. A record whose reason is special-address has none: the
+// guard refused the address before any connection, and the account does not
+// present a refused address as one that was reached. The refused address is
+// in the proxy's debug log.
 //
 // # What it does not do
 //

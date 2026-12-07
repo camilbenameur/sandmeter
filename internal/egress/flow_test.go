@@ -25,7 +25,7 @@ func someFlows() []sandbox.Flow {
 		{Name: "pypi.org", Port: 443, Address: addr("203.0.113.9"), Verdict: sandbox.VerdictAllowed, BytesUp: 517, BytesDown: 123456},
 		{Name: "203.0.113.7", Port: 8080, Address: addr("203.0.113.7"), Verdict: sandbox.VerdictAllowed},
 		{Name: "evil.example", Port: 443, Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowNotAllowed},
-		{Name: "rebind.example", Port: 80, Address: addr("169.254.169.254"), Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowSpecialAddress},
+		{Name: "rebind.example", Port: 80, Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowSpecialAddress},
 		{Name: "front.example", Port: 443, Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowSNIMismatch},
 		{Name: "ssh.example", Port: 443, Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowNotTLS},
 		{InvalidBytes: 23, InvalidSHA256: strings.Repeat("ab", 32), Verdict: sandbox.VerdictDenied, Reason: sandbox.FlowBadRequest},
