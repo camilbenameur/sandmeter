@@ -33,6 +33,13 @@
 // refused before anything runs, and the session group carries no task limit.
 // Network flows are not recorded: there is no network to record.
 //
+// The refusal of nested user namespaces, which every session needs on the
+// native backend, is not offered here: the Sentry emulates user namespaces
+// inside the sandbox, and only a syscall profile that filters the calls that
+// create one would refuse them (the profile off does not). The capabilities
+// say so, with that reason, and the check refuses a policy for this backend
+// for as long as the control is required and withdrawn.
+//
 // The syscall profile is installed by runsc from the OCI object, not by this
 // package, so no filter digest is reported: a digest of a program that did
 // not run would be a claim without a witness.
@@ -56,13 +63,24 @@
 // one that has been run on the supported kernels with the configuration below.
 //
 // The status that "runsc run" ends with is the command's exit status, and
-// runsc's own failures end with 128 as well, a value a command may use
-// legitimately (git does, for every fatal error). A failure is therefore told
-// by another witness: runsc is given a log file (--log), in which every
-// failure that it reports is written as one JSON line with the level "error"
-// before it ends (the file holds nothing otherwise), and an error line makes
-// the result a set-up failure that carries those lines and the end of runsc's
-// output. A status of 128 with a clean log is the command's.
+// runsc's own failures end with 128 as well (and a panic with 2), values a
+// command may use legitimately (git does 128, for every fatal error). Which
+// of the two it is is told by two witnesses that runsc writes itself, each
+// read within a bound. The error log (--log) holds one JSON line with the
+// level "error" for each failure runsc reports once its configuration is
+// read, and an error line makes the result a set-up failure that carries
+// those lines. That log stays clean when runsc fails before it has one (a
+// flag it does not know, a log file it cannot open), so it is not proof of
+// anything; the proof is the line "Exiting with status" that runsc writes to
+// its debug log (--debug-log, for the one process whose end is read) on the
+// one path that ends with the sandbox's status. A status without that line,
+// 128 and 2 and 0 included, is a set-up failure that carries the end of
+// runsc's output.
+//
+// That output is the command's standard error as well, so a set-up failure
+// that has no error line of runsc's may carry something the workload wrote,
+// and runsc's messages name host paths of the state directory. They are
+// bounded and are never more than a record's text allows.
 //
 // Whether a command can be started at all is decided before runsc runs: the
 // program is looked up in the mounted root with openat2(RESOLVE_IN_ROOT), by
@@ -76,6 +94,17 @@
 // is logged and not trusted), then, every half second until the process that
 // runs the container has been reaped, cgroup.kill of the leaf and a kill of
 // that process. A command can always be ended, whatever runsc says.
+//
+// The limit of time counts from the moment runsc is started: setting up the
+// group, the mount and the bundle is bounded by the context and by Stop, and
+// is not the command's.
+//
+// There is no kill switch for the death of the worker itself: runsc runs in a
+// process group of its own, and the loop and the timer live in the worker. If
+// the worker is killed, the Sentry, the gofer and the command run on, with
+// no time limit, until something else ends the group of the command: this
+// package has nothing that does, and the caller's sweep of the groups it
+// finds left behind at start is the way they are brought back.
 //
 // # The user namespace
 //
@@ -92,14 +121,22 @@
 // private mount namespace, and a session with a project is refused, because
 // the files of the project must be written under the shifted id. The backend
 // reads back, after the fact, as which host ids the Sentry and the gofer ran,
-// and records those and not the ids it asked for.
+// and records those and not the ids it asked for. The configuration of a
+// command (its arguments and environment) is written for root alone, and the
+// state of runsc with it: the one id that every sandbox runs as does not read
+// another sandbox's files.
 //
 // # Trust in the runtime
 //
 // runsc is run from an absolute path only, never found through PATH, and only
 // when the file and every directory above it belong to root and cannot be
-// written by group or others. Its release is read from "runsc --version" and
-// must not be older than the minimum: the first release that has the fixes for
+// written by group or others. The directory of runsc's helper programs
+// (gvisor-bin, beside the real file, whose programs runsc starts as root) is
+// held to the same rule, entry by entry, within a bound, and no link is
+// followed. A link as the file itself is refused, as the host probe refuses
+// it. Its release is read from "runsc --version" and
+// must not be older than the minimum, which the configuration can raise and
+// not lower: the first release that has the fixes for
 // the vulnerabilities of the Sentry and the gofer that this backend knows of,
 // and that honours the error number of the OCI seccomp object, without which
 // every refused call would answer EPERM and a program could not tell an absent

@@ -53,15 +53,27 @@ type Config struct {
 	// /usr/bin/runsc that exists, and /usr/local/bin/runsc when none does.
 	Runsc string
 	// MinRelease is the oldest release of runsc that is run, as
-	// "release-20261012.0" or "20261012.0". Empty means DefaultMinRelease.
+	// "release-20261012.0" or "20261012.0". Empty means DefaultMinRelease. An
+	// earlier release than DefaultMinRelease is refused: the floor carries
+	// the fixes for known flaws and the error numbers of the syscall
+	// profiles, so the operator can raise it and never lower it. The host
+	// probe must be given the same path and the same release.
 	MinRelease string
-	// Platform is the runsc platform. Empty means DefaultPlatform.
+	// Platform is the runsc platform. Empty means DefaultPlatform. Only
+	// systrap is a configuration that the project tests; the platform that
+	// ran is part of what Info reports, so that a record says which.
 	Platform string
 	// StateDir is the state directory of the service. Capabilities reads it
 	// to tell whether a project can be carried (see IDBase), and Start refuses
 	// a session directory that is not directly inside it. Empty: Capabilities
 	// cannot tell and says that no project is carried, and Start accepts any
 	// session directory.
+	//
+	// Capabilities can read the state directory and the ways above it, not
+	// the session directories that do not exist yet: for it to be right, the
+	// session directories must be made searchable by the group of IDBase
+	// (state.CreateOptions.TraverseGID), which Start reads from the session
+	// directory it is given.
 	StateDir string
 	// CgroupParent is the cgroup under which the session group is created, as
 	// an absolute path in the cgroup v2 hierarchy. Empty means
@@ -109,6 +121,11 @@ func (c Config) settle() (settled, error) {
 	var err error
 	if s.minRelease, err = parseRelease(s.MinRelease, false); err != nil {
 		return settled{}, fmt.Errorf("gvisor: the oldest release of runsc %s: %w", strconv.Quote(s.MinRelease), err)
+	}
+	if floor, err := parseRelease(DefaultMinRelease, false); err != nil {
+		return settled{}, fmt.Errorf("gvisor: the built-in floor %s: %w", strconv.Quote(DefaultMinRelease), err)
+	} else if s.minRelease.less(floor) {
+		return settled{}, fmt.Errorf("gvisor: the oldest release of runsc %s is older than %s, the oldest this version of sandmeter runs: it lacks fixes for flaws of the Sentry and the gofer and the error numbers of the syscall profiles; name %s or a later release, or leave it empty", strconv.Quote(s.MinRelease), floor, floor)
 	}
 	if s.Platform == "" {
 		s.Platform = DefaultPlatform

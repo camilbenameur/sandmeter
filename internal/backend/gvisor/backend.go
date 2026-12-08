@@ -25,6 +25,7 @@ import (
 const (
 	reasonPIDs       = "the host limit counts the runtime's threads, not the sandbox's tasks"
 	reasonProxy      = "not offered on gVisor in this version"
+	reasonUserns     = "gVisor emulates user namespaces in its own kernel and this backend does not refuse them: only a syscall profile that filters the calls that create one would, and the profile off does not"
 	reasonNoProject  = "gVisor preview on this host: no project"
 	problemRuntimeID = "gvisor.runtime"
 )
@@ -50,7 +51,14 @@ type backend struct {
 //
 // The error is for a Config that cannot be used.
 func NewBackend(cfg Config) (sandbox.Backend, error) {
-	return newBackend(cfg, hostSystem())
+	b, err := newBackend(cfg, hostSystem())
+	if err != nil {
+		// Not "return newBackend(...)": a nil *backend inside the interface
+		// is not a nil Backend, and RuntimeOf and a test for nil would both
+		// be misled.
+		return nil, err
+	}
+	return b, nil
 }
 
 func newBackend(cfg Config, sys system) (*backend, error) {
@@ -84,7 +92,7 @@ func RuntimeOf(b sandbox.Backend) (Runtime, bool) {
 func (b *backend) Info() sandbox.Info {
 	return sandbox.Info{
 		Name:      policy.BackendGVisor,
-		Isolation: "gVisor user-space kernel (runsc), preview: network none only",
+		Isolation: "gVisor user-space kernel (runsc, platform " + b.cfg.Platform + "), preview: network none only",
 		Version:   b.rt.Release,
 		Scope:     sandbox.ScopeRuntimeAndWorkload,
 	}
@@ -94,7 +102,13 @@ func (b *backend) Info() sandbox.Info {
 //
 // It starts from what the host report says for this backend and withdraws,
 // each with its reason, what this backend does not offer: a limit on the
-// number of tasks and the proxy. A project is carried only under the user
+// number of tasks, the proxy, and the refusal of nested user namespaces. The
+// report backs the last with the host's own user namespaces and, for this
+// backend, nothing more; the Sentry emulates user namespaces inside the
+// sandbox, and nothing here refuses them under the profile off. That control
+// is always required, so no policy is accepted for this backend until the
+// operator or the code that decides what an always-required control means
+// for gVisor says otherwise. A project is carried only under the user
 // namespace mapping, which needs the id base and the state directory in the
 // Config and every directory from the state directory up to "/" searchable by
 // the id base: the directories are read each time, never changed.
@@ -111,15 +125,28 @@ func (b *backend) Capabilities(report hostprobe.Report) sandbox.Capabilities {
 	}
 	withdraw(policy.ControlPIDs, reasonPIDs)
 	withdraw(policy.ControlNetworkProxy, reasonProxy)
+	withdraw(policy.ControlNoNestedUserns, reasonUserns)
 	if c.Control(policy.ControlWorkspace).Enforced {
 		if why := b.noProject(); why != "" {
 			withdraw(policy.ControlWorkspace, reasonNoProject+": "+why)
 		}
 	}
-	if !b.rt.Usable() {
+	// The host probe's own check of runsc, when it found a problem, already
+	// says it: the same defect is not listed twice.
+	if !b.rt.Usable() && !hasProblem(c.Problems, string(hostprobe.CheckRunsc)) {
 		c.Problems = append(c.Problems, policy.Problem{ID: problemRuntimeID, Detail: b.rt.Problem, Fix: b.rt.Fix})
 	}
 	return c
+}
+
+// hasProblem says whether the list holds a problem with the id.
+func hasProblem(ps []policy.Problem, id string) bool {
+	for _, p := range ps {
+		if p.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // noProject says why a project cannot be carried on this host, or returns ""
@@ -200,7 +227,7 @@ func (b *backend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox
 	}
 	if !m.Used {
 		if spec.Workspace != "" {
-			return nil, fmt.Errorf("%w: %s: %s", sandbox.ErrUnsupported, reasonNoProject, m.Reason)
+			return nil, fmt.Errorf("%w: %s: %s (a session directory that carries a project is made searchable by the group of the id base when it is created)", sandbox.ErrUnsupported, reasonNoProject, m.Reason)
 		}
 		slog.Warn("gvisor: the session runs without the user namespace mapping: the Sentry and the gofer are the host's root", "session", spec.ID.String(), "reason", m.Reason)
 	}

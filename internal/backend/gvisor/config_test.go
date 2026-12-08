@@ -68,3 +68,45 @@ func TestNewBackendNeverFailsForARunscThatCannotBeUsed(t *testing.T) {
 		t.Errorf("runtime %+v, info %+v", rt, b.Info())
 	}
 }
+
+func TestConfigRefusesAFloorBelowTheBuiltInOne(t *testing.T) {
+	for _, below := range []string{"release-20261011.9", "20200101.0", "release-20260831.0"} {
+		_, err := Config{MinRelease: below}.settle()
+		if err == nil || !strings.Contains(err.Error(), "older than "+DefaultMinRelease) {
+			t.Errorf("%s: %v, want it refused with the floor named", below, err)
+		}
+	}
+	for _, ok := range []string{DefaultMinRelease, "release-20261012.1", "20270101.0"} {
+		if _, err := (Config{MinRelease: ok}).settle(); err != nil {
+			t.Errorf("%s: %v", ok, err)
+		}
+	}
+}
+
+// A failed settle returned a nil *backend inside a non-nil Backend: a test for
+// nil was misled and RuntimeOf answered true for a pointer that holds nothing.
+func TestNewBackendReturnsANilBackendWithTheError(t *testing.T) {
+	b, err := NewBackend(Config{Runsc: "relative"})
+	if err == nil {
+		t.Fatal("a relative runsc path was accepted")
+	}
+	if b != nil {
+		t.Errorf("the backend is %#v, want nil", b)
+	}
+	if _, ok := RuntimeOf(b); ok {
+		t.Error("RuntimeOf answered for a backend that does not exist")
+	}
+}
+
+func TestInfoSaysWhichPlatformRan(t *testing.T) {
+	for _, platform := range []string{"", "kvm"} {
+		r := newRig(t, scriptBodies{})
+		want := platform
+		if want == "" {
+			want = DefaultPlatform
+		}
+		if got := r.build(Config{Platform: platform}).Info().Isolation; !strings.Contains(got, "platform "+want) {
+			t.Errorf("isolation %q, want the platform %s named", got, want)
+		}
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -111,6 +112,13 @@ func inside(args []string) int {
 			buf[i] = 1
 		}
 		time.Sleep(time.Minute)
+	case "userns":
+		// A new user namespace through clone, which is what a program that
+		// wants one asks for; unshare cannot be tried from a process of
+		// several threads, which a Go program always is.
+		cmd := exec.Command("/bin/probe", insideArg, "exit", "0")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWUSER}
+		fmt.Println("clone(CLONE_NEWUSER):", errnoName(cmd.Run()))
 	case "alg":
 		_, err := unix.Socket(unix.AF_ALG, unix.SOCK_SEQPACKET, 0)
 		fmt.Println("socket(AF_ALG):", errnoName(err))
@@ -345,7 +353,7 @@ func run(t *testing.T, sb sandbox.Sandbox, args ...string) (sandbox.Result, stri
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	var out bytes.Buffer
+	var out syncBuffer
 	res, err := sb.Exec(ctx, append([]string{"probe", insideArg}, args...), sandbox.ExecOptions{Stdout: &out, Stderr: &out})
 	if err != nil {
 		t.Fatalf("Exec %v: %v", args, err)
@@ -354,6 +362,26 @@ func run(t *testing.T, sb sandbox.Sandbox, args ...string) (sandbox.Result, stri
 		t.Errorf("Exec %v: cleanup: %v", args, res.CleanupErr)
 	}
 	return res, out.String()
+}
+
+// syncBuffer is a buffer that two streams may write at once: the backend
+// copies the standard output and the standard error of runsc on goroutines of
+// their own, and the caller is the one who must make a shared writer safe.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
 
 func owner(t *testing.T, path string) (uid, gid uint32) {
@@ -599,6 +627,31 @@ func TestInsideTheSandbox(t *testing.T) {
 	if _, out := run(t, sb, "connect", "1.1.1.1:80"); strings.Contains(out, "connected") {
 		t.Errorf("a direct connection went out: %q", out)
 	}
+}
+
+// A syscall profile is installed by runsc from the configuration, not by this
+// package, and nothing else shows that it is in force: so a call that the
+// profile refuses is made inside, and it must fail, where under the profile
+// off it is not refused by the profile. The Sentry emulates user namespaces,
+// and this backend refuses them only through the profile: the second half
+// records what the profile off does, and gates nothing.
+func TestTheSyscallProfileIsInForceInsideAndNestedUserNamespacesAreTheProfilesToRefuse(t *testing.T) {
+	runsc := requireHost(t)
+	w := newWorld(t, runsc, true, nil)
+	sb := w.start(t)
+	res, out := run(t, sb, "userns")
+	t.Logf("under the profile default: status %s, %q", res.Status, strings.TrimSpace(out))
+	if strings.Contains(out, "CLONE_NEWUSER): ok") {
+		t.Errorf("a user namespace was created under the profile default: %q", out)
+	}
+	if !strings.Contains(out, "operation not permitted") && !strings.Contains(out, "function not implemented") {
+		t.Errorf("the call was not refused with EPERM or ENOSYS: %q (status %s, error %q)", out, res.Status, res.Error)
+	}
+
+	w = newWorld(t, runsc, true, func(s *sandbox.Spec) { s.SyscallProfile = policy.ProfileOff })
+	sb = w.start(t)
+	res, out = run(t, sb, "userns")
+	t.Logf("EXPERIMENT under the profile off: status %s, %q (the backend withdraws userns.nested for this reason)", res.Status, strings.TrimSpace(out))
 }
 
 // The smallest memory limit is enough to boot a command that does nothing,

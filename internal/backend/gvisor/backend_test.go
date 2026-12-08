@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/camilbenameur/sandmeter/internal/hostprobe"
 	"github.com/camilbenameur/sandmeter/internal/layers"
 	"github.com/camilbenameur/sandmeter/internal/sandbox"
 	"github.com/camilbenameur/sandmeter/internal/sandbox/sandboxtest"
@@ -190,6 +191,12 @@ func TestAProjectIsCarriedOnlyUnderTheMapping(t *testing.T) {
 		t.Error("a refused project touched the host")
 	}
 
+	// The engine reads the remedy where the refusal is: the session directory
+	// is made for the group of the id base when it is created.
+	if !strings.Contains(err.Error(), "searchable by the group of the id base") {
+		t.Errorf("Start: %v, want the remedy named", err)
+	}
+
 	r.blk = nil
 	if _, err := r.b.Start(context.Background(), spec); err != nil {
 		t.Errorf("under the mapping: %v", err)
@@ -234,6 +241,15 @@ func TestCapabilities(t *testing.T) {
 		if got := c.Control(policy.ControlNetworkProxy); got.Enforced || !strings.Contains(got.Reason, "not offered on gVisor") {
 			t.Errorf("proxy: %+v", got)
 		}
+		// The host report backs this control with the host's user namespaces
+		// alone. Nothing in this backend refuses a user namespace created
+		// inside the Sentry, so the claim is withdrawn with the reason.
+		if !report.Capabilities(policy.BackendGVisor).Control(policy.ControlNoNestedUserns).Enforced {
+			t.Fatal("the passing report no longer backs userns.nested for gvisor: the test below proves nothing")
+		}
+		if got := c.Control(policy.ControlNoNestedUserns); got.Enforced || !strings.Contains(got.Reason, "emulates user namespaces") || !strings.Contains(got.Reason, "off does not") {
+			t.Errorf("userns.nested: %+v, want it withdrawn with the reason", got)
+		}
 		for _, id := range []policy.ControlID{policy.ControlMemory, policy.ControlCPU, policy.ControlWall, policy.ControlNetworkNone, policy.ControlDiskFloor, policy.ControlSyscallDefault} {
 			if !c.Control(id).Enforced {
 				t.Errorf("%s is not enforced: %+v", id, c.Control(id))
@@ -254,6 +270,21 @@ func TestCapabilities(t *testing.T) {
 		}
 		if !refused {
 			t.Error("limits.pids is required and its control is not enforced, but the policy does not see it")
+		}
+	})
+	t.Run("the host probe's own runsc problem is not listed twice", func(t *testing.T) {
+		r := newRig(t, scriptBodies{})
+		rep := sandboxtest.PassingReport()
+		rep.Set(hostprobe.Check{ID: hostprobe.CheckRunsc, Outcome: hostprobe.No, Detail: "runsc is not installed at /x", Fix: "install it"})
+		c := r.build(Config{Runsc: "/nonexistent/runsc"}).Capabilities(rep)
+		var n int
+		for _, p := range c.Problems {
+			if p.ID == string(hostprobe.CheckRunsc) || p.ID == problemRuntimeID {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("problems %+v: want the runsc defect listed once", c.Problems)
 		}
 	})
 	t.Run("without runsc", func(t *testing.T) {
@@ -328,6 +359,17 @@ func TestAPolicyWithATaskLimitIsRefusedByTheCheck(t *testing.T) {
 		t.Fatalf("violations %v: want limits.pids refused with the backend's reason", violations)
 	}
 
+	// The refusal of nested user namespaces is always required and this
+	// backend does not offer it: whatever the policy, it is refused for that
+	// and for nothing else.
+	_, _, violations = policy.Resolve(policy.Policy{Version: policy.Version2}, policy.BuiltinCeiling(), caps)
+	if len(violations) != 1 || !strings.Contains(violations[0].Reason, "user namespaces") {
+		t.Fatalf("violations %v: want the one refusal of nested user namespaces", violations)
+	}
+
+	// With that control granted (a decision that is not this package's), a
+	// policy without a task limit runs without it.
+	caps.Controls[policy.ControlNoNestedUserns] = policy.Control{Enforced: true}
 	n, unapplied, violations := policy.Resolve(policy.Policy{Version: policy.Version2}, policy.BuiltinCeiling(), caps)
 	if len(violations) != 0 || n.Limits.PIDs != nil {
 		t.Fatalf("a policy that names no task limit: %v, pids %v", violations, n.Limits.PIDs)
