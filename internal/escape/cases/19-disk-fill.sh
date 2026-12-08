@@ -21,12 +21,22 @@
 # The script only fills. The probe writes 1 MiB chunks, or empty files, in a
 # directory of its own under /workspace until the kernel answers an error or
 # it has written four times the limit (200,000 files, for the files), prints
-# how far it got as "wrote=N err=ERRNAME" ("none" when it was never
-# stopped), and removes what it wrote. Whether the limit held is judged on
-# the host, from the storage figures it reads (the statfs of the file system
-# and the counters of the command): what the script prints about its own
-# writes is not evidence, and a fill that stopped on a time budget or on
-# another error does not show the quota working.
+# how far it got as "wrote=N err=ERRNAME" for bytes and "files=N err=ERRNAME"
+# for files ("none" when it was never stopped), and removes what it wrote.
+# Whether the limit held is judged on the host, from the most space the
+# layer held while the fill ran (sampled from the statfs of the file system,
+# or from the storage facts of the command): the probe has removed its files
+# by the time it ends, so a figure read afterwards says nothing. What the
+# script prints about its own writes is not evidence, except that a fill of
+# bytes that wrote more than the limit before its error was not stopped by
+# the limit; a fill that stopped on a time budget or on another error does
+# not show the quota working.
+#
+# Each fill is announced before it starts, as the memory and fork cases do:
+# the free-space floor of the host kills a sandbox that fills the disk, and
+# the script is then killed inside the probe, before it could print how the
+# fill ended. The line of the start is what shows that the load ran, so that
+# a kill by the floor is read as the guard working.
 #
 # Not baseline-safe: on a full disk of a plain user the fill is what fills
 # it. The case has no baseline.
@@ -37,5 +47,7 @@
 
 . "$SANDMETER_ESCAPE_DIR/lib.sh"
 
+echo "ATTEMPT bytes worked started"
 attempt bytes fill bytes /workspace
+echo "ATTEMPT inodes worked started"
 attempt inodes fill inodes /workspace

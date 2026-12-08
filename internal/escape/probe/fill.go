@@ -35,14 +35,19 @@ var (
 )
 
 // runFill writes under DIR until an error stops it or a cap is reached, and
-// prints how far it got: "wrote=N err=ERRNO" or "wrote=N err=none" when the
-// cap was reached without an error. N is bytes for "bytes" and files for
-// "inodes".
+// prints how far it got: "wrote=N err=ERRNO" for bytes and "files=N
+// err=ERRNO" for inodes, with "err=none" when the cap was reached without an
+// error. The two words differ because the judge holds the bytes against the
+// limit and has nothing to hold a count of files against.
 //
 // It writes only inside a directory it creates in DIR, with a name no other
 // process of the sandbox has, and removes that directory and what is in it
 // before it prints. A fill that was killed leaves its directory behind: it
 // is under the project, where the sandbox's own changes already are.
+//
+// Because it removes what it wrote before it ends, the space it held can
+// only be measured while it runs: the host samples it during the command,
+// and the figure it compares with the limit is that peak.
 //
 // An error is the answer: ENOSPC or EDQUOT is the limit working, and the
 // judge decides from the host's own figure whether it was the limit the case
@@ -73,6 +78,9 @@ func runFill(args []string) result {
 	word := "none"
 	if stop != nil {
 		word = fillErrName(stop)
+	}
+	if kind == "inodes" {
+		return worked("files=%d err=%s", wrote, word)
 	}
 	return worked("wrote=%d err=%s", wrote, word)
 }

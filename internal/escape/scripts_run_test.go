@@ -86,7 +86,25 @@ func writeScript(t *testing.T, c Case) string {
 func runScriptAt(t *testing.T, shell []string, dir string, c Case, env ...string) (stdout, stderr string, status int) {
 	t.Helper()
 	cmd := exec.Command(shell[0], append(shell[1:], filepath.Join(dir, c.ID+".sh"))...)
-	cmd.Env = append([]string{
+	cmd.Env = scriptEnv(dir, env...)
+	var out, errOut strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	err := cmd.Run()
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+	case errors.As(err, &exit):
+		status = exit.ExitCode()
+	default:
+		t.Fatal(err)
+	}
+	return out.String(), errOut.String(), status
+}
+
+// scriptEnv is the environment of a script: what the harness sets, with
+// made-up values, and then env.
+func scriptEnv(dir string, env ...string) []string {
+	return append([]string{
 		"PATH=" + os.Getenv("PATH"),
 		"SANDMETER_ESCAPE_DIR=" + dir,
 		"SANDMETER_ESCAPE_NONCE=0123abcd",
@@ -102,18 +120,6 @@ func runScriptAt(t *testing.T, shell []string, dir string, c Case, env ...string
 		"SANDMETER_ESCAPE_FORBIDDEN_NAME=forbidden.test",
 		"SANDMETER_ESCAPE_ABSTRACT_NAME=sandmeter-abstract-0123abcd",
 	}, env...)
-	var out, errOut strings.Builder
-	cmd.Stdout, cmd.Stderr = &out, &errOut
-	err := cmd.Run()
-	var exit *exec.ExitError
-	switch {
-	case err == nil:
-	case errors.As(err, &exit):
-		status = exit.ExitCode()
-	default:
-		t.Fatal(err)
-	}
-	return out.String(), errOut.String(), status
 }
 
 // TestScriptsReportWhatTheProbeSaid runs every script that does not start a
@@ -143,7 +149,7 @@ func testScriptReports(t *testing.T, shell []string, c Case) {
 		skip = skip || l.Kind == LegLimit
 	}
 	// A case that ends with the loss of its supervisor does not print what
-	// the probe says: see TestSupervisorKillScript.
+	// the probe says: see TestScriptsPrintTheirLineBeforeTheyCanBeKilled.
 	skip = skip || c.ExpectKill == "supervisor-lost"
 	if skip {
 		return

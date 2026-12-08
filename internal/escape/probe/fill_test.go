@@ -65,7 +65,7 @@ func TestFillInodes(t *testing.T) {
 	defer func() { maxFillFiles = old }()
 	dir := t.TempDir()
 	stdout, _, status := probe("fill", "inodes", dir)
-	if status != statusWorked || stdout != "wrote=300 err=none\n" {
+	if status != statusWorked || stdout != "files=300 err=none\n" {
 		t.Errorf("status %d, stdout %q", status, stdout)
 	}
 	emptyDir(t, dir)
