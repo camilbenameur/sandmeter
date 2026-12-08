@@ -7,8 +7,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/camilbenameur/sandmeter/internal/sandbox"
 )
@@ -127,5 +131,73 @@ func TestTwoFramesInOneStream(t *testing.T) {
 	}
 	if _, err := readFrame(&buf, maxFrame); !errors.Is(err, io.EOF) {
 		t.Errorf("after the last frame: %v, want EOF", err)
+	}
+}
+
+// A configuration larger than a socket's buffer is written without anybody
+// reading yet: the supervisor starts the init and reads nothing until later,
+// and a synchronous write of a few megabytes would never return.
+func TestAConfigurationLargerThanTheSocketBufferIsSentWithoutAReader(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine, theirs := os.NewFile(uintptr(fds[0]), "mine"), os.NewFile(uintptr(fds[1]), "theirs")
+	defer mine.Close()
+	defer theirs.Close()
+
+	big := strings.Repeat("v", 3<<20)
+	cfg := &bootConfig{Hostname: "h", Exec: execConfig{Argv: []string{"true"}, Env: []string{"BIG=" + big}, Workdir: "/", Profile: "default"}}
+	frame, err := encodeFrame(&message{Type: msgConfig, Config: cfg}, maxConfigFrame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frame) < 3<<20 {
+		t.Fatalf("the frame holds %d bytes", len(frame))
+	}
+	sent := writeAsync(mine, frame)
+	select {
+	case err := <-sent:
+		t.Fatalf("the write ended before anybody read (%v): the socket cannot hold %d bytes", err, len(frame))
+	case <-time.After(100 * time.Millisecond):
+	}
+	got, err := readFrame(theirs, maxConfigFrame)
+	if err != nil {
+		t.Fatalf("read the configuration: %v", err)
+	}
+	if len(got.Config.Exec.Env) != 1 || len(got.Config.Exec.Env[0]) != len("BIG=")+len(big) {
+		t.Errorf("the configuration came out changed")
+	}
+	select {
+	case err := <-sent:
+		if err != nil {
+			t.Errorf("the write failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the write did not end once the reader had read everything")
+	}
+}
+
+// A write to an end that went away is an error on the channel, and the
+// goroutine ends: nothing is left blocked.
+func TestAConfigurationWrittenToAnInitThatIsGoneFails(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine := os.NewFile(uintptr(fds[0]), "mine")
+	defer mine.Close()
+	unix.Close(fds[1])
+	frame, err := encodeFrame(&message{Type: msgGo}, maxFrame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-writeAsync(mine, frame):
+		if err == nil {
+			t.Error("a write to a closed channel succeeded")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the write to a closed channel did not return")
 	}
 }

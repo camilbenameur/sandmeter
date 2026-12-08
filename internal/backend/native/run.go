@@ -119,8 +119,10 @@ type runner struct {
 	endAt   time.Time
 	goSent  bool
 
-	boot    bootConfig
-	enforce sandbox.Enforcement
+	boot bootConfig
+	// configSent carries the result of writing the configuration to the init.
+	configSent <-chan error
+	enforce    sandbox.Enforcement
 	// setupErr is why the sandbox was not built, when it was not.
 	setupErr error
 	cleanup  []error
@@ -210,9 +212,9 @@ func (r *runner) build() error {
 			Profile: s.spec.SyscallProfile,
 		},
 	}
-	// The configuration is written before the init exists: the socket holds
-	// it. A frame the init would refuse is refused here.
-	if err := writeFrame(r.control, &message{Type: msgConfig, Config: &r.boot}, maxConfigFrame); err != nil {
+	// A frame the init would refuse is refused here, before anything runs.
+	configFrame, err := encodeFrame(&message{Type: msgConfig, Config: &r.boot}, maxConfigFrame)
+	if err != nil {
 		return err
 	}
 
@@ -259,6 +261,10 @@ func (r *runner) build() error {
 		return fmt.Errorf("start the init: %w", err)
 	}
 	r.cmd = cmd
+	// Written once the init exists and from a goroutine of its own: the
+	// socket holds a few hundred kilobytes, the configuration may be larger,
+	// and a write that waits for a reader that is not started yet never ends.
+	r.configSent = writeAsync(r.control, configFrame)
 	r.pumps.Add(2)
 	go pump(&r.pumps, outR, r.opts.Stdout)
 	go pump(&r.pumps, errR, r.opts.Stderr)
@@ -340,6 +346,7 @@ func (r *runner) supervise() {
 		waitedC              = (<-chan struct{})(waited)
 		ctxDone              = r.ctx.Done()
 		stopC                = r.rc.stop
+		sentC                = r.configSent
 		setup                = time.NewTimer(setupPatience)
 		floorT               = time.NewTicker(floorInterval)
 		wantSettings         []settingWant
@@ -434,6 +441,11 @@ func (r *runner) supervise() {
 			// What the init wrote before it ended is in the socket: read it,
 			// within reason.
 			drainC = time.After(pumpPatience)
+		case err := <-sentC:
+			sentC = nil
+			if err != nil && !stopping {
+				fail("control", fmt.Errorf("send the configuration to the init: %w", err))
+			}
 		case <-drainC:
 			eventsC = nil
 		case <-setup.C:

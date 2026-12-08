@@ -154,24 +154,51 @@ var (
 	errBadFrame      = errors.New("a frame on the control channel is malformed")
 )
 
-// writeFrame writes one message. It refuses to send a frame that the other
-// end would refuse.
-func writeFrame(w io.Writer, m *message, limit int) error {
+// encodeFrame returns the bytes of one message: the length and the body. It
+// refuses a frame that the other end would refuse.
+func encodeFrame(m *message, limit int) ([]byte, error) {
 	body, err := json.Marshal(m)
 	if err != nil {
-		return fmt.Errorf("encode a control message: %w", err)
+		return nil, fmt.Errorf("encode a control message: %w", err)
 	}
 	if len(body) > limit {
-		return fmt.Errorf("%w: %d bytes of %q, the limit is %d", errFrameTooLarge, len(body), m.Type, limit)
+		return nil, fmt.Errorf("%w: %d bytes of %q, the limit is %d", errFrameTooLarge, len(body), m.Type, limit)
 	}
 	buf := make([]byte, 4, 4+len(body))
 	binary.BigEndian.PutUint32(buf, uint32(len(body)))
-	buf = append(buf, body...)
+	return append(buf, body...), nil
+}
+
+// writeFrame writes one message. It refuses to send a frame that the other
+// end would refuse.
+func writeFrame(w io.Writer, m *message, limit int) error {
+	buf, err := encodeFrame(m, limit)
+	if err != nil {
+		return err
+	}
 	// One write, so that two writers of a socket never interleave frames.
 	if _, err := w.Write(buf); err != nil {
 		return fmt.Errorf("write a control message: %w", err)
 	}
 	return nil
+}
+
+// writeAsync writes an encoded frame from a goroutine of its own and returns
+// the channel that carries the result. A socket holds a couple of hundred
+// kilobytes and a configuration may be several megabytes: a writer that waits
+// for the reader to start would wait forever, so the supervisor never writes
+// the configuration from the goroutine that starts the init. The channel is
+// buffered, so the goroutine ends even when nobody listens.
+func writeAsync(w io.Writer, frame []byte) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		if _, err := w.Write(frame); err != nil {
+			done <- fmt.Errorf("write a control message: %w", err)
+			return
+		}
+		done <- nil
+	}()
+	return done
 }
 
 // readFrame reads one message of at most limit bytes of body. A clean end of
