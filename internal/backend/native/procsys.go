@@ -71,16 +71,37 @@ func settingsFor(cfg *bootConfig) []settingWant {
 	}
 }
 
+// minInotifyShare is the smallest value of an inotify limit that a sandbox is
+// given: a command that watches a directory tree needs a handful of
+// instances and a few watches, and less than this is not a sandbox that works.
+const minInotifyShare = 8
+
+// errInotifyHostLimit is returned when the host's inotify limit is too low
+// for the budget to be shared.
+var errInotifyHostLimit = errors.New("the host's inotify limit is too low to be shared by the sandboxes of the budget")
+
 // inotifyShare returns the value a sandbox gets of one of the host's inotify
-// limits: an equal share of what the host allows to half of its sandboxes,
-// never fewer than eight. budget is the number of sandboxes the host is meant
-// to hold at once.
-func inotifyShare(host int64, budget int) int64 {
+// limits: an equal share of what the host allows to half of its sandboxes.
+// budget is the number of sandboxes the host is meant to hold at once. name is
+// the sysctl, for the message.
+//
+// Invariant: all the sandboxes of the budget together stay under half of the
+// host's limit, which keeps them from using up what the host's own processes
+// need to create. A host whose limit is too low for that, below
+// minInotifyShare for each of the budget's sandboxes, is refused with the
+// value to set, and never given the smallest share silently: eight each for
+// sixteen sandboxes is 128, the whole of a stock host's
+// fs.inotify.max_user_instances.
+func inotifyShare(name string, host int64, budget int) (int64, error) {
 	if budget < 1 {
 		budget = 1
 	}
 	share := host / (2 * int64(budget))
-	return max(8, share)
+	if share < minInotifyShare {
+		return 0, fmt.Errorf("%w: %s is %d, and %d sandboxes with at least %d each would use more than half of it; raise it to at least %d (sysctl -w %s=%d, and in /etc/sysctl.d to keep it) or lower the sandbox budget",
+			errInotifyHostLimit, name, host, budget, minInotifyShare, 2*int64(budget)*minInotifyShare, name, 2*int64(budget)*minInotifyShare)
+	}
+	return share, nil
 }
 
 // writeSettings writes each setting through the procfs descriptor and returns

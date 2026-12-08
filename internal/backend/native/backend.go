@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/camilbenameur/sandmeter/internal/cgroup"
 	"github.com/camilbenameur/sandmeter/internal/fsx"
@@ -38,6 +39,50 @@ const defaultSandboxBudget = 16
 // nativeBackend is the sandbox.Backend of this package.
 type nativeBackend struct {
 	cfg Config
+
+	// mu guards running, the number of commands running on this backend.
+	mu      sync.Mutex
+	running int
+
+	// privateNS says whether this process is in a mount namespace of its
+	// own; fsx.InPrivateMountNS, replaced in tests.
+	privateNS func() (bool, error)
+}
+
+// budget returns the sandbox budget; a nil backend has the default.
+func (b *nativeBackend) budget() int {
+	if b == nil || b.cfg.SandboxBudget < 1 {
+		return defaultSandboxBudget
+	}
+	return b.cfg.SandboxBudget
+}
+
+// admit takes one of the places of the sandbox budget for a command and
+// returns the function that gives it back.
+//
+// Invariant: no more commands than the budget run at once on a backend. The
+// inotify limits of a sandbox are the host's divided by twice the budget, so
+// that all the sandboxes stay under half of what the host allows; that holds
+// only while no more than the budget run together. A command over the budget
+// is refused with ErrBusy and nothing is built for it.
+func (b *nativeBackend) admit() (release func(), err error) {
+	if b == nil {
+		return func() {}, nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.running >= b.budget() {
+		return nil, fmt.Errorf("%w: %d commands already run on this host and the sandbox budget is %d; wait for one to end, or raise Config.SandboxBudget together with the host's inotify limits", sandbox.ErrBusy, b.running, b.budget())
+	}
+	b.running++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			b.mu.Lock()
+			b.running--
+			b.mu.Unlock()
+		})
+	}, nil
 }
 
 // NewBackend returns the native backend: commands run on the namespaces,
@@ -53,7 +98,7 @@ func NewBackend(cfg Config) (sandbox.Backend, error) {
 	if cfg.SandboxBudget == 0 {
 		cfg.SandboxBudget = defaultSandboxBudget
 	}
-	return &nativeBackend{cfg: cfg}, nil
+	return &nativeBackend{cfg: cfg, privateNS: fsx.InPrivateMountNS}, nil
 }
 
 // Info describes the backend.
@@ -85,7 +130,7 @@ func (b *nativeBackend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.S
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if private, err := fsx.InPrivateMountNS(); err != nil || !private {
+	if private, err := b.inPrivateMountNS(); err != nil || !private {
 		// A process that cannot tell is treated as one that is not private:
 		// code about to mount takes "cannot tell" for "no".
 		if err != nil {
@@ -130,6 +175,15 @@ func (b *nativeBackend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.S
 		closeLayers: tree.Close,
 		removeGroup: cg.Remove,
 	}, nil
+}
+
+// inPrivateMountNS is the check of Start, which a backend built without
+// NewBackend (in a test) does not have: it then answers "cannot tell".
+func (b *nativeBackend) inPrivateMountNS() (bool, error) {
+	if b.privateNS == nil {
+		return false, errors.New("no way to compare the mount namespace with the host's")
+	}
+	return b.privateNS()
 }
 
 // hostnameOf returns the host name inside the sandbox.

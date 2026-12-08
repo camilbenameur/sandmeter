@@ -245,10 +245,48 @@ func TestInotifyShare(t *testing.T) {
 		budget int
 		want   int64
 	}{
-		{128, 16, 8}, {8192, 16, 256}, {1 << 20, 16, 32768}, {100, 1, 50}, {0, 16, 8}, {1000, 0, 500}, {1000, -3, 500},
+		{256, 16, 8}, {8192, 16, 256}, {1 << 20, 16, 32768}, {100, 1, 50}, {1000, 0, 500}, {1000, -3, 500}, {16, 1, 8},
 	} {
-		if got := inotifyShare(tc.host, tc.budget); got != tc.want {
-			t.Errorf("host %d budget %d: %d, want %d", tc.host, tc.budget, got, tc.want)
+		got, err := inotifyShare("fs.inotify.max_user_instances", tc.host, tc.budget)
+		if err != nil || got != tc.want {
+			t.Errorf("host %d budget %d: %d, %v, want %d", tc.host, tc.budget, got, err, tc.want)
+		}
+	}
+}
+
+// A host whose limit cannot be shared is refused with the value to set: the
+// sandboxes of the budget would otherwise use all of it, and the host's own
+// root processes would get EMFILE. The stock limit of Debian and Ubuntu is
+// 128.
+func TestInotifyShareRefusesAHostThatIsTooLow(t *testing.T) {
+	for _, tc := range []struct {
+		host   int64
+		budget int
+		raise  string
+	}{
+		{128, 16, "256"}, {255, 16, "256"}, {0, 16, "256"}, {15, 1, "16"},
+	} {
+		got, err := inotifyShare("fs.inotify.max_user_instances", tc.host, tc.budget)
+		if err == nil || !errors.Is(err, errInotifyHostLimit) {
+			t.Errorf("host %d budget %d: %d, %v, want a refusal", tc.host, tc.budget, got, err)
+			continue
+		}
+		for _, want := range []string{"fs.inotify.max_user_instances", tc.raise} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("host %d budget %d: the error %q does not say %q", tc.host, tc.budget, err, want)
+			}
+		}
+	}
+	// The guarantee itself: the shares of the whole budget stay under half.
+	for _, host := range []int64{256, 1000, 1280, 8192} {
+		for _, budget := range []int{1, 4, 16} {
+			share, err := inotifyShare("x", host, budget)
+			if err != nil {
+				continue
+			}
+			if share*int64(budget)*2 > host {
+				t.Errorf("host %d budget %d: %d each is more than half of the host in all", host, budget, share)
+			}
 		}
 	}
 }

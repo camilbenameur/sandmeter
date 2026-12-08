@@ -73,7 +73,9 @@ func execStatus(errno int) int {
 
 // judge decides how a command ended. The rules, in order:
 //
-//   - A set-up failure reported by the init is a set-up failure.
+//   - A failure of the sandbox is a set-up failure when the order to run was
+//     never given; after it the command may have run, and the result is a
+//     kill, with the reason recorded or init-lost, whose error says so.
 //   - A command that could not be started is exec-failed with 126 or 127,
 //     when the init ended with that same status; otherwise the init is lost.
 //   - When the init reported the end of the command, the report must agree
@@ -90,7 +92,18 @@ func execStatus(errno int) int {
 // the run loop stops recording once the report is in.
 func judge(f facts) outcome {
 	if f.Fail != nil {
-		return outcome{Status: sandbox.StatusSetupFailed, Error: fmt.Sprintf("%s: %s", f.Fail.Stage, f.Fail.Text)}
+		text := fmt.Sprintf("%s: %s", f.Fail.Stage, f.Fail.Text)
+		if f.Started {
+			// The order to run was given: the command may have run, and
+			// "setup-failed" says that no process of it ever did. A caller
+			// that retried on that word would run it a second time.
+			reason := sandbox.KillInitLost
+			if f.Cause != "" {
+				reason = f.Cause
+			}
+			return outcome{Status: sandbox.StatusKilled, KillReason: reason, Error: "the sandbox failed after the command was started (started=true), so the command may have run: " + text}
+		}
+		return outcome{Status: sandbox.StatusSetupFailed, Error: text}
 	}
 	if f.ExecError != nil {
 		code := execStatus(f.ExecError.Errno)

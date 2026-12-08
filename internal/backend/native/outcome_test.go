@@ -133,6 +133,18 @@ func TestJudge(t *testing.T) {
 			want: outcome{Status: sandbox.StatusSetupFailed}, mention: "cancelled",
 		},
 		{
+			name: "a failure after the order to run is not a set-up failure",
+			f: facts{Started: true, InitReaped: true, InitStatus: exited(125),
+				Fail: &failInfo{Stage: "protocol", Text: "a \"go\" message in phase 2"}},
+			want: outcome{Status: sandbox.StatusKilled, KillReason: sandbox.KillInitLost}, mention: "started=true",
+		},
+		{
+			name: "a failure after the order keeps the cause that was recorded",
+			f: facts{Started: true, InitReaped: true, InitStatus: signalled(9), Cause: sandbox.KillWallTimeout,
+				Fail: &failInfo{Stage: "control", Text: "x"}},
+			want: outcome{Status: sandbox.StatusKilled, KillReason: sandbox.KillWallTimeout}, mention: "may have run",
+		},
+		{
 			name: "the report and the init's status disagree",
 			f:    facts{Started: true, InitReaped: true, InitStatus: exited(7), Child: child("exited", 0)},
 			want: outcome{Status: sandbox.StatusKilled, KillReason: sandbox.KillInitLost}, mention: "status 0 and ended with status 7",

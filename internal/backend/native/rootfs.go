@@ -258,6 +258,13 @@ func (r *newRoot) mountPseudo() (*os.File, error) {
 	return proc, nil
 }
 
+// devptsOptions are the options of the sandbox's own devpts instance. max
+// bounds the terminals it can hold: the instances of the user namespaces share
+// the host's pool of pseudo-terminals (kernel.pty.max, minus a reserve) and a
+// terminal's kernel memory is not charged to the sandbox's cgroup, so without
+// a bound one sandbox could use the whole pool up for every other.
+const devptsOptions = "newinstance,ptmxmode=0666,mode=0620,max=256"
+
 // mountDev builds /dev: a tmpfs with the six device nodes, a devpts instance
 // of its own, /dev/shm and the usual links.
 func (r *newRoot) mountDev() error {
@@ -286,7 +293,7 @@ func (r *newRoot) mountDev() error {
 			return fmt.Errorf("make /dev/%s: %w", sub, err)
 		}
 	}
-	if err := r.mountOn("dev/pts", "devpts", "devpts", unix.MS_NOSUID|unix.MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620"); err != nil {
+	if err := r.mountOn("dev/pts", "devpts", "devpts", unix.MS_NOSUID|unix.MS_NOEXEC, devptsOptions); err != nil {
 		return err
 	}
 	if err := r.mountOn("dev/shm", "shm", "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "mode=1777,size=65536k"); err != nil {

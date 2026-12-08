@@ -61,6 +61,11 @@ func (s *session) Exec(ctx context.Context, argv []string, opts sandbox.ExecOpti
 	if err := ctx.Err(); err != nil {
 		return sandbox.Result{}, err
 	}
+	release, err := s.backend.admit()
+	if err != nil {
+		return sandbox.Result{}, err
+	}
+	defer release()
 	// The sandbox's init asks the kernel to end it when the thread that
 	// started it ends (Pdeathsig): the thread is kept for the whole run.
 	runtime.LockOSThread()
@@ -128,6 +133,27 @@ type runner struct {
 	cleanup  []error
 }
 
+// Reasons of a set-up failure that a program can act on. Result.Error of a
+// failure that has one starts with the reason, a colon and a space.
+const (
+	// ReasonDiskFloor: the state filesystem was under the free-space floor
+	// when the command was to start, so nothing was built.
+	ReasonDiskFloor = "disk-floor"
+	// ReasonHostLimit: a limit of the host is too low for the sandbox budget
+	// to be shared out; the error says which and what to set.
+	ReasonHostLimit = "host-limit"
+)
+
+// setupError is a failure to build the sandbox that has a reason a program
+// can read; its text starts with the reason.
+type setupError struct {
+	Reason string
+	Err    error
+}
+
+func (e *setupError) Error() string { return e.Reason + ": " + e.Err.Error() }
+func (e *setupError) Unwrap() error { return e.Err }
+
 // release records an error of the teardown: it is logged, and it ends up in
 // Result.CleanupErr.
 func (r *runner) release(what string, err error) {
@@ -157,7 +183,7 @@ func (r *runner) run() sandbox.Result {
 func (r *runner) build() error {
 	s := r.s
 	if err := s.floor.check(); err != nil {
-		return fmt.Errorf("the command is not started: %w", err)
+		return &setupError{Reason: ReasonDiskFloor, Err: fmt.Errorf("the command is not started: %w", err)}
 	}
 	instances, err := hostLimit("max_inotify_instances")
 	if err != nil {
@@ -166,6 +192,15 @@ func (r *runner) build() error {
 	watches, err := hostLimit("max_inotify_watches")
 	if err != nil {
 		return fmt.Errorf("read the host's inotify limits: %w", err)
+	}
+	budget := s.backend.budget()
+	instanceShare, err := inotifyShare("fs.inotify.max_user_instances", instances, budget)
+	if err != nil {
+		return &setupError{Reason: ReasonHostLimit, Err: fmt.Errorf("the command is not started: %w", err)}
+	}
+	watchShare, err := inotifyShare("fs.inotify.max_user_watches", watches, budget)
+	if err != nil {
+		return &setupError{Reason: ReasonHostLimit, Err: fmt.Errorf("the command is not started: %w", err)}
 	}
 
 	s.mu.Lock()
@@ -202,8 +237,8 @@ func (r *runner) build() error {
 	r.boot = bootConfig{
 		Hostname:            hostnameOf(s.spec),
 		ReadOnlyRoot:        s.spec.ReadOnlyRoot,
-		MaxInotifyInstances: inotifyShare(instances, s.backend.cfg.SandboxBudget),
-		MaxInotifyWatches:   inotifyShare(watches, s.backend.cfg.SandboxBudget),
+		MaxInotifyInstances: instanceShare,
+		MaxInotifyWatches:   watchShare,
 		WallMS:              (r.wall + time.Millisecond - 1).Milliseconds(),
 		Exec: execConfig{
 			Argv:    r.argv,
@@ -338,29 +373,87 @@ func (r *runner) supervise() {
 		close(waited)
 	}()
 
+	setup := time.NewTimer(setupPatience)
+	floorT := time.NewTicker(floorInterval)
+	defer setup.Stop()
+	defer floorT.Stop()
+	initPID := r.cmd.Process.Pid
+
+	r.loop(loopIO{
+		events:     events,
+		waited:     waited,
+		sent:       r.configSent,
+		setup:      setup.C,
+		floorTick:  floorT.C,
+		after:      time.After,
+		floorCheck: func() error { return r.s.floor.check() },
+		verifyArmed: func(a *armedInfo, settings []sandbox.Setting) error {
+			return r.verifyArmed(initPID, a, settings)
+		},
+		send:     func(m *message) error { return writeFrame(r.control, m, maxFrame) },
+		killLeaf: r.killLeaf,
+	})
+
+	if st, ok := r.cmd.ProcessState.Sys().(syscall.WaitStatus); ok {
+		r.facts.InitStatus, r.facts.InitReaped = st, true
+	}
+	if !r.goAt.IsZero() && !r.endAt.IsZero() {
+		r.res.Duration = r.endAt.Sub(r.goAt)
+	}
+}
+
+// loopIO is what the run loop touches of the world outside it, so that a test
+// drives the loop with scripted messages and timers.
+type loopIO struct {
+	// events are the frames read from the init, then its end.
+	events <-chan event
+	// waited is closed when the init process was waited for.
+	waited <-chan struct{}
+	// sent carries the result of writing the configuration.
+	sent <-chan error
+	// setup fires when the init has not said that it is armed in time;
+	// floorTick when the free-space floor is to be read again.
+	setup, floorTick <-chan time.Time
+	// after returns a channel that fires once after d: the wall clock, the
+	// grace before the kill and the wait for the last words of the init.
+	after func(d time.Duration) <-chan time.Time
+
+	floorCheck  func() error
+	verifyArmed func(a *armedInfo, settings []sandbox.Setting) error
+	// send writes a message to the init.
+	send func(m *message) error
+	// killLeaf ends every process of the command's cgroup.
+	killLeaf func()
+}
+
+// loop is the state machine of one run: it takes what the init says, the
+// timers and the caller's wishes, and decides what is sent to the init and
+// when the leaf is killed. It ends when the init has ended and what it said
+// was read, or the wait for that ran out.
+//
+// Invariant: a cause is recorded only before the init reports the end of the
+// command. Once it has, a timer that fires lost the race and the command
+// ended by itself.
+func (r *runner) loop(env loopIO) {
 	var (
 		phase                int // 0: waiting for ready, 1: for armed, 2: running
 		stopping             bool
 		wallC, killC, drainC <-chan time.Time
-		eventsC              = (<-chan event)(events)
-		waitedC              = (<-chan struct{})(waited)
+		eventsC              = env.events
+		waitedC              = env.waited
 		ctxDone              = r.ctx.Done()
 		stopC                = r.rc.stop
-		sentC                = r.configSent
-		setup                = time.NewTimer(setupPatience)
-		floorT               = time.NewTicker(floorInterval)
-		wantSettings         []settingWant
+		sentC                = env.sent
+		setupC               = env.setup
 		haveSettings         []sandbox.Setting
-		initPID              = r.cmd.Process.Pid
 	)
-	defer setup.Stop()
-	defer floorT.Stop()
+	wantSettings := settingsFor(&r.boot)
 
 	fail := func(stage string, err error) {
 		if r.facts.Fail == nil {
 			r.facts.Fail = &failInfo{Stage: stage, Text: err.Error()}
 		}
-		r.killLeaf()
+		env.killLeaf()
 	}
 	trigger := func(reason sandbox.KillReason) {
 		if r.causes.finished || stopping {
@@ -369,17 +462,15 @@ func (r *runner) supervise() {
 		stopping = true
 		r.causes.record(reason)
 		if !r.goSent {
-			r.killLeaf()
+			env.killLeaf()
 			return
 		}
-		if err := writeFrame(r.control, &message{Type: msgStop, StopGraceMS: stopGrace.Milliseconds()}, maxFrame); err != nil {
-			r.killLeaf()
+		if err := env.send(&message{Type: msgStop, StopGraceMS: stopGrace.Milliseconds()}); err != nil {
+			env.killLeaf()
 			return
 		}
-		killC = time.After(stopGrace + time.Second)
+		killC = env.after(stopGrace + time.Second)
 	}
-
-	wantSettings = settingsFor(&r.boot)
 
 	for eventsC != nil || waitedC != nil {
 		select {
@@ -404,21 +495,21 @@ func (r *runner) supervise() {
 				}
 				phase = 1
 			case m.Type == msgArmed && phase == 1:
-				if err := r.verifyArmed(initPID, m.Armed, haveSettings); err != nil {
+				if err := env.verifyArmed(m.Armed, haveSettings); err != nil {
 					fail("posture", err)
 					break
 				}
 				if stopping {
 					break
 				}
-				if err := writeFrame(r.control, &message{Type: msgGo}, maxFrame); err != nil {
+				if err := env.send(&message{Type: msgGo}); err != nil {
 					fail("control", err)
 					break
 				}
 				r.goSent, r.goAt, phase = true, time.Now(), 2
-				setup.Stop()
+				setupC = nil
 				if r.wall > 0 {
-					wallC = time.After(r.wall)
+					wallC = env.after(r.wall)
 				}
 			case m.Type == msgExecError && phase >= 1:
 				r.facts.ExecError = m.ExecError
@@ -440,7 +531,7 @@ func (r *runner) supervise() {
 			}
 			// What the init wrote before it ended is in the socket: read it,
 			// within reason.
-			drainC = time.After(pumpPatience)
+			drainC = env.after(pumpPatience)
 		case err := <-sentC:
 			sentC = nil
 			if err != nil && !stopping {
@@ -448,13 +539,14 @@ func (r *runner) supervise() {
 			}
 		case <-drainC:
 			eventsC = nil
-		case <-setup.C:
+		case <-setupC:
+			setupC = nil
 			if phase < 2 {
 				fail("timeout", fmt.Errorf("the init was not ready within %v", setupPatience))
 			}
-		case <-floorT.C:
+		case <-env.floorTick:
 			if phase == 2 {
-				if err := r.s.floor.check(); err != nil {
+				if err := env.floorCheck(); err != nil {
 					slog.Warn("the free-space floor was crossed while a command ran", "err", err)
 					trigger(sandbox.KillDiskFloor)
 				}
@@ -464,7 +556,7 @@ func (r *runner) supervise() {
 			trigger(sandbox.KillWallTimeout)
 		case <-killC:
 			killC = nil
-			r.killLeaf()
+			env.killLeaf()
 		case <-ctxDone:
 			ctxDone = nil
 			trigger(sandbox.KillCancelled)
@@ -472,12 +564,6 @@ func (r *runner) supervise() {
 			stopC = nil
 			trigger(sandbox.KillStopped)
 		}
-	}
-	if st, ok := r.cmd.ProcessState.Sys().(syscall.WaitStatus); ok {
-		r.facts.InitStatus, r.facts.InitReaped = st, true
-	}
-	if !r.goAt.IsZero() && !r.endAt.IsZero() {
-		r.res.Duration = r.endAt.Sub(r.goAt)
 	}
 }
 
