@@ -4,7 +4,9 @@ package gvisor
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -193,5 +195,106 @@ func TestAHelperHasItsOwnProcessGroupAndAFixedEnvironment(t *testing.T) {
 	f := strings.Fields(string(out))
 	if len(f) != 2 || f[0] != f[1] {
 		t.Errorf("output %q: want the helper to lead its own group, and no secret from the environment", out)
+	}
+}
+
+func TestTrustRunscRefusesALinkAsTheFile(t *testing.T) {
+	const real = "/opt/gvisor/bin/runsc"
+	f := trustedFS{regular: map[string]bool{real: true}, links: map[string]string{"/usr/local/bin/runsc": real},
+		meta: map[string]fileMeta{"/usr/local/bin/runsc": {Mode: os.ModeSymlink | 0o777}}}
+	err := trustRunsc(f, "/usr/local/bin/runsc")
+	if err == nil || !strings.Contains(err.Error(), "symbolic link") || !strings.Contains(err.Error(), "name the file itself") {
+		t.Errorf("a link as the file: %v, want it refused as the host probe refuses it", err)
+	}
+}
+
+// runsc starts its helper programs as root from a directory next to it: a
+// user who can write there gets root at the next start.
+func TestTrustRunscHoldsTheHelperProgramsToTheSameRule(t *testing.T) {
+	const path = "/opt/gvisor/bin/runsc"
+	const dir = "/opt/gvisor/bin/gvisor-bin"
+	base := func() trustedFS {
+		return trustedFS{
+			regular: map[string]bool{path: true, dir + "/gvisor_sentry": true, dir + "/runsc-fd-parking": true},
+			dirs:    map[string][]string{dir: {"gvisor_sentry", "runsc-fd-parking"}},
+		}
+	}
+	if err := trustRunsc(base(), path); err != nil {
+		t.Fatalf("root-owned helper programs: %v", err)
+	}
+	if err := trustRunsc(trustedFS{regular: map[string]bool{path: true}}, path); err != nil {
+		t.Fatalf("a release with no helper directory: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		change func(*trustedFS)
+		want   string
+	}{
+		"a group-writable directory": {func(f *trustedFS) {
+			f.meta = map[string]fileMeta{dir: {Mode: os.ModeDir | 0o775}}
+		}, dir + " is writable by its group"},
+		"a directory of another user": {func(f *trustedFS) {
+			f.meta = map[string]fileMeta{dir: {Mode: os.ModeDir | 0o755, UID: 1000}}
+		}, dir + " belongs to uid 1000"},
+		"a helper owned by another user": {func(f *trustedFS) {
+			f.meta = map[string]fileMeta{dir + "/gvisor_sentry": {Mode: 0o755, UID: 1000}}
+		}, dir + "/gvisor_sentry belongs to uid 1000"},
+		"a helper writable by others": {func(f *trustedFS) {
+			f.meta = map[string]fileMeta{dir + "/runsc-fd-parking": {Mode: 0o757}}
+		}, dir + "/runsc-fd-parking is writable"},
+		"a helper that is a link": {func(f *trustedFS) {
+			f.meta = map[string]fileMeta{dir + "/gvisor_sentry": {Mode: os.ModeSymlink | 0o777}}
+		}, "gvisor_sentry is a symbolic link"},
+		"a helper directory that is a link": {func(f *trustedFS) {
+			f.meta = map[string]fileMeta{dir: {Mode: os.ModeSymlink | 0o777}}
+		}, dir + " is a symbolic link"},
+		"a helper that is a device": {func(f *trustedFS) {
+			f.meta = map[string]fileMeta{dir + "/gvisor_sentry": {Mode: os.ModeDevice | 0o755}}
+		}, "neither a regular file nor a directory"},
+		"a directory in a directory of another user": {func(f *trustedFS) {
+			f.dirs[dir] = []string{"sub"}
+			f.dirs[dir+"/sub"] = []string{"deep"}
+			f.meta = map[string]fileMeta{dir + "/sub": {Mode: os.ModeDir | 0o755}, dir + "/sub/deep": {Mode: 0o755, UID: 1000}}
+		}, dir + "/sub/deep belongs to uid 1000"},
+		"a tree that is too deep": {func(f *trustedFS) {
+			f.dirs[dir] = []string{"a"}
+			f.dirs[dir+"/a"] = []string{"b"}
+			f.dirs[dir+"/a/b"] = []string{"c"}
+			f.dirs[dir+"/a/b/c"] = []string{"d"}
+			f.meta = map[string]fileMeta{dir + "/a": {Mode: os.ModeDir | 0o755}, dir + "/a/b": {Mode: os.ModeDir | 0o755}, dir + "/a/b/c": {Mode: os.ModeDir | 0o755}}
+		}, "nested deeper"},
+		"too many entries": {func(f *trustedFS) {
+			var names []string
+			for i := 0; i < maxSidecarEntries+10; i++ {
+				names = append(names, fmt.Sprintf("f%d", i))
+			}
+			f.dirs[dir] = names
+		}, "more than"},
+	} {
+		f := base()
+		tc.change(&f)
+		err := trustRunsc(f, path)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want an error that says %q", name, err, tc.want)
+		}
+	}
+}
+
+func TestTheRealFileSystemListsADirectoryWithinTheLimit(t *testing.T) {
+	dir := t.TempDir()
+	for _, n := range []string{"a", "b", "c"} {
+		if err := os.WriteFile(filepath.Join(dir, n), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names, err := osFS{}.ReadDir(dir, 2)
+	if err != nil || len(names) != 2 {
+		t.Errorf("%v, %v: want two names of three", names, err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (osFS{}).ReadDir(link, 10); err == nil {
+		t.Error("a link was followed")
 	}
 }

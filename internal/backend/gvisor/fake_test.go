@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -23,9 +24,13 @@ import (
 // and against a runsc that is a shell script.
 
 // scriptBodies are the bodies of the sub-commands of a fake runsc, in shell.
-// The variable $log is the file runsc was told to log to.
+// The variable $log is the file runsc was told to log to, and $dbg the debug
+// log. A run ends, as the real runsc does when it ends with the status of the
+// sandbox, with a line in the debug log, unless noWitness is set or the body
+// replaces the shell (exec) or the process is killed.
 type scriptBodies struct {
 	run, kill, del string
+	noWitness      bool
 }
 
 // fakeRunsc writes a runsc that answers --version and runs the bodies, and
@@ -41,25 +46,31 @@ func fakeRunsc(t *testing.T, version string, b scriptBodies) string {
 	if b.del == "" {
 		b.del = "exit 0"
 	}
+	witness := `trap 'echo "I1208 10:00:00.000000 1 cli.go:1] Exiting with status: $?" >> "$dbg"' EXIT`
+	if b.noWitness {
+		witness = ":"
+	}
 	script := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = "--version" ]; then
   %s
   exit 0
 fi
-sub=""; log=""
+sub=""; log=""; dbg=""
 for a in "$@"; do
   case "$a" in
     --log=*) log="${a#--log=}" ;;
+    --debug-log=*) dbg="${a#--debug-log=}" ;;
     -*) ;;
     *) if [ -z "$sub" ]; then sub="$a"; fi ;;
   esac
 done
 case "$sub" in
-  run) %s ;;
+  run) %s
+    %s ;;
   kill) %s ;;
   delete) %s ;;
 esac
-`, version, b.run, b.kill, b.del)
+`, version, witness, b.run, b.kill, b.del)
 	path := filepath.Join(t.TempDir(), "runsc")
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -78,11 +89,27 @@ type trustedFS struct {
 	regular map[string]bool
 	meta    map[string]fileMeta
 	links   map[string]string
+	// dirs lists the names in the directories that have a listing.
+	dirs map[string][]string
+}
+
+func (f trustedFS) ReadDir(path string, limit int) ([]string, error) {
+	names := f.dirs[path]
+	if len(names) > limit {
+		names = names[:limit]
+	}
+	return names, nil
 }
 
 func (f trustedFS) Lstat(path string) (fileMeta, error) {
 	if m, ok := f.meta[path]; ok {
 		return m, nil
+	}
+	// A directory of helper programs exists only where a test says so.
+	if filepath.Base(path) == sidecarDir {
+		if _, ok := f.dirs[path]; !ok {
+			return fileMeta{}, &fs.PathError{Op: "lstat", Path: path, Err: fs.ErrNotExist}
+		}
 	}
 	if f.regular[path] {
 		return fileMeta{Mode: 0o755}, nil
@@ -204,16 +231,19 @@ func (m *fakeMounted) Unmount(context.Context) error {
 
 // fakeTree is the layers of a session.
 type fakeTree struct {
-	mu       sync.Mutex
-	root     string
-	mounted  *fakeMounted
-	mounts   int
-	closeErr []error
-	closes   int
-	snaps    int
+	// mountDelay is how long a mount takes.
+	mountDelay time.Duration
+	mu         sync.Mutex
+	root       string
+	mounted    *fakeMounted
+	mounts     int
+	closeErr   []error
+	closes     int
+	snaps      int
 }
 
 func (t *fakeTree) Mount(context.Context) (mountedRoot, error) {
+	time.Sleep(t.mountDelay)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.mounts++

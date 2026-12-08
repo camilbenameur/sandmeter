@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -29,6 +30,17 @@ const (
 	helperWaitDelay = 2 * time.Second
 	// helperOutput is how much of a helper's output is kept.
 	helperOutput = 4096
+)
+
+// The helper programs of a release. runsc starts them as root, from a
+// directory of this name beside the file it was installed as.
+const (
+	sidecarDir = "gvisor-bin"
+	// maxSidecarEntries and maxSidecarDepth bound the walk over that
+	// directory: a release holds a handful of flat files, and a tree larger
+	// than this is not what the check was written for.
+	maxSidecarEntries = 256
+	maxSidecarDepth   = 3
 )
 
 // helperEnv is the whole environment of every call to runsc that is not the
@@ -110,6 +122,9 @@ type fileMeta struct {
 type fileSystem interface {
 	Lstat(path string) (fileMeta, error)
 	EvalSymlinks(path string) (string, error)
+	// ReadDir returns the names in a directory, at most limit of them: a
+	// result of exactly limit names may be a cut one.
+	ReadDir(path string, limit int) ([]string, error)
 }
 
 type osFS struct{}
@@ -134,18 +149,37 @@ func (osFS) Lstat(path string) (fileMeta, error) {
 
 func (osFS) EvalSymlinks(path string) (string, error) { return filepath.EvalSymlinks(path) }
 
+func (osFS) ReadDir(path string, limit int) ([]string, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Readdirnames(limit)
+}
+
 // trustRunsc reports why path cannot be run as runsc: it is not an absolute
-// clean path, it is not a regular executable file, or it or a directory above
-// it belongs to somebody but root or can be written by group or others. The
-// error names the offending path.
+// clean path, it is a link, it is not a regular executable file, or it, a
+// directory above it or a helper program next to it belongs to somebody but
+// root or can be written by group or others. The error names the offending
+// path.
 //
 // The walk covers the path as given and the path it leads to when a directory
 // on the way is a link: a link is followed, but the link itself and the
 // directory that holds it are held to the same rule, since whoever can
-// replace either decides what runs.
+// replace either decides what runs. The file itself may not be a link, as the
+// host probe says too: the file that is checked is the file that runs.
+//
+// Invariant: runsc runs as root, and so do the helper programs it starts
+// from the directory beside the real file. Nothing here is run until nobody
+// but root can replace the file, the directories above it, the helper
+// directory or anything in it.
 func trustRunsc(fsys fileSystem, path string) error {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return fmt.Errorf("the runsc path %s is not an absolute, clean path: runsc is never looked up along PATH", strconv.Quote(path))
+	}
+	if m, err := fsys.Lstat(path); err == nil && m.Mode&fs.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symbolic link: name the file itself, so that the file that is checked is the file that runs", path)
 	}
 	real, err := fsys.EvalSymlinks(path)
 	if err != nil {
@@ -176,6 +210,58 @@ func trustRunsc(fsys fileSystem, path string) error {
 			if m.Mode&fs.ModeSymlink == 0 && m.Mode.Perm()&0o022 != 0 {
 				return fmt.Errorf("%s is writable by its group or by others (mode %04o): whoever can write it can replace runsc", step, m.Mode.Perm())
 			}
+		}
+	}
+	return trustSidecars(fsys, filepath.Join(filepath.Dir(real), sidecarDir))
+}
+
+// trustSidecars holds the directory of runsc's helper programs, when the
+// release has one, to the rule of the file: everything in it belongs to root
+// and is not writable by group or others, and nothing is a link. The
+// directories above it are those above the file, which were walked. The walk
+// is bounded.
+func trustSidecars(fsys fileSystem, dir string) error {
+	meta, err := fsys.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("the helper programs of runsc at %s cannot be examined: %w", dir, err)
+	}
+	budget := maxSidecarEntries
+	return trustSidecarTree(fsys, dir, meta, 0, &budget)
+}
+
+func trustSidecarTree(fsys fileSystem, path string, meta fileMeta, depth int, budget *int) error {
+	switch {
+	case meta.Mode&fs.ModeSymlink != 0:
+		return fmt.Errorf("%s is a symbolic link: runsc runs the helper programs next to it as root, and a link leads out of the directory that was checked", path)
+	case meta.UID != 0:
+		return fmt.Errorf("%s belongs to uid %d, not to root: whoever owns it can replace a program that runsc runs as root", path, meta.UID)
+	case meta.Mode.Perm()&0o022 != 0:
+		return fmt.Errorf("%s is writable by its group or by others (mode %04o): whoever can write it can replace a program that runsc runs as root", path, meta.Mode.Perm())
+	case meta.Mode.IsRegular():
+		return nil
+	case !meta.Mode.IsDir():
+		return fmt.Errorf("%s is neither a regular file nor a directory: it has no place among the helper programs of runsc", path)
+	case depth >= maxSidecarDepth:
+		return fmt.Errorf("%s is nested deeper than %d levels in the helper programs of runsc, which are not checked past that: install them as a flat directory", path, maxSidecarDepth)
+	}
+	names, err := fsys.ReadDir(path, *budget+1)
+	if err != nil {
+		return fmt.Errorf("the helper programs of runsc at %s cannot be examined: %w", path, err)
+	}
+	for _, name := range names {
+		if *budget--; *budget < 0 {
+			return fmt.Errorf("%s holds more than %d entries in all, which are not checked: the helper programs of runsc are a handful of files", path, maxSidecarEntries)
+		}
+		child := filepath.Join(path, name)
+		cm, err := fsys.Lstat(child)
+		if err != nil {
+			return fmt.Errorf("the helper programs of runsc at %s cannot be examined: %w", child, err)
+		}
+		if err := trustSidecarTree(fsys, child, cm, depth+1, budget); err != nil {
+			return err
 		}
 	}
 	return nil
