@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
 
 	"github.com/camilbenameur/sandmeter/internal/ids"
 	"github.com/camilbenameur/sandmeter/receipt"
@@ -172,7 +171,7 @@ func checkCounts(m Export, rec *receipt.ExportV2) error {
 	entries, skipped, bytes := m.Totals()
 	switch {
 	case m.Status != rec.Status:
-		return verifyErr("the manifest is %s and the record says %s", strconv.Quote(m.Status), strconv.Quote(rec.Status))
+		return verifyErr("the manifest is %s and the record says %s", QuoteName(m.Status), QuoteName(rec.Status))
 	case !sameStrings(m.Reasons, rec.Reasons):
 		return verifyErr("the manifest and the record give different reasons for a truncated change set")
 	case m.Omitted != rec.Omitted:
@@ -216,13 +215,13 @@ func checkBodies(sr *StreamReader) error {
 		h := sha256.New()
 		n, err := io.Copy(h, mem.Body)
 		if err != nil {
-			return verifyErr("the body of %s: %v", strconv.Quote(mem.Entry.Path), err)
+			return verifyErr("the body of %s: %v", QuoteName(mem.Entry.Path), err)
 		}
 		if n != mem.Entry.Size {
-			return verifyErr("the body of %s has %d bytes and the manifest says %d", strconv.Quote(mem.Entry.Path), n, mem.Entry.Size)
+			return verifyErr("the body of %s has %d bytes and the manifest says %d", QuoteName(mem.Entry.Path), n, mem.Entry.Size)
 		}
 		if got := hex.EncodeToString(h.Sum(nil)); got != mem.Entry.SHA256 {
-			return verifyErr("the body of %s hashes to %s and the manifest says %s", strconv.Quote(mem.Entry.Path), got, mem.Entry.SHA256)
+			return verifyErr("the body of %s hashes to %s and the manifest says %s", QuoteName(mem.Entry.Path), got, mem.Entry.SHA256)
 		}
 	}
 }

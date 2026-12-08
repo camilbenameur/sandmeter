@@ -111,8 +111,19 @@ func (s *Set) Close() error {
 	return c()
 }
 
+// DefaultMaxStreamBytes is the size SaveExport allows a stream when the
+// spool is not given another: the bodies of an export are bounded by the
+// export budget of the service, the manifest by MaxManifestBytes, and the
+// archive adds a few blocks to each entry.
+const DefaultMaxStreamBytes int64 = 8 << 30
+
 // Spool is a client's directory of change sets.
 type Spool struct {
+	// MaxStreamBytes bounds the stream that SaveExport copies into the spool,
+	// before anything has been checked: a peer that sends more cannot fill
+	// the disk of the user. Zero means DefaultMaxStreamBytes.
+	MaxStreamBytes int64
+
 	path    string
 	geteuid func() int
 }
@@ -277,7 +288,8 @@ func (s *Spool) SaveImport(session ids.ID, canonical []byte) error {
 // SaveExport keeps one export of a session: the stream first, then the
 // record, so that a set exists only when both are there. Nothing in them is
 // checked here: that is Verify's work, and the spool is not a place where a
-// check could be skipped.
+// check could be skipped. The size is: a stream longer than the spool's
+// MaxStreamBytes is refused, and what was written of it is removed.
 func (s *Spool) SaveExport(session ids.ID, seq uint64, envelope []byte, stream io.Reader) error {
 	if seq == 0 {
 		return fmt.Errorf("%w: sequence numbers start at 1", ErrSpool)
@@ -295,9 +307,22 @@ func (s *Spool) SaveExport(session ids.ID, seq uint64, envelope []byte, stream i
 		return err
 	}
 	defer dir.Close()
+	limit := s.MaxStreamBytes
+	if limit <= 0 {
+		limit = DefaultMaxStreamBytes
+	}
 	if err := writeAtomic(dir, SpoolStreamFile(seq), func(w io.Writer) error {
-		_, err := io.Copy(w, stream)
-		return err
+		// Invariant: nothing the peer sends, checked or not, grows the spool
+		// past the limit: one byte more than the limit is read to tell a
+		// stream of exactly that size from a longer one.
+		n, err := io.Copy(w, io.LimitReader(stream, limit+1))
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrSpool, err)
+		}
+		if n > limit {
+			return fmt.Errorf("%w: the stream is larger than the %d bytes a change set may be: nothing was kept", ErrSpool, limit)
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -603,6 +628,16 @@ func SaveFile(dest string, importManifest, envelope []byte, stream io.Reader, si
 		if got != n {
 			return fmt.Errorf("%s has %d bytes, %d were announced", name, got, n)
 		}
+		// No silent truncation: a source longer than its announced size is
+		// refused, not cut and written as if it were whole.
+		var more [1]byte
+		k, err := io.ReadFull(r, more[:])
+		if k > 0 {
+			return fmt.Errorf("%s has more than the %d bytes that were announced", name, n)
+		}
+		if err != nil && err != io.EOF {
+			return fmt.Errorf("%s: %w", name, err)
+		}
 		return nil
 	}
 	if err := put(FileImportMember, int64(len(importManifest)), bytes.NewReader(importManifest)); err != nil {
@@ -667,19 +702,13 @@ func OpenFile(path string) (*Set, error) {
 		return nil, fmt.Errorf("open change set: %w", err)
 	}
 	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("open change set: %s is not a regular file", strconv.Quote(path))
+		return nil, fmt.Errorf("open change set: %s is not a regular file", QuoteName(path))
 	}
 	tr := tar.NewReader(f)
 	next := func(name string) (*tar.Header, error) {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			return nil, fmt.Errorf("open change set: %s has no member %s: it is not a change-set file", strconv.Quote(path), name)
-		}
+		hdr, err := nextFileMember(tr, name, fi.Size())
 		if err != nil {
-			return nil, fmt.Errorf("open change set: %s: %w", strconv.Quote(path), err)
-		}
-		if hdr.Name != name || hdr.Typeflag != tar.TypeReg {
-			return nil, fmt.Errorf("open change set: %s holds %s where the member %s must come: it is not a change-set file", strconv.Quote(path), strconv.Quote(hdr.Name), name)
+			return nil, fmt.Errorf("open change set: %s: %w", QuoteName(path), err)
 		}
 		return hdr, nil
 	}
@@ -703,30 +732,76 @@ func OpenFile(path string) (*Set, error) {
 	}
 	size := hdr.Size
 	if _, err := tr.Next(); err != io.EOF {
-		return nil, fmt.Errorf("open change set: %s holds more than its three members", strconv.Quote(path))
+		return nil, fmt.Errorf("open change set: %s holds more than its three members", QuoteName(path))
 	}
 	return &Set{
 		Source:      path,
 		importBytes: importBytes,
 		envelope:    envelope,
 		size:        size,
-		open:        func() (io.ReadCloser, error) { return openFileStream(path) },
+		open:        func() (io.ReadCloser, error) { return openFileStream(path, fi) },
 	}, nil
+}
+
+// nextFileMember reads the header of the next member of the one-file form and
+// checks it is the member called name.
+//
+// Invariant: a member is what it says it is and no more. Its size is the size
+// of the bytes the file holds for it: a header that announces more than the
+// file can hold, or that is a sparse member (the PAX and GNU forms that make
+// a few bytes read as many zeros), would make a check of the set read for as
+// long as the announced size, so both are refused. The only extended record
+// accepted is "size", which is how a member of 8 GiB or more is written, and
+// which the bound on the size above covers.
+func nextFileMember(tr *tar.Reader, name string, fileSize int64) (*tar.Header, error) {
+	hdr, err := tr.Next()
+	if err == io.EOF {
+		return nil, fmt.Errorf("it has no member %s: it is not a change-set file", name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if hdr.Name != name || hdr.Typeflag != tar.TypeReg {
+		return nil, fmt.Errorf("it holds %s where the member %s must come: it is not a change-set file", QuoteName(hdr.Name), name)
+	}
+	if hdr.Format == tar.FormatGNU {
+		return nil, fmt.Errorf("the member %s has a GNU header: it is not a change-set file", name)
+	}
+	for k := range hdr.PAXRecords {
+		if k != "size" {
+			return nil, fmt.Errorf("the member %s has an extended header record %s: it is not a change-set file", name, QuoteName(k))
+		}
+	}
+	// Three members cannot be smaller than their three header blocks.
+	if hdr.Size < 0 || hdr.Size > fileSize-3*512 {
+		return nil, fmt.Errorf("the member %s claims %d bytes and the file holds %d: it is not a change-set file", name, hdr.Size, fileSize)
+	}
+	return hdr, nil
 }
 
 // openFileStream opens the file and positions a reader at the first byte of
 // its third member.
-func openFileStream(path string) (io.ReadCloser, error) {
+//
+// Invariant: it is the file that was opened and checked, not another one with
+// the same name. A file replaced since (by a rename, for one) is a different
+// file, or has another size or time, and is refused; one changed in place is
+// caught by the hashes of the bodies, which are checked again as they are
+// read.
+func openFileStream(path string, opened fs.FileInfo) (io.ReadCloser, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
+	fi, err := f.Stat()
+	if err != nil || !os.SameFile(opened, fi) || fi.Size() != opened.Size() || !fi.ModTime().Equal(opened.ModTime()) {
+		f.Close()
+		return nil, fmt.Errorf("%s changed after it was opened", QuoteName(path))
+	}
 	tr := tar.NewReader(f)
 	for _, name := range []string{FileImportMember, FileRecordMember, FileStreamMember} {
-		hdr, err := tr.Next()
-		if err != nil || hdr.Name != name {
+		if _, err := nextFileMember(tr, name, fi.Size()); err != nil {
 			f.Close()
-			return nil, fmt.Errorf("%s changed after it was opened: the member %s is not where it was", strconv.Quote(path), name)
+			return nil, fmt.Errorf("%s changed after it was opened: %w", QuoteName(path), err)
 		}
 	}
 	return readCloser{Reader: tr, Closer: f}, nil

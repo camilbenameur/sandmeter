@@ -42,7 +42,6 @@ import (
 	"fmt"
 	"io"
 	"path"
-	"strconv"
 	"strings"
 )
 
@@ -140,11 +139,11 @@ func (w *Writer) Body(path string, size int64, r io.Reader) error {
 		return err
 	}
 	if w.next >= len(w.m.Entries) {
-		return w.fail(fmt.Errorf("change-set writer: a body for %s, and the manifest announces no more", strconv.Quote(path)))
+		return w.fail(fmt.Errorf("change-set writer: a body for %s, and the manifest announces no more", QuoteName(path)))
 	}
 	e := w.m.Entries[w.next]
 	if e.Path != path || e.Size != size {
-		return w.fail(fmt.Errorf("change-set writer: the next body is %s of %d bytes, not %s of %d bytes", strconv.Quote(e.Path), e.Size, strconv.Quote(path), size))
+		return w.fail(fmt.Errorf("change-set writer: the next body is %s of %d bytes, not %s of %d bytes", QuoteName(e.Path), e.Size, QuoteName(path), size))
 	}
 	h, _ := memberHeader(e)
 	if err := w.tw.WriteHeader(h); err != nil {
@@ -153,13 +152,13 @@ func (w *Writer) Body(path string, size int64, r io.Reader) error {
 	sum := sha256.New()
 	n, err := io.Copy(io.MultiWriter(w.tw, sum), io.LimitReader(r, size))
 	if err != nil {
-		return w.fail(fmt.Errorf("change-set writer: body of %s: %w", strconv.Quote(path), err))
+		return w.fail(fmt.Errorf("change-set writer: body of %s: %w", QuoteName(path), err))
 	}
 	if n != size {
-		return w.fail(fmt.Errorf("change-set writer: the body of %s has %d bytes, the manifest says %d", strconv.Quote(path), n, size))
+		return w.fail(fmt.Errorf("change-set writer: the body of %s has %d bytes, the manifest says %d", QuoteName(path), n, size))
 	}
 	if got := hex.EncodeToString(sum.Sum(nil)); got != e.SHA256 {
-		return w.fail(fmt.Errorf("change-set writer: the body of %s hashes to %s, the manifest says %s: the file changed after it was hashed", strconv.Quote(path), got, e.SHA256))
+		return w.fail(fmt.Errorf("change-set writer: the body of %s hashes to %s, the manifest says %s: the file changed after it was hashed", QuoteName(path), got, e.SHA256))
 	}
 	w.next++
 	return nil
@@ -175,7 +174,7 @@ func (w *Writer) End() error {
 		return err
 	}
 	if w.next < len(w.m.Entries) {
-		return w.fail(fmt.Errorf("change-set writer: no body was given for %s", strconv.Quote(w.m.Entries[w.next].Path)))
+		return w.fail(fmt.Errorf("change-set writer: no body was given for %s", QuoteName(w.m.Entries[w.next].Path)))
 	}
 	if err := w.tw.Close(); err != nil {
 		return w.fail(fmt.Errorf("change-set writer: %w", err))
@@ -259,7 +258,7 @@ func NewStreamReader(r io.Reader, wantSHA256 string) (*StreamReader, error) {
 		return nil, streamErr("the first line is missing: %v", err)
 	}
 	if string(magic) != StreamMagic {
-		return nil, streamErr("the first line is %s, not %s: this is not a change set of this release", strconv.Quote(string(magic)), strconv.Quote(StreamMagic))
+		return nil, streamErr("the first line is %s, not %s: this is not a change set of this release", QuoteName(string(magic)), QuoteName(StreamMagic))
 	}
 	var length [4]byte
 	if _, err := io.ReadFull(r, length[:]); err != nil {
@@ -328,13 +327,13 @@ func (s *StreamReader) Next() (Member, error) {
 		}
 		hdr, err := s.tr.Next()
 		if err == io.EOF {
-			return Member{}, streamErr("the archive ends before the member for %s", strconv.Quote(e.Path))
+			return Member{}, streamErr("the archive ends before the member for %s", QuoteName(e.Path))
 		}
 		if err != nil {
-			return Member{}, streamErr("member for %s: %v", strconv.Quote(e.Path), err)
+			return Member{}, streamErr("member for %s: %v", QuoteName(e.Path), err)
 		}
 		if err := checkHeader(hdr, want); err != nil {
-			return Member{}, streamErr("member for %s: %v", strconv.Quote(e.Path), err)
+			return Member{}, streamErr("member for %s: %v", QuoteName(e.Path), err)
 		}
 		m := Member{Index: i, Entry: e}
 		if e.HasBody() {
@@ -347,7 +346,7 @@ func (s *StreamReader) Next() (Member, error) {
 		if err != nil {
 			return Member{}, streamErr("after the last member: %v", err)
 		}
-		return Member{}, streamErr("a member the manifest does not announce: %s", strconv.Quote(hdr.Name))
+		return Member{}, streamErr("a member the manifest does not announce: %s", QuoteName(hdr.Name))
 	}
 	if err := s.checkTail(); err != nil {
 		return Member{}, err
@@ -383,17 +382,21 @@ func checkHeader(got, want *tar.Header) error {
 	case got.Typeflag != want.Typeflag:
 		return fmt.Errorf("the member has type %q, the manifest calls for %q", got.Typeflag, want.Typeflag)
 	case got.Name != want.Name:
-		return fmt.Errorf("the member is named %s, the manifest calls for %s", strconv.Quote(got.Name), strconv.Quote(want.Name))
+		return fmt.Errorf("the member is named %s, the manifest calls for %s", QuoteName(got.Name), QuoteName(want.Name))
 	case got.Linkname != want.Linkname:
-		return fmt.Errorf("the link target is %s, the manifest says %s", strconv.Quote(got.Linkname), strconv.Quote(want.Linkname))
+		return fmt.Errorf("the link target is %s, the manifest says %s", QuoteName(got.Linkname), QuoteName(want.Linkname))
 	case got.Size != want.Size:
 		return fmt.Errorf("the member holds %d bytes, the manifest says %d", got.Size, want.Size)
 	}
 	for k := range got.PAXRecords {
 		// Sparse files, and anything else an extended header can carry, change
-		// what a member means. Only the two that carry a long name are read.
-		if k != "path" && k != "linkpath" {
-			return fmt.Errorf("an extended header record %s", strconv.Quote(k))
+		// what a member means. Only the records that carry what the manifest
+		// already states are read: a long name, a long link target, and the
+		// size of a body of 8 GiB or more, which a header of the plain format
+		// cannot hold (the size is compared with the manifest above, so the
+		// record cannot say anything the manifest does not).
+		if k != "path" && k != "linkpath" && k != "size" {
+			return fmt.Errorf("an extended header record %s", QuoteName(k))
 		}
 	}
 	return nil
