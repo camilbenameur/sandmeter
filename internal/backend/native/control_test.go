@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 
@@ -79,6 +80,9 @@ func TestReadFrameRefusals(t *testing.T) {
 		{"unknown field", frame(uint32(len(`{"type":"go","x":1}`)), `{"type":"go","x":1}`), maxFrame, errBadFrame},
 		{"unknown field in a payload", frame(uint32(len(`{"type":"armed","armed":{"y":1}}`)), `{"type":"armed","armed":{"y":1}}`), maxFrame, errBadFrame},
 		{"two values", frame(uint32(len(good+good)), good+good), maxFrame, errBadFrame},
+		{"a closing brace after the value", frame(uint32(len(good+"}")), good+"}"), maxFrame, errBadFrame},
+		{"a closing bracket after the value", frame(uint32(len(good+"]")), good+"]"), maxFrame, errBadFrame},
+		{"garbage after the value", frame(uint32(len(good+" x")), good+" x"), maxFrame, errBadFrame},
 		{"unknown type", frame(uint32(len(`{"type":"hi"}`)), `{"type":"hi"}`), maxFrame, errBadFrame},
 		{"payload of another type", frame(uint32(len(`{"type":"go","child":{"kind":"exited"}}`)), `{"type":"go","child":{"kind":"exited"}}`), maxFrame, errBadFrame},
 		{"missing payload", frame(uint32(len(`{"type":"ready"}`)), `{"type":"ready"}`), maxFrame, errBadFrame},
@@ -92,6 +96,110 @@ func TestReadFrameRefusals(t *testing.T) {
 				t.Errorf("error %v, want one wrapping %v", err, tc.want)
 			}
 		})
+	}
+}
+
+// A frame of exactly the limit is read and one byte more is not: the limit is
+// on the body, and the comparison is not off by one in either direction.
+func TestAFrameOfExactlyTheLimit(t *testing.T) {
+	const head, tail = `{"type":"fail","fail":{"stage":"s","text":"`, `"}}`
+	for _, limit := range []int{maxFrame, 300} {
+		pad := limit - len(head) - len(tail)
+		body := head + strings.Repeat("a", pad) + tail
+		if len(body) != limit {
+			t.Fatalf("the body holds %d bytes, want %d", len(body), limit)
+		}
+		m, err := readFrame(bytes.NewReader(frame(uint32(len(body)), body)), limit)
+		if err != nil || m.Fail == nil || len(m.Fail.Text) != pad {
+			t.Errorf("limit %d: a frame of exactly the limit: %v", limit, err)
+		}
+		over := head + strings.Repeat("a", pad+1) + tail
+		if _, err := readFrame(bytes.NewReader(frame(uint32(len(over)), over)), limit); !errors.Is(err, errFrameTooLarge) {
+			t.Errorf("limit %d: a frame of one byte more: %v, want errFrameTooLarge", limit, err)
+		}
+		// The writer applies the same limit as the reader.
+		if _, err := encodeFrame(&message{Type: msgFail, Fail: &failInfo{Stage: "s", Text: strings.Repeat("a", pad)}}, limit); err != nil {
+			t.Errorf("limit %d: a body of exactly the limit was refused: %v", limit, err)
+		}
+		if _, err := encodeFrame(&message{Type: msgFail, Fail: &failInfo{Stage: "s", Text: strings.Repeat("a", pad+1)}}, limit); !errors.Is(err, errFrameTooLarge) {
+			t.Errorf("limit %d: a body of one byte more was written: %v", limit, err)
+		}
+	}
+}
+
+func TestClipText(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		n    int
+		want string
+	}{
+		{"fits", "short", 10, "short"},
+		{"exactly", "0123456789", 10, "0123456789"},
+		{"cut", "0123456789abc", 10, "0123456..."},
+		{"not in the middle of a character", "ab" + strings.Repeat("é", 10), 8, "abé..."},
+	} {
+		got := clipText(tc.in, tc.n)
+		if got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+		if !utf8.ValidString(got) {
+			t.Errorf("%s: %q is not valid UTF-8", tc.name, got)
+		}
+		if len(got) > tc.n {
+			t.Errorf("%s: %d bytes, more than %d", tc.name, len(got), tc.n)
+		}
+	}
+	if got := clipText("\xff\xfe"+strings.Repeat("x", 100), 20); !utf8.ValidString(got) || len(got) > 20 {
+		t.Errorf("invalid input: %q", got)
+	}
+}
+
+// A report whose text is larger than the frame limit is cut and sent, not
+// dropped: the text embeds the program name and the directory, which the
+// command's author chooses.
+func TestAReportWithAHugeTextIsCutAndSent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{"plain", strings.Repeat("p", 1<<20)},
+		{"every byte six when encoded", strings.Repeat("<", 1<<14)},
+		{"multibyte", strings.Repeat("é", 1<<14)},
+		{"control characters", strings.Repeat("\x01", 1<<14)},
+		{"invalid", strings.Repeat("\xff", 1<<14)},
+	} {
+		for _, m := range []*message{
+			{Type: msgExecError, ExecError: &execErrorInfo{Stage: "lookup", Errno: 2, Text: tc.text}},
+			{Type: msgFail, Fail: &failInfo{Stage: "root", Text: tc.text}},
+		} {
+			var buf bytes.Buffer
+			if err := writeReport(&buf, m, maxFrame); err != nil {
+				t.Errorf("%s %s: %v", tc.name, m.Type, err)
+				continue
+			}
+			got, err := readFrame(&buf, maxFrame)
+			if err != nil {
+				t.Errorf("%s %s: the frame cannot be read: %v", tc.name, m.Type, err)
+				continue
+			}
+			text := *got.reportText()
+			if len(text) == 0 || len(text) > maxText || !utf8.ValidString(text) || !strings.HasSuffix(text, "...") {
+				t.Errorf("%s %s: the text read is %d bytes (valid %v)", tc.name, m.Type, len(text), utf8.ValidString(text))
+			}
+		}
+	}
+	// A short text is not touched, and a message without text is written as
+	// it is.
+	var buf bytes.Buffer
+	if err := writeReport(&buf, &message{Type: msgExecError, ExecError: &execErrorInfo{Stage: "exec", Errno: 13, Text: "x: permission denied"}}, maxFrame); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := readFrame(&buf, maxFrame); got == nil || got.ExecError.Text != "x: permission denied" {
+		t.Errorf("a short text changed: %+v", got)
+	}
+	if err := writeReport(io.Discard, &message{Type: msgGo}, maxFrame); err != nil {
+		t.Errorf("a message without text: %v", err)
 	}
 }
 

@@ -5,6 +5,7 @@ package native
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"runtime"
@@ -87,7 +88,7 @@ type control struct {
 func (c *control) send(m *message) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return writeFrame(c.f, m, maxFrame)
+	return writeReport(c.f, m, maxFrame)
 }
 
 // runInit is the whole life of the first stage; its result is the exit status.
@@ -373,10 +374,12 @@ func (s *stage2) supervise(ctl *control, cfg *bootConfig) int {
 					return exitInitFailed
 				}
 				goSent = true
-				// Closing the pipe is the order: the second stage reads end of
-				// file. The init's clock runs a second longer than the
+				// The byte is the order; a pipe that closes without it is an
+				// abort. The init's clock runs a second longer than the
 				// supervisor's, which always wins unless it is stuck.
-				s.goW.Close()
+				if err := s.release(); err != nil {
+					return exitInitFailed
+				}
 				if cfg.WallMS > 0 {
 					wallC = time.After(time.Duration(cfg.WallMS)*time.Millisecond + time.Second)
 				}
@@ -403,6 +406,21 @@ func (s *stage2) supervise(ctl *control, cfg *bootConfig) int {
 			return s.finish(ctl, ws, goSent, allGone)
 		}
 	}
+}
+
+// release gives the second stage the order to run: the byte, then the end of
+// the pipe.
+func (s *stage2) release() error {
+	defer s.goW.Close()
+	return writeGo(s.goW)
+}
+
+// writeGo writes the order to run.
+func writeGo(w io.Writer) error {
+	if _, err := w.Write([]byte{goByte}); err != nil {
+		return fmt.Errorf("give the order to run: %w", err)
+	}
+	return nil
 }
 
 // relay forwards what the second stage writes on its status pipe to the

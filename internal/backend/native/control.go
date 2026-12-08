@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/camilbenameur/sandmeter/internal/sandbox"
 )
@@ -183,6 +185,60 @@ func writeFrame(w io.Writer, m *message, limit int) error {
 	return nil
 }
 
+// maxText bounds the free text of a report. The texts embed what the
+// command's author chose (the program name, the directory), and a frame over
+// the limit is refused by writeFrame and lost: so a text is cut before it is
+// framed.
+const maxText = 1 << 10
+
+// clipText returns s cut to at most n bytes, at the end of a character, with
+// an ellipsis that says it was cut. A string that fits is returned unchanged.
+func clipText(s string, n int) string {
+	const mark = "..."
+	if len(s) <= n {
+		return s
+	}
+	if n <= len(mark) {
+		n = len(mark) + 1
+	}
+	cut := n - len(mark)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.ToValidUTF8(s[:cut], "?") + mark
+}
+
+// reportText returns the free text of a report, or nil for a message that
+// has none.
+func (m *message) reportText() *string {
+	switch {
+	case m.ExecError != nil:
+		return &m.ExecError.Text
+	case m.Fail != nil:
+		return &m.Fail.Text
+	}
+	return nil
+}
+
+// writeReport writes a report of the init or of the second stage. Its text is
+// cut to maxText first and, when the frame is still over the limit because
+// the JSON encoding of the text is longer than the text (every "<", ">" and
+// "&" is six bytes), cut again by half until it fits: a report is never lost
+// to the size of what it says.
+func writeReport(w io.Writer, m *message, limit int) error {
+	text := m.reportText()
+	if text != nil {
+		*text = clipText(*text, maxText)
+	}
+	for {
+		err := writeFrame(w, m, limit)
+		if text == nil || !errors.Is(err, errFrameTooLarge) || len(*text) <= 16 {
+			return err
+		}
+		*text = clipText(*text, len(*text)/2)
+	}
+}
+
 // writeAsync writes an encoded frame from a goroutine of its own and returns
 // the channel that carries the result. A socket holds a couple of hundred
 // kilobytes and a configuration may be several megabytes: a writer that waits
@@ -226,8 +282,12 @@ func readFrame(r io.Reader, limit int) (*message, error) {
 	if err := dec.Decode(&m); err != nil {
 		return nil, fmt.Errorf("%w: %v", errBadFrame, err)
 	}
-	if dec.More() {
-		return nil, fmt.Errorf("%w: more than one value", errBadFrame)
+	// Anything after the value is refused, a closing bracket included:
+	// More reports false for those, so the rest of the body is decoded and
+	// must be nothing.
+	var rest json.RawMessage
+	if err := dec.Decode(&rest); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: more than one value, or data after the value", errBadFrame)
 	}
 	if err := m.validate(); err != nil {
 		return nil, fmt.Errorf("%w: %v", errBadFrame, err)

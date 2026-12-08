@@ -24,10 +24,25 @@ const (
 	// exec: the init reads end of file when the command's program replaced
 	// this one, or when this one ended.
 	stage2Status = 4
-	// stage2Go is the order to run: end of file on it, with nothing written,
-	// is the order. It is close-on-exec too.
+	// stage2Go carries the order to run: one byte, goByte, written by the
+	// first stage. End of file without it means the first stage is gone and
+	// is never the order. It is close-on-exec too.
 	stage2Go = 5
 )
+
+// goByte is the order to run. It is an explicit byte and not the closing of
+// the pipe: a first stage that died between the arming and the order (a
+// crash, a thread it could not create under the task limit) closes the pipe
+// as well, and its death must not be taken for a permission.
+const goByte = 'G'
+
+// awaitGo reads the order to run. It is true only for the byte the first
+// stage writes; end of file, an error or any other byte is an abort.
+func awaitGo(r io.Reader) bool {
+	var b [1]byte
+	n, err := io.ReadFull(r, b[:])
+	return err == nil && n == 1 && b[0] == goByte
+}
 
 // ExecMain is the hidden entry point entry.Exec: the second stage, started
 // by the first inside the finished sandbox. It drops the capabilities the
@@ -52,9 +67,12 @@ func ExecMain() {
 }
 
 func runStage2(cfgFile, status, goPipe *os.File) int {
-	say := func(m *message) { _ = writeFrame(status, m, maxFrame) }
+	// A report that cannot be written is fatal: the second stage ends with
+	// the status of a failed init, and the supervisor, which was told
+	// nothing, does not take the end for the command's.
+	say := func(m *message) error { return writeReport(status, m, maxFrame) }
 	setupFail := func(stage string, err error) int {
-		say(&message{Type: msgFail, Fail: &failInfo{Stage: stage, Text: err.Error()}})
+		_ = say(&message{Type: msgFail, Fail: &failInfo{Stage: stage, Text: err.Error()}})
 		return exitInitFailed
 	}
 	m, err := readFrame(cfgFile, maxConfigFrame)
@@ -106,13 +124,12 @@ func runStage2(cfgFile, status, goPipe *os.File) int {
 		}
 		digest = prog.Digest()
 	}
-	say(&message{Type: msgArmed, Armed: &armedInfo{SeccompSHA256: digest}})
+	if err := say(&message{Type: msgArmed, Armed: &armedInfo{SeccompSHA256: digest}}); err != nil {
+		return exitInitFailed
+	}
 
-	// Wait for the order. End of file with nothing written is the order; a
-	// byte, or an error, is not.
-	var b [1]byte
-	n, err := goPipe.Read(b[:])
-	if n != 0 || !errors.Is(err, io.EOF) {
+	// Wait for the order: the byte, and nothing else.
+	if !awaitGo(goPipe) {
 		return exitInitFailed
 	}
 
@@ -126,8 +143,13 @@ func runStage2(cfgFile, status, goPipe *os.File) int {
 // error.
 func execFailed(status *os.File, stage string, err error, text string) int {
 	errno := errnoOf(err)
-	_ = writeFrame(status, &message{Type: msgExecError, ExecError: &execErrorInfo{Stage: stage, Errno: errno, Text: text}}, maxFrame)
 	fmt.Fprintf(os.Stderr, "%s\n", text)
+	// The text is cut for the report and not for the line above. A report
+	// that cannot be written leaves the supervisor believing the command
+	// ran: the end is then the init's failure, not a 126 or a 127.
+	if werr := writeReport(status, &message{Type: msgExecError, ExecError: &execErrorInfo{Stage: stage, Errno: errno, Text: text}}, maxFrame); werr != nil {
+		return exitInitFailed
+	}
 	return execStatus(errno)
 }
 
