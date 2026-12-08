@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -206,8 +205,6 @@ func touchPast(t testing.TB, p string) {
 		t.Fatal(err)
 	}
 }
-
-func discard() io.Writer { return io.Discard }
 
 // statOf returns the raw stat of a path without following links.
 func statOf(t testing.TB, p string) syscall.Stat_t {

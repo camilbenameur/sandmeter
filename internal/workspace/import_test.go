@@ -25,7 +25,6 @@ type te struct {
 	link     string
 	mode     int64
 	uid, gid int
-	size     int64 // when set, overrides len(body) in the header
 	xattr    map[string]string
 }
 
