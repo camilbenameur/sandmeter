@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/camilbenameur/sandmeter/internal/state"
 )
 
 func floorWith(free, files, ffree uint64) *spaceFloor {
@@ -33,10 +31,10 @@ func TestSpaceFloorCheck(t *testing.T) {
 	if err := floorWith(1<<30, 1e6, 1000).Check(); err != nil {
 		t.Errorf("exactly at the floor: %v", err)
 	}
-	if err := floorWith(1<<29, 1e6, 5000).Check(); !errors.Is(err, state.ErrBelowFloor) || !strings.Contains(err.Error(), "bytes free") {
+	if err := floorWith(1<<29, 1e6, 5000).Check(); !errors.Is(err, errBelowFloor) || !strings.Contains(err.Error(), "bytes free") {
 		t.Errorf("under in bytes: %v", err)
 	}
-	if err := floorWith(2<<30, 1e6, 10).Check(); !errors.Is(err, state.ErrBelowFloor) || !strings.Contains(err.Error(), "inodes free") {
+	if err := floorWith(2<<30, 1e6, 10).Check(); !errors.Is(err, errBelowFloor) || !strings.Contains(err.Error(), "inodes free") {
 		t.Errorf("under in inodes: %v", err)
 	}
 	if err := floorWith(2<<30, 0, 0).Check(); err != nil {
@@ -44,7 +42,7 @@ func TestSpaceFloorCheck(t *testing.T) {
 	}
 	f := floorWith(2<<30, 1e6, 5000)
 	f.statfs = func(string, *unix.Statfs_t) error { return unix.EIO }
-	if err := f.Check(); err == nil || errors.Is(err, state.ErrBelowFloor) {
+	if err := f.Check(); err == nil || errors.Is(err, errBelowFloor) {
 		t.Errorf("a filesystem that cannot be read: %v", err)
 	}
 	calls := 0
@@ -88,7 +86,7 @@ func TestSpaceFloorWatchReportsTheCrossingOnce(t *testing.T) {
 	free.Store(1 << 20)
 	select {
 	case err := <-crossed:
-		if !errors.Is(err, state.ErrBelowFloor) {
+		if !errors.Is(err, errBelowFloor) {
 			t.Errorf("%v", err)
 		}
 	case <-time.After(5 * time.Second):

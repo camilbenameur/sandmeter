@@ -4,6 +4,7 @@ package gvisor
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,10 +12,10 @@ import (
 	"time"
 
 	"github.com/camilbenameur/sandmeter/internal/cgroup"
+	"github.com/camilbenameur/sandmeter/internal/fsx"
 	"github.com/camilbenameur/sandmeter/internal/ids"
 	"github.com/camilbenameur/sandmeter/internal/layers"
 	"github.com/camilbenameur/sandmeter/internal/sandbox"
-	"github.com/camilbenameur/sandmeter/internal/state"
 )
 
 // The host as the backend sees it: each thing it asks of the kernel, of the
@@ -99,7 +100,7 @@ func hostSystem() system {
 	return system{
 		fs:               osFS{},
 		run:              runHelper,
-		inPrivateMountNS: state.InPrivateMountNS,
+		inPrivateMountNS: privateMountNS,
 		openParent: func(path string) (cgParent, error) {
 			p, err := cgroup.OpenParent(path)
 			if err != nil {
@@ -121,6 +122,19 @@ func hostSystem() system {
 		killInterval:  500 * time.Millisecond,
 		floorInterval: time.Second,
 	}
+}
+
+// privateMountNS says whether this process is in a mount namespace of its
+// own. When that cannot be found out, which is the case of a process that is
+// not root, the answer is no: code that is about to mount treats "cannot
+// tell" as "no".
+func privateMountNS() bool {
+	private, err := fsx.InPrivateMountNS()
+	if err != nil {
+		slog.Debug("gvisor: the mount namespace of this process cannot be compared with the host's", "err", err)
+		return false
+	}
+	return private
 }
 
 type realParent struct{ *cgroup.Parent }

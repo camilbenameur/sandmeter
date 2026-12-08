@@ -10,9 +10,12 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/camilbenameur/sandmeter/internal/state"
 )
+
+// errBelowFloor is wrapped by the error of a check that finds the filesystem
+// under the floor. The package does not import the state registry: the
+// program that still carries the first backend must not link it.
+var errBelowFloor = errors.New("the state filesystem is under its free-space floor")
 
 // spaceFloor is the free-space guard of the filesystem that holds a session:
 // an amount of bytes and a number of inodes that must stay free on it. It is
@@ -38,7 +41,7 @@ func newSpaceFloor(dir string, minBytes, minInodes int64) (floorGuard, error) {
 }
 
 // Check returns nil when the filesystem is at or above the floor, and
-// otherwise an error that wraps state.ErrBelowFloor. Free space is measured
+// otherwise an error that wraps errBelowFloor. Free space is measured
 // with Bavail, what a process without the privilege to use the reserved
 // blocks sees; a filesystem that cannot be read is an error: a guard that
 // cannot tell does not say "fine". A filesystem that reports no inode total
@@ -64,11 +67,11 @@ func (f *spaceFloor) Check() error {
 	}
 	if free < uint64(f.minBytes) {
 		return fmt.Errorf("%w: the filesystem of %s holds %d bytes free and the floor is %d bytes. Free space on it, or run \"sandmeterd gc\" to remove what ended sessions left",
-			state.ErrBelowFloor, strconv.Quote(f.dir), free, f.minBytes)
+			errBelowFloor, strconv.Quote(f.dir), free, f.minBytes)
 	}
 	if st.Files != 0 && st.Ffree < uint64(f.minInodes) {
 		return fmt.Errorf("%w: the filesystem of %s has %d inodes free of %d and the floor is %d. Remove files on it, or run \"sandmeterd gc\" to remove what ended sessions left",
-			state.ErrBelowFloor, strconv.Quote(f.dir), st.Ffree, st.Files, f.minInodes)
+			errBelowFloor, strconv.Quote(f.dir), st.Ffree, st.Files, f.minInodes)
 	}
 	return nil
 }
