@@ -22,10 +22,36 @@ import (
 
 // runscFailure is the exit status runsc ends with when it fails itself. A
 // command may end with it too (git does, for every fatal error), so the
-// status never decides by itself: only the log that runsc writes for its
-// failures does. Each failure that runsc reports goes through its error
-// function, which writes one line to that log before the process ends.
+// status never decides by itself: only what runsc writes about its own end
+// does. Two witnesses are read.
+//
+// The error log (--log): each failure that runsc reports once its
+// configuration is read goes through its error function, which writes one
+// line to that log before the process ends. A line there is a failure.
+//
+// The debug log (--debug-log): runsc writes "Exiting with status" there on
+// the one path that ends with the status of the sandbox, and on no other. A
+// failure while the flags are read, a log file that cannot be opened and a
+// panic leave the error log clean and end with 128 or 2 as well, so a clean
+// error log is not proof that the status is the command's: the line in the
+// debug log is.
 const runscFailure = 128
+
+// The logs are read within bounds: runsc's children, the Sentry and the
+// gofer, hold the error log open, and what they write is not trusted to be
+// small.
+const (
+	// maxLogBytes is how much of the error log is read.
+	maxLogBytes = 64 << 10
+	// maxLogLines is how many error lines a result carries.
+	maxLogLines = 8
+	// witnessTail is how much of the end of the debug log is searched for
+	// the line that ends a run.
+	witnessTail = 64 << 10
+	// witnessLine is what runsc writes when the status it ends with is the
+	// sandbox's.
+	witnessLine = "Exiting with status:"
+)
 
 // waitOutcome is how the process "runsc run" ended.
 type waitOutcome struct {
@@ -66,6 +92,12 @@ type endFacts struct {
 	Wait  waitOutcome
 	// Log holds the messages of the error lines runsc wrote in its log.
 	Log []string
+	// Witness says that the debug log of runsc holds the line that it
+	// writes when it ends with the status of the sandbox.
+	Witness bool
+	// Stderr is the end of runsc's error output, which is also the
+	// command's: it may hold what the workload wrote.
+	Stderr string
 	// OOMKills is the count of the leaf's memory.events, nil when unknown.
 	OOMKills *int64
 }
@@ -90,9 +122,11 @@ type verdict struct {
 //     exit status of such a run is never the command's.
 //  4. A failure to wait: a set-up failure.
 //  5. A signal that nobody here sent ended runsc: killed, "supervisor-lost".
-//  6. Otherwise the command exited with the status, 128 included: runsc
-//     reports each of its own failures in its log (case 3), so a status of
-//     128 with a clean log is the command's.
+//  6. runsc ended by itself without the line of its debug log that says the
+//     status is the sandbox's: a set-up failure, whatever the status (128
+//     and 2 included) and the error log hold. A failure of runsc before it
+//     can log, or a panic, ends this way.
+//  7. Otherwise the command exited with the status, 128 included.
 //
 // A program that dies of a signal inside gVisor ends with 128 plus the signal
 // number and is exited with that code: the host does not see it die.
@@ -107,28 +141,52 @@ func classify(f endFacts) verdict {
 		}
 		return v
 	case len(f.Log) > 0:
-		return verdict{Status: sandbox.StatusSetupFailed, Error: "runsc failed: " + strings.Join(f.Log, "; ")}
+		return verdict{Status: sandbox.StatusSetupFailed, Error: text("runsc failed: " + strings.Join(f.Log, "; "))}
 	case f.Wait.Err != nil:
-		return verdict{Status: sandbox.StatusSetupFailed, Error: "wait for runsc: " + f.Wait.Err.Error()}
+		return verdict{Status: sandbox.StatusSetupFailed, Error: text("wait for runsc: " + f.Wait.Err.Error())}
 	case f.Wait.Signaled:
 		return verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillSupervisorLost, Signal: f.Wait.Signal}
+	case !f.Witness:
+		msg := fmt.Sprintf("runsc ended with the status %d and did not report that the sandbox ended, so the status is not the command's", f.Wait.Exit)
+		if f.Stderr != "" {
+			// This is the shared output of runsc and of the workload; it is
+			// kept apart from runsc's own lines and bounded.
+			msg += "; the end of its output: " + strconv.Quote(f.Stderr)
+		}
+		return verdict{Status: sandbox.StatusSetupFailed, Error: text(msg)}
 	}
 	return verdict{Status: sandbox.StatusExited, ExitCode: f.Wait.Exit}
 }
 
 // readLog returns the messages of the error lines in the JSON log runsc
-// wrote. A line that is not JSON, or has no message, is kept whole: a failure
-// that the log shows is never dropped for its form.
+// wrote, at most maxLogLines of them, read from the first maxLogBytes of the
+// file; a note says when anything was dropped. A line that is not JSON, or
+// has no message, is kept whole: a failure that the log shows is never
+// dropped for its form.
 func readLog(path string) ([]string, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxLogBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	cut := len(data) > maxLogBytes
+	if cut {
+		data = data[:maxLogBytes]
+	}
 	var out []string
+	dropped := cut
 	for _, line := range bytes.Split(data, []byte("\n")) {
 		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
 			continue
+		}
+		if len(out) == maxLogLines {
+			dropped = true
+			break
 		}
 		var e struct {
 			Msg   string `json:"msg"`
@@ -145,7 +203,35 @@ func readLog(path string) ([]string, error) {
 			out = append(out, text(msg))
 		}
 	}
+	if dropped && len(out) > 0 {
+		out = append(out, fmt.Sprintf("(more of the log was dropped: only the first %d lines of %d KiB are kept)", maxLogLines, maxLogBytes>>10))
+	}
 	return out, nil
+}
+
+// readWitness says whether the debug log of runsc holds the line that it
+// writes when it ends with the status of the sandbox. Only the end of the
+// file is read: the line is the last that the process writes.
+func readWitness(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if off := info.Size() - witnessTail; off > 0 {
+		if _, err := f.Seek(off, io.SeekStart); err != nil {
+			return false, err
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(f, witnessTail))
+	if err != nil {
+		return false, err
+	}
+	return bytes.Contains(data, []byte(witnessLine)), nil
 }
 
 // text makes s fit a Result: valid UTF-8 and bounded.

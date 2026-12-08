@@ -73,16 +73,18 @@ func (s *session) Exec(ctx context.Context, argv []string, opts sandbox.ExecOpti
 	// From here on the command is under way: whatever happens is a Result.
 
 	stopWatch := context.AfterFunc(ctx, func() { kill(sandbox.KillCancelled) })
-	var timer *time.Timer
-	if limited {
-		timer = time.AfterFunc(time.Duration(wall), func() { kill(sandbox.KillWallTimeout) })
-	}
-	res := s.run(ctx, runCtx, kill, argv, opts)
+	res := s.run(ctx, runCtx, kill, argv, opts, wallLimit{limited: limited, d: time.Duration(wall)})
 	stopWatch()
-	if timer != nil {
-		timer.Stop()
-	}
 	return res, nil
+}
+
+// wallLimit is the longest one command may run, when there is one. It counts
+// from the moment runsc is started: the time the sandbox takes to set up (the
+// group, the mount, the bundle) is not the command's, and is bounded by the
+// context and by Stop.
+type wallLimit struct {
+	limited bool
+	d       time.Duration
 }
 
 // globalFlags are the flags every call to runsc of the session carries. The
@@ -111,13 +113,15 @@ func (s *session) helper(ctx context.Context, args ...string) ([]byte, error) {
 
 // run is the life of one command: the set-up, the run, the teardown. It
 // always returns a Result.
-func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason), argv []string, opts sandbox.ExecOptions) (res sandbox.Result) {
+func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason), argv []string, opts sandbox.ExecOptions, wall wallLimit) (res sandbox.Result) {
 	sys := s.b.sys
+	// The enforcement block names only what was installed: the syscall
+	// profile is set once runsc has been started with it, and a command
+	// that never got that far has none.
 	res = sandbox.Result{
-		Started:     time.Now(),
-		Counters:    sandbox.Counters{Scope: sandbox.ScopeRuntimeAndWorkload},
-		Enforcement: sandbox.Enforcement{SyscallProfile: s.spec.SyscallProfile},
-		Storage:     sandbox.StorageFacts{Upper: s.spec.Storage},
+		Started:  time.Now(),
+		Counters: sandbox.Counters{Scope: sandbox.ScopeRuntimeAndWorkload},
+		Storage:  sandbox.StorageFacts{Upper: s.spec.Storage},
 	}
 	if s.spec.Storage == sandbox.StorageTmpfs {
 		if v, limited := s.spec.Limits.DiskBytes.Get(); limited {
@@ -138,6 +142,7 @@ func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason)
 		killing  bool // the sandbox ended the command: the kill loop ran
 		wait     waitOutcome
 		runtimeP func() []sandbox.RuntimeProcess
+		timer    *time.Timer
 		tail     = iox.NewHeadTail(0, outputTail)
 	)
 	cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
@@ -161,6 +166,9 @@ func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason)
 	// Teardown: everything that was built is taken down, in the order the
 	// layers need, and then the result is finished from what was measured.
 	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
 		leafBusy := false
 		if started {
 			if _, err := s.helper(cctx, "delete", "--force", cid); err != nil {
@@ -192,12 +200,15 @@ func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason)
 			} else if !errors.Is(err, os.ErrNotExist) {
 				note("read runsc's log", err)
 			}
-			v := classify(facts)
-			if v.Status == sandbox.StatusSetupFailed {
-				if k := tail.Kept(); k.Total > 0 {
-					v.Error = text(v.Error + "; the end of its error output: " + strconv.Quote(string(k.Head)+string(k.Tail)))
-				}
+			if ok, err := readWitness(filepath.Join(bundle, "debug.log")); err == nil {
+				facts.Witness = ok
+			} else if !errors.Is(err, os.ErrNotExist) {
+				note("read runsc's debug log", err)
 			}
+			if k := tail.Kept(); k.Total > 0 {
+				facts.Stderr = string(k.Head) + string(k.Tail)
+			}
+			v := classify(facts)
 			res.Status, res.ExitCode, res.Signal, res.KillReason, res.Error = v.Status, v.ExitCode, v.Signal, v.Reason, v.Error
 		}
 		if runtimeP != nil {
@@ -298,16 +309,28 @@ func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason)
 	if err != nil {
 		return setupFailed("write the bundle: %v", err)
 	}
-	mode := os.FileMode(0o600)
-	if s.mapping.Used {
-		mode = 0o644
-	}
-	if err := os.WriteFile(filepath.Join(bundle, "config.json"), cfg, mode); err != nil {
+	// The configuration holds the whole command line and environment, which
+	// may carry values the client passed on. Only root reads it, mapping or
+	// not: runsc's own process, which is root's, reads the file and hands the
+	// Sentry and the gofer the open file, so they never open it by path, and
+	// the shifted id that every sandbox shares must not be able to read the
+	// file of another session.
+	if err := os.WriteFile(filepath.Join(bundle, "config.json"), cfg, 0o600); err != nil {
 		return setupFailed("write the bundle: %v", err)
+	}
+	// The logs are made here, for root alone: runsc opens them for appending
+	// and leaves the mode of a file that exists.
+	logPath, debugPath := filepath.Join(bundle, "runsc.log"), filepath.Join(bundle, "debug.log")
+	for _, p := range []string{logPath, debugPath} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			return setupFailed("write the bundle: %v", err)
+		}
 	}
 
 	cid = "sm-" + s.spec.ID.String() + "-" + strconv.Itoa(seq)
-	args := append(s.globalFlags(), "--log="+filepath.Join(bundle, "runsc.log"), "run", "--bundle="+bundle, cid)
+	// --debug-command=run keeps the debug log to the one process whose end
+	// is read: the Sentry and the gofer write none.
+	args := append(s.globalFlags(), "--log="+logPath, "--debug-log="+debugPath, "--debug-command=run", "run", "--bundle="+bundle, cid)
 	cmd := exec.Command(s.b.cfg.Runsc, args...)
 	cmd.Env = helperEnv
 	cmd.Dir = bundle
@@ -334,6 +357,11 @@ func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason)
 	}()
 	defer func() { stopGuard(); guard.Wait() }()
 
+	// The wall limit runs from here, and a Stop or a cancellation that comes
+	// first has already ended the context.
+	if wall.limited {
+		timer = time.AfterFunc(wall.d, func() { kill(sandbox.KillWallTimeout) })
+	}
 	t0 := time.Now()
 	err = cmd.Start()
 	if leafFile != nil {
@@ -343,6 +371,7 @@ func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason)
 		return setupFailed("start runsc: %v", err)
 	}
 	started = true
+	res.Enforcement.SyscallProfile = s.spec.SyscallProfile
 	waited := make(chan struct{})
 	go func() {
 		werr := cmd.Wait()
@@ -352,15 +381,30 @@ func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason)
 	obs := s.observe(leaf, waited)
 	runtimeP = obs.result
 
-	select {
-	case <-waited:
-	case <-runCtx.Done():
-		killing = true
-		s.killLoop(cid, leaf, cmd.Process, waited)
-	}
+	killing = awaitEnd(runCtx, waited, func() { s.killLoop(cid, leaf, cmd.Process, waited) })
 	res.Duration = time.Since(t0)
 	obs.stop()
 	return res
+}
+
+// awaitEnd waits for runsc to end by itself or for the sandbox to end the
+// command, and runs kill in the second case; it reports whether it did.
+// Both may be ready at once: a limit or a context can fire just as runsc
+// ends, and select picks at random between two ready channels. A command
+// that ended on its own is not killed, whatever fired after it.
+func awaitEnd(runCtx context.Context, waited <-chan struct{}, kill func()) (killed bool) {
+	select {
+	case <-waited:
+		return false
+	case <-runCtx.Done():
+	}
+	select {
+	case <-waited:
+		return false
+	default:
+	}
+	kill()
+	return true
 }
 
 // killLoop ends a command whatever runsc says: "runsc kill --all KILL" is

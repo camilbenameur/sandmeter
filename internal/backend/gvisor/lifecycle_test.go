@@ -125,13 +125,118 @@ func TestExecExitZeroAndSignalDeathInsideTheSandbox(t *testing.T) {
 }
 
 func TestARunscFailureIsNeverTheCommandsExitCode(t *testing.T) {
-	r := newRig(t, scriptBodies{run: `echo '{"msg":"creating container: boom","level":"error"}' >> "$log"; echo oops >&2; exit 128`})
+	r := newRig(t, scriptBodies{noWitness: true, run: `echo '{"msg":"creating container: boom","level":"error"}' >> "$log"; echo oops >&2; exit 128`})
 	res := execOK(t, r.start(r.spec()), "true")
 	if res.Status != sandbox.StatusSetupFailed || res.ExitCode != 0 {
 		t.Fatalf("status %s code %d, want setup-failed and no code", res.Status, res.ExitCode)
 	}
-	if !strings.Contains(res.Error, "creating container: boom") || !strings.Contains(res.Error, "oops") {
-		t.Errorf("error %q: want runsc's message and the end of its output", res.Error)
+	// runsc's own lines say what failed; the shared output stream, which may
+	// hold what the workload wrote, stays out of a record when they do.
+	if !strings.Contains(res.Error, "creating container: boom") || strings.Contains(res.Error, "oops") {
+		t.Errorf("error %q: want runsc's message and none of the shared output", res.Error)
+	}
+}
+
+// runsc ends with 128 or 2 and a clean error log when it fails before it can
+// log (a flag it does not know, a log file it cannot open) or panics. Without
+// the line that it writes on the one path that ends with the sandbox's status,
+// the status is not the command's.
+func TestAStatusWithoutRunscsWitnessIsNeverTheCommandsExitCode(t *testing.T) {
+	for _, status := range []int{128, 2, 0} {
+		r := newRig(t, scriptBodies{noWitness: true, run: fmt.Sprintf(`echo "flag provided but not defined: -overlay2" >&2; exit %d`, status)})
+		res := execOK(t, r.start(r.spec()), "true")
+		if res.Status != sandbox.StatusSetupFailed || res.ExitCode != 0 {
+			t.Errorf("exit %d: status %s code %d, want setup-failed and no code", status, res.Status, res.ExitCode)
+		}
+		if !strings.Contains(res.Error, "flag provided but not defined") || !strings.Contains(res.Error, fmt.Sprintf("status %d", status)) {
+			t.Errorf("exit %d: error %q, want the status and the end of runsc's output", status, res.Error)
+		}
+	}
+}
+
+// runsc is given a debug log for itself alone, and error and debug logs that
+// only root can read.
+func TestRunscIsGivenItsLogsForRootAlone(t *testing.T) {
+	rec := t.TempDir()
+	r := newRig(t, scriptBodies{run: fmt.Sprintf(`echo "$@" > %[1]s/args; d=$(dirname "$log"); stat -c %%a "$d/config.json" "$log" "$dbg" > %[1]s/modes`, rec)})
+	s := r.start(r.spec())
+	if res := execOK(t, s, "true"); res.Status != sandbox.StatusExited {
+		t.Fatalf("status %s: %s", res.Status, res.Error)
+	}
+	args, _ := os.ReadFile(filepath.Join(rec, "args"))
+	for _, want := range []string{"--debug-log=", "/debug.log", "--debug-command=run"} {
+		if !strings.Contains(string(args), want) {
+			t.Errorf("runsc was started with %q, which lacks %s", args, want)
+		}
+	}
+	modes, _ := os.ReadFile(filepath.Join(rec, "modes"))
+	if got := strings.Fields(string(modes)); len(got) != 3 || got[0] != "600" || got[1] != "600" || got[2] != "600" {
+		t.Errorf("modes of the configuration and of the logs: %q, want 600 for each: the configuration holds the environment", modes)
+	}
+}
+
+// The configuration is root's alone with the mapping as without: it holds the
+// environment, and the id every sandbox shares must not read another's.
+func TestTheConfigurationIsRootsAloneUnderTheMapping(t *testing.T) {
+	rec := t.TempDir()
+	r := newRig(t, scriptBodies{run: fmt.Sprintf(`stat -c %%a "$(dirname "$log")/config.json" > %s/mode`, rec)})
+	s := r.start(r.spec())
+	execOK(t, s, "true")
+	if m, _ := MappingOf(s); !m.Used {
+		t.Fatal("the test needs the mapping")
+	}
+	mode, _ := os.ReadFile(filepath.Join(rec, "mode"))
+	if strings.TrimSpace(string(mode)) != "600" {
+		t.Errorf("mode %q, want 600", mode)
+	}
+}
+
+// The enforcement block names the syscall profile only when runsc was started
+// with it: a command that never got that far claims nothing.
+func TestTheProfileIsNamedOnlyWhenRunscWasStarted(t *testing.T) {
+	r := newRig(t, scriptBodies{})
+	s := r.start(r.spec())
+	if res := execOK(t, s, "true"); res.Enforcement.SyscallProfile != "default" {
+		t.Errorf("a command that ran: profile %q, want default", res.Enforcement.SyscallProfile)
+	}
+	if res := execOK(t, s, "nope"); res.Status != sandbox.StatusExecFailed || res.Enforcement.SyscallProfile != "" {
+		t.Errorf("a program that is not there: status %s, profile %q, want none", res.Status, res.Enforcement.SyscallProfile)
+	}
+	r.floor.err = errors.New("the state filesystem is under its free-space floor")
+	if res := execOK(t, s, "true"); res.Status != sandbox.StatusSetupFailed || res.Enforcement.SyscallProfile != "" {
+		t.Errorf("a set-up failure: status %s, profile %q, want none", res.Status, res.Enforcement.SyscallProfile)
+	}
+}
+
+// The wall limit is the longest one command may run: the time the sandbox
+// takes to set up is not the command's.
+func TestSetUpTimeIsNotCountedAgainstTheWallLimit(t *testing.T) {
+	r := newRig(t, scriptBodies{run: "exit 0"})
+	r.tree.mountDelay = 400 * time.Millisecond
+	spec := r.spec()
+	spec.Limits.Wall = sandbox.AtMost(int64(250 * time.Millisecond))
+	res := execOK(t, r.start(spec), "true")
+	if res.Status != sandbox.StatusExited || res.ExitCode != 0 {
+		t.Fatalf("status %s reason %s: a command of no length was killed for the time the mount took", res.Status, res.KillReason)
+	}
+}
+
+// A limit or a context that fires just as runsc ends by itself must not turn
+// the end into a kill: select chooses at random between two ready channels.
+func TestACommandThatEndedOnItsOwnIsNotKilledByALateCause(t *testing.T) {
+	waited := make(chan struct{})
+	close(waited)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(killCause(sandbox.KillWallTimeout))
+	for i := 0; i < 200; i++ {
+		if awaitEnd(ctx, waited, func() {}) {
+			t.Fatalf("round %d: a command that had ended was killed", i)
+		}
+	}
+	live := make(chan struct{})
+	var ran bool
+	if !awaitEnd(ctx, live, func() { ran = true; close(live) }) || !ran {
+		t.Error("a command that is still running was not killed")
 	}
 }
 

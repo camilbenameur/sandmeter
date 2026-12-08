@@ -24,21 +24,25 @@ func TestClassifyTable(t *testing.T) {
 		want  verdict
 		in    string // text the error must hold
 	}{
-		"exited with a status":       {endFacts{Wait: waitOutcome{Exit: 7}}, verdict{Status: sandbox.StatusExited, ExitCode: 7}, ""},
-		"exited with zero":           {endFacts{Wait: waitOutcome{}}, verdict{Status: sandbox.StatusExited}, ""},
-		"a signal death inside":      {endFacts{Wait: waitOutcome{Exit: 137}}, verdict{Status: sandbox.StatusExited, ExitCode: 137}, ""},
-		"the sandbox ended it":       {endFacts{Cause: sandbox.KillWallTimeout, Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillWallTimeout, Signal: kill}, ""},
-		"a cause wins over a log":    {endFacts{Cause: sandbox.KillStopped, Log: []string{"boom"}, Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillStopped, Signal: kill}, ""},
-		"a cause wins over oom":      {endFacts{Cause: sandbox.KillCancelled, OOMKills: ptr(2), Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillCancelled, Signal: kill}, ""},
-		"a kill by the kernel":       {endFacts{OOMKills: ptr(1), Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillOOM, Signal: kill}, ""},
-		"oom with a log":             {endFacts{OOMKills: ptr(1), Log: []string{"sandbox died"}, Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillOOM, Signal: kill}, ""},
-		"a kill count and a status":  {endFacts{OOMKills: ptr(1), Wait: waitOutcome{Exit: 3}}, verdict{Status: sandbox.StatusExited, ExitCode: 3}, ""},
-		"no kills counted":           {endFacts{OOMKills: ptr(0), Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillSupervisorLost, Signal: kill}, ""},
-		"a log line":                 {endFacts{Log: []string{"creating container: boom"}, Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusSetupFailed}, "creating container: boom"},
-		"a log line and exit 0":      {endFacts{Log: []string{"late failure"}, Wait: waitOutcome{}}, verdict{Status: sandbox.StatusSetupFailed}, "late failure"},
-		"status 128 and a clean log": {endFacts{Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusExited, ExitCode: 128}, ""},
-		"a wait that failed":         {endFacts{Wait: waitOutcome{Err: errors.New("wait: no child")}}, verdict{Status: sandbox.StatusSetupFailed}, "no child"},
-		"a runsc killed":             {endFacts{Wait: waitOutcome{Signaled: true, Signal: int(syscall.SIGSEGV)}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillSupervisorLost, Signal: int(syscall.SIGSEGV)}, ""},
+		"exited with a status":                   {endFacts{Witness: true, Wait: waitOutcome{Exit: 7}}, verdict{Status: sandbox.StatusExited, ExitCode: 7}, ""},
+		"exited with zero":                       {endFacts{Witness: true, Wait: waitOutcome{}}, verdict{Status: sandbox.StatusExited}, ""},
+		"a signal death inside":                  {endFacts{Witness: true, Wait: waitOutcome{Exit: 137}}, verdict{Status: sandbox.StatusExited, ExitCode: 137}, ""},
+		"the sandbox ended it":                   {endFacts{Cause: sandbox.KillWallTimeout, Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillWallTimeout, Signal: kill}, ""},
+		"a cause wins over a log":                {endFacts{Cause: sandbox.KillStopped, Log: []string{"boom"}, Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillStopped, Signal: kill}, ""},
+		"a cause wins over oom":                  {endFacts{Cause: sandbox.KillCancelled, OOMKills: ptr(2), Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillCancelled, Signal: kill}, ""},
+		"a kill by the kernel":                   {endFacts{OOMKills: ptr(1), Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillOOM, Signal: kill}, ""},
+		"oom with a log":                         {endFacts{OOMKills: ptr(1), Log: []string{"sandbox died"}, Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillOOM, Signal: kill}, ""},
+		"a kill count and a status":              {endFacts{Witness: true, OOMKills: ptr(1), Wait: waitOutcome{Exit: 3}}, verdict{Status: sandbox.StatusExited, ExitCode: 3}, ""},
+		"no kills counted":                       {endFacts{OOMKills: ptr(0), Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillSupervisorLost, Signal: kill}, ""},
+		"a log line":                             {endFacts{Log: []string{"creating container: boom"}, Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusSetupFailed}, "creating container: boom"},
+		"a log line and exit 0":                  {endFacts{Log: []string{"late failure"}, Wait: waitOutcome{}}, verdict{Status: sandbox.StatusSetupFailed}, "late failure"},
+		"status 128 and a clean log":             {endFacts{Witness: true, Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusExited, ExitCode: 128}, ""},
+		"status 128, a clean log and no witness": {endFacts{Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusSetupFailed}, "status 128"},
+		"status 2 and no witness":                {endFacts{Wait: waitOutcome{Exit: 2}}, verdict{Status: sandbox.StatusSetupFailed}, "status 2"},
+		"status 0 and no witness":                {endFacts{Wait: waitOutcome{}}, verdict{Status: sandbox.StatusSetupFailed}, "did not report"},
+		"no witness, with the output":            {endFacts{Wait: waitOutcome{Exit: 128}, Stderr: "unknown flag: --overlay2"}, verdict{Status: sandbox.StatusSetupFailed}, `"unknown flag: --overlay2"`},
+		"a wait that failed":                     {endFacts{Wait: waitOutcome{Err: errors.New("wait: no child")}}, verdict{Status: sandbox.StatusSetupFailed}, "no child"},
+		"a runsc killed":                         {endFacts{Wait: waitOutcome{Signaled: true, Signal: int(syscall.SIGSEGV)}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillSupervisorLost, Signal: int(syscall.SIGSEGV)}, ""},
 	} {
 		got := classify(tc.facts)
 		errText := got.Error
@@ -168,5 +172,65 @@ func TestGuardWriterStopsAtTheFirstError(t *testing.T) {
 	}
 	if w.calls != 1 {
 		t.Errorf("the writer was called %d times", w.calls)
+	}
+}
+
+// The processes of a sandbox that has been compromised hold the error log
+// open: what they write must not make the worker read, or a record carry,
+// more than a bound.
+func TestReadLogIsBounded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "runsc.log")
+	line := `{"msg":"` + strings.Repeat("x", 300) + `","level":"error"}` + "\n"
+	var big strings.Builder
+	for big.Len() < 4*maxLogBytes {
+		big.WriteString(line)
+	}
+	if err := os.WriteFile(path, []byte(big.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != maxLogLines+1 || !strings.Contains(got[len(got)-1], "dropped") {
+		t.Fatalf("%d messages, last %q: want %d and a note that the rest was dropped", len(got), got[len(got)-1], maxLogLines)
+	}
+	v := classify(endFacts{Log: got, Wait: waitOutcome{Exit: 128}})
+	if v.Status != sandbox.StatusSetupFailed || len(v.Error) > 1100 {
+		t.Errorf("status %s, error of %d bytes: want it bounded", v.Status, len(v.Error))
+	}
+
+	// One line longer than the bound, with no newline at all.
+	if err := os.WriteFile(path, []byte(strings.Repeat("y", 3*maxLogBytes)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = readLog(path)
+	if err != nil || len(got) != 2 || len(got[0]) > 1100 {
+		t.Errorf("an endless line: %d messages, %v", len(got), err)
+	}
+}
+
+func TestReadWitnessLooksAtTheEndOfTheDebugLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "debug.log")
+	if _, err := readWitness(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a log that was never written: %v", err)
+	}
+	pad := strings.Repeat("I1208 10:00:00.000000 1 cli.go:1] some line\n", 5000)
+	for name, tc := range map[string]struct {
+		content string
+		want    bool
+	}{
+		"empty":                   {"", false},
+		"the line at the end":     {pad + "I1208 10:00:01.000000 1 cli.go:322] Exiting with status: 0\n", true},
+		"a failure at the end":    {pad + "W1208 10:00:01.000000 1 cli.go:331] Failure to execute command, err: 1\n", false},
+		"the line past the bound": {"I1208 10:00:01.000000 1 cli.go:322] Exiting with status: 0\n" + pad + pad, false},
+	} {
+		if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readWitness(path)
+		if err != nil || got != tc.want {
+			t.Errorf("%s: %v, %v, want %v", name, got, err, tc.want)
+		}
 	}
 }
