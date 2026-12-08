@@ -4,8 +4,11 @@ package native_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"syscall"
@@ -50,6 +53,54 @@ func runHelper(mode string) int {
 		return n
 	case "sleep":
 		time.Sleep(time.Hour)
+		return 0
+	case "ready-sleep":
+		// Says that it is in its final state, then waits to be ended: a test
+		// that wants to stop it, cancel it or wait for its clock waits for
+		// this line.
+		fmt.Println("ready")
+		time.Sleep(time.Hour)
+		return 0
+	case "ready-ignore-term":
+		// The same, and SIGTERM does not end it: only the kill after the
+		// grace does.
+		signal.Ignore(syscall.SIGTERM)
+		fmt.Println("ready")
+		time.Sleep(time.Hour)
+		return 0
+	case "ready-ignore-term-tree":
+		// A command that ignores SIGTERM and has a child that does too.
+		signal.Ignore(syscall.SIGTERM)
+		if _, err := syscall.ForkExec("/helper", []string{"/helper", "ignore-term"}, &syscall.ProcAttr{Files: []uintptr{0, 1, 2}}); err != nil {
+			fmt.Println(errnoName(err))
+			return 1
+		}
+		fmt.Println("ready")
+		time.Sleep(time.Hour)
+		return 0
+	case "ignore-term":
+		signal.Ignore(syscall.SIGTERM)
+		time.Sleep(time.Hour)
+		return 0
+	case "background-ignore-term":
+		// A child that ignores SIGTERM outlives its parent, which ends at
+		// once: it is ended by the kill of what is left.
+		_, err := syscall.ForkExec("/helper", []string{"/helper", "ignore-term"}, &syscall.ProcAttr{Files: []uintptr{0, 1, 2}})
+		if err != nil {
+			fmt.Println(errnoName(err))
+			return 1
+		}
+		return 0
+	case "mounts":
+		return doMounts()
+	case "stat":
+		// stat PATH: the owner and mode of a file, as the command sees them.
+		var st unix.Stat_t
+		if err := unix.Stat(args[0], &st); err != nil {
+			fmt.Println("error:", errnoName(err))
+			return 1
+		}
+		fmt.Println(st.Uid, st.Gid, fmt.Sprintf("%o", st.Mode&0o7777))
 		return 0
 	case "segv":
 		raise(syscall.SIGSEGV)
@@ -133,13 +184,16 @@ func runHelper(mode string) int {
 		fmt.Println(errnoName(err))
 		return 0
 	case "inotify":
+		// Makes instances until the kernel refuses one: how many, then why.
 		n := 0
+		var last error
 		for ; n < 4096; n++ {
 			if _, err := unix.InotifyInit1(unix.IN_CLOEXEC); err != nil {
+				last = err
 				break
 			}
 		}
-		fmt.Println(n)
+		fmt.Println(n, errnoName(last))
 		return 0
 	case "fanotify":
 		_, err := unix.FanotifyInit(unix.FAN_CLASS_NOTIF, 0)
@@ -308,5 +362,118 @@ func forkBomb() int {
 		made++
 	}
 	fmt.Println(made)
+	return 0
+}
+
+// mountReport is what the "mounts" mode finds out about the file system the
+// sandbox built.
+type mountReport struct {
+	// Kcore and Sysrq say what reading the masked files gives: "empty", or
+	// "absent" when the kernel has no such file, or what else came.
+	Kcore, Sysrq string
+	// Firmware is the same for the listing of /sys/firmware.
+	Firmware string
+	// WriteBack is the answer of an attempt to write /proc/sys/user/
+	// max_user_namespaces, and NsLimit the value read afterwards.
+	WriteBack, NsLimit string
+	// Mounts maps the mount points asked about to what mountinfo says.
+	Mounts map[string]mountFact
+	// Devs and Links describe /dev.
+	Devs  map[string]devFact
+	Links map[string]string
+}
+
+type mountFact struct {
+	// Exists says that the directory is in the sandbox; Mounted that a mount
+	// covers it, with the options of the mount.
+	Exists, Mounted bool
+	Opts            []string
+}
+
+type devFact struct {
+	Char         bool
+	Major, Minor uint32
+}
+
+// readState says what reading a masked file gives.
+func readState(path string) string {
+	b, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "absent"
+	case err != nil:
+		return errnoName(err)
+	case len(b) == 0:
+		return "empty"
+	}
+	return fmt.Sprintf("%d bytes", len(b))
+}
+
+// unescapeMountinfo undoes the octal escapes of a path in mountinfo.
+func unescapeMountinfo(s string) string {
+	return strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(s)
+}
+
+// doMounts reports the masks, the mount options and the devices.
+func doMounts() int {
+	r := mountReport{Mounts: map[string]mountFact{}, Devs: map[string]devFact{}, Links: map[string]string{}}
+	r.Kcore = readState("/proc/kcore")
+	r.Sysrq = readState("/proc/sysrq-trigger")
+	switch entries, err := os.ReadDir("/sys/firmware"); {
+	case errors.Is(err, fs.ErrNotExist):
+		r.Firmware = "absent"
+	case err != nil:
+		r.Firmware = errnoName(err)
+	case len(entries) == 0:
+		r.Firmware = "empty"
+	default:
+		r.Firmware = fmt.Sprintf("%d entries", len(entries))
+	}
+
+	const limit = "/proc/sys/user/max_user_namespaces"
+	f, err := os.OpenFile(limit, os.O_WRONLY, 0)
+	if err == nil {
+		_, err = f.WriteString("10000")
+		f.Close()
+	}
+	r.WriteBack = errnoName(err)
+	if b, err := os.ReadFile(limit); err == nil {
+		r.NsLimit = strings.TrimSpace(string(b))
+	}
+
+	mi, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mountinfo:", err)
+		return 1
+	}
+	byPoint := map[string][]string{}
+	for _, line := range strings.Split(string(mi), "\n") {
+		if fields := strings.Fields(line); len(fields) > 6 {
+			// The last mount at a point is the one that is seen.
+			byPoint[unescapeMountinfo(fields[4])] = strings.Split(fields[5], ",")
+		}
+	}
+	for _, p := range []string{"/", "/proc", "/proc/sys", "/proc/fs", "/proc/irq", "/proc/bus", "/sys", "/dev", "/tmp", "/workspace"} {
+		_, err := os.Stat(p)
+		opts, mounted := byPoint[p]
+		r.Mounts[p] = mountFact{Exists: err == nil, Mounted: mounted, Opts: opts}
+	}
+	for _, name := range []string{"null", "zero", "full", "random", "urandom", "tty"} {
+		var st unix.Stat_t
+		if err := unix.Stat("/dev/"+name, &st); err != nil {
+			continue
+		}
+		r.Devs[name] = devFact{Char: st.Mode&unix.S_IFMT == unix.S_IFCHR, Major: unix.Major(uint64(st.Rdev)), Minor: unix.Minor(uint64(st.Rdev))}
+	}
+	for _, name := range []string{"ptmx", "fd", "stdin", "stdout", "stderr"} {
+		if target, err := os.Readlink("/dev/" + name); err == nil {
+			r.Links[name] = target
+		}
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		return 1
+	}
+	fmt.Println(string(b))
 	return 0
 }

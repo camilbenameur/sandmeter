@@ -8,12 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
-	"sync"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -50,20 +54,102 @@ func TestBootsAtTheSmallestLimits(t *testing.T) {
 	wantExited(t, res, 0)
 }
 
-func TestWhatTheCommandFindsIsWhatWasAsked(t *testing.T) {
-	parentKeyring, err := sessionKeyring()
-	if err != nil {
-		t.Skipf("the keyring of the test process cannot be read: %v", err)
+// threadStatus reads /proc/thread-self/status of the calling thread.
+func threadStatus() map[string]string {
+	st := map[string]string{}
+	if b, err := os.ReadFile("/proc/thread-self/status"); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			if k, v, ok := strings.Cut(line, ":"); ok {
+				st[k] = strings.TrimSpace(v)
+			}
+		}
 	}
+	return st
+}
+
+// inLauncherState runs f on a thread in the state a careless launcher leaves
+// it in: umask 077, SIGHUP and SIGUSR1 ignored, SIGUSR2 blocked, and a session
+// keyring of its own. A command must find none of it. f runs on a goroutine
+// that is locked to its thread and never unlocked, so that the thread, with
+// its blocked signal and its keyring, ends with the goroutine; the umask and
+// the ignored signals belong to the process and are put back. f must not call
+// t.Fatal. The id of the keyring that f ran with is returned.
+func inLauncherState(t *testing.T, f func()) int {
+	t.Helper()
+	oldUmask := unix.Umask(0o077)
+	signal.Ignore(syscall.SIGHUP, syscall.SIGUSR1)
+	defer func() {
+		unix.Umask(oldUmask)
+		signal.Reset(syscall.SIGHUP, syscall.SIGUSR1)
+	}()
+	type outcome struct {
+		ring int
+		err  error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		runtime.LockOSThread() // never unlocked: the thread ends with this goroutine
+		ring, err := unix.KeyctlJoinSessionKeyring("sandmeter-native-test")
+		if err != nil {
+			done <- outcome{err: fmt.Errorf("join a session keyring: %w", err)}
+			return
+		}
+		set := uint64(1) << (unix.SIGUSR2 - 1)
+		if _, _, errno := unix.RawSyscall6(unix.SYS_RT_SIGPROCMASK, unix.SIG_BLOCK, uintptr(unsafe.Pointer(&set)), 0, 8, 0, 0); errno != 0 {
+			done <- outcome{err: fmt.Errorf("block SIGUSR2: %w", errno)}
+			return
+		}
+		// The state is what the test says it is, or the test proves nothing.
+		st := threadStatus()
+		bit := func(sig syscall.Signal) uint64 { return 1 << (uint(sig) - 1) }
+		mask := func(field string) uint64 {
+			v, _ := strconv.ParseUint(st[field], 16, 64)
+			return v
+		}
+		switch {
+		case st["Umask"] != "0077":
+			done <- outcome{err: fmt.Errorf("the umask of the thread is %q, want 0077", st["Umask"])}
+			return
+		case mask("SigBlk")&bit(syscall.SIGUSR2) == 0:
+			done <- outcome{err: fmt.Errorf("SigBlk is %q: SIGUSR2 is not blocked", st["SigBlk"])}
+			return
+		case mask("SigIgn")&bit(syscall.SIGHUP) == 0 || mask("SigIgn")&bit(syscall.SIGUSR1) == 0:
+			done <- outcome{err: fmt.Errorf("SigIgn is %q: SIGHUP and SIGUSR1 are not ignored", st["SigIgn"])}
+			return
+		}
+		f()
+		done <- outcome{ring: ring}
+	}()
+	o := <-done
+	if o.err != nil {
+		t.Fatalf("put the launcher in the state the test needs: %v", o.err)
+	}
+	return o.ring
+}
+
+func TestWhatTheCommandFindsIsWhatWasAsked(t *testing.T) {
 	// A descriptor the launcher left open and inheritable, on a directory of
 	// the host: the command must not find it.
-	leakDescriptor(t, 9)
-	defer unix.Close(9)
+	leaked := leakDescriptor(t)
+	defer unix.Close(leaked)
 	r := newRig(t)
-	sb := r.start(func(s *sandbox.Spec) {
-		s.Env = []string{"TEST_PARENT_KEYRING=" + strconv.Itoa(parentKeyring), "PATH=/"}
+	sb := r.start(func(s *sandbox.Spec) { s.Env = []string{"PATH=/"} })
+	// The command is started from a thread whose umask, signals and keyring
+	// are not the defaults: that it finds the defaults is what is tested.
+	var (
+		res     sandbox.Result
+		execErr error
+		out     = &bufs{}
+	)
+	parentKeyring := inLauncherState(t, func() {
+		res, execErr = sb.Exec(context.Background(), []string{helperName, "report"}, out.opts(sandbox.ExecOptions{}))
 	})
-	res, out := helper(t, sb, sandbox.ExecOptions{}, "report")
+	if execErr != nil {
+		t.Fatalf("Exec: %v", execErr)
+	}
+	if res.CleanupErr != nil {
+		t.Errorf("the teardown failed: %v", res.CleanupErr)
+	}
 	wantExited(t, res, 0)
 	rep := readReport(t, out)
 
@@ -109,7 +195,7 @@ func TestWhatTheCommandFindsIsWhatWasAsked(t *testing.T) {
 			t.Errorf("descriptor %s of the command is open on %q: the launcher's descriptors reach the command", fd, target)
 		}
 	}
-	if rep.Keyring != 0 && rep.Keyring == parentKeyring {
+	if rep.Keyring == parentKeyring {
 		t.Errorf("the command shares the session keyring %d of its launcher", rep.Keyring)
 	}
 	if len(rep.Ifaces) != 1 || rep.Ifaces[0] != "lo" {
@@ -203,73 +289,46 @@ func TestEveryWayACommandEnds(t *testing.T) {
 	t.Run("no such program", func(t *testing.T) {
 		res, out := exec1(t, sb, sandbox.ExecOptions{}, "/does-not-exist")
 		wantExecFailed(t, res, sandbox.ExitNotFound)
-		if !strings.Contains(out.err.String(), "/does-not-exist") {
-			t.Errorf("stderr %q does not name the program", out.err.String())
+		if got, want := out.err.String(), "/does-not-exist: command not found\n"; got != want {
+			t.Errorf("stderr %q, want the line a shell prints, %q", got, want)
+		}
+		if res.Error != "/does-not-exist: command not found" {
+			t.Errorf("error %q", res.Error)
 		}
 	})
 	t.Run("not executable", func(t *testing.T) {
-		res, _ := exec1(t, sb, sandbox.ExecOptions{}, "/data")
+		res, out := exec1(t, sb, sandbox.ExecOptions{}, "/data")
 		wantExecFailed(t, res, sandbox.ExitNotExecutable)
+		if got, want := out.err.String(), "/data: permission denied\n"; got != want {
+			t.Errorf("stderr %q, want the line a shell prints, %q", got, want)
+		}
 	})
 	t.Run("no such working directory", func(t *testing.T) {
-		res, _ := helper(t, sb, sandbox.ExecOptions{Workdir: "/nowhere"}, "exit", "0")
+		res, out := helper(t, sb, sandbox.ExecOptions{Workdir: "/nowhere"}, "exit", "0")
 		wantExecFailed(t, res, sandbox.ExitNotFound)
+		if got, want := out.err.String(), "/nowhere: no such file or directory\n"; got != want {
+			t.Errorf("stderr %q, want %q", got, want)
+		}
+		if out.out.Len() != 0 {
+			t.Errorf("the command ran in a directory that does not exist: stdout %q", out.out.String())
+		}
+	})
+	t.Run("a name too long for a report", func(t *testing.T) {
+		// A path that the kernel can take and that does not exist, longer
+		// than a control frame holds: the answer is still a 127.
+		long := "/no/" + strings.Repeat("a/", 2040)
+		res, out := exec1(t, sb, sandbox.ExecOptions{}, long)
+		wantExecFailed(t, res, sandbox.ExitNotFound)
+		if len(res.Error) > 1100 || !strings.HasSuffix(res.Error, "...") {
+			t.Errorf("the error is %d bytes, want a text cut to about 1 KiB", len(res.Error))
+		}
+		if !strings.HasPrefix(out.err.String(), long) {
+			t.Errorf("stderr does not start with the whole name")
+		}
 	})
 	t.Run("the sandbox is still usable", func(t *testing.T) {
 		res, _ := helper(t, sb, sandbox.ExecOptions{}, "exit", "0")
 		wantExited(t, res, 0)
-	})
-}
-
-func TestStopWallAndContext(t *testing.T) {
-	r := newRig(t)
-
-	t.Run("wall clock", func(t *testing.T) {
-		sb := r.start(nil)
-		start := time.Now()
-		res, _ := helper(t, sb, sandbox.ExecOptions{Timeout: time.Second}, "sleep")
-		if res.Status != sandbox.StatusKilled || res.KillReason != sandbox.KillWallTimeout {
-			t.Fatalf("result %s reason %q", res.Status, res.KillReason)
-		}
-		if d := time.Since(start); d > 30*time.Second {
-			t.Errorf("the timeout took %v", d)
-		}
-	})
-
-	t.Run("context", func(t *testing.T) {
-		sb := r.start(nil)
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		res, err := sb.Exec(ctx, []string{helperName, "sleep"}, sandbox.ExecOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if res.Status != sandbox.StatusKilled || res.KillReason != sandbox.KillCancelled {
-			t.Fatalf("result %s reason %q", res.Status, res.KillReason)
-		}
-	})
-
-	t.Run("stop", func(t *testing.T) {
-		sb := r.start(nil)
-		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			time.Sleep(time.Second)
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-			if err := sb.Stop(ctx); err != nil {
-				t.Errorf("Stop: %v", err)
-			}
-		}()
-		res, _ := helper(t, sb, sandbox.ExecOptions{}, "sleep")
-		wg.Wait()
-		if res.Status != sandbox.StatusKilled || res.KillReason != sandbox.KillStopped {
-			t.Fatalf("result %s reason %q", res.Status, res.KillReason)
-		}
-		if _, err := sb.Exec(context.Background(), []string{helperName, "exit", "0"}, sandbox.ExecOptions{}); err == nil {
-			t.Error("a command ran after Stop")
-		}
 	})
 }
 
@@ -294,8 +353,8 @@ func TestAForkBombStopsAtTheLimit(t *testing.T) {
 	if err != nil || n < 1 || n > 64 {
 		t.Fatalf("the helper made %q processes", out.out.String())
 	}
-	if p := res.Counters.PIDsMaxHits; p != nil && *p == 0 {
-		t.Error("the pids limit was never hit")
+	if p := res.Counters.PIDsMaxHits; p == nil || *p == 0 {
+		t.Errorf("the pids limit was never counted as hit: counters %+v", res.Counters)
 	}
 }
 
@@ -333,7 +392,11 @@ func TestInotifyIsBounded(t *testing.T) {
 	sb := r.start(nil)
 	res, out := helper(t, sb, sandbox.ExecOptions{}, "inotify")
 	wantExited(t, res, 0)
-	n, err := strconv.Atoi(strings.TrimSpace(out.out.String()))
+	fields := strings.Fields(out.out.String())
+	if len(fields) != 2 {
+		t.Fatalf("output %q, want the number of instances and the error that stopped it", out.out.String())
+	}
+	n, err := strconv.Atoi(fields[0])
 	if err != nil {
 		t.Fatalf("output %q", out.out.String())
 	}
@@ -343,8 +406,17 @@ func TestInotifyIsBounded(t *testing.T) {
 			limit, _ = strconv.Atoi(s.Value)
 		}
 	}
-	if limit == 0 || n > limit {
-		t.Errorf("%d inotify instances were made under a limit of %d", n, limit)
+	// The limit is the one that was read back and it stops the command at
+	// exactly that many, with the error of a descriptor-like limit.
+	switch {
+	case limit == 0:
+		t.Errorf("the limit on inotify instances was not read back")
+	case limit > 1000:
+		// The helper's own descriptor limit and loop end before such a
+		// limit does.
+		t.Logf("%d inotify instances under a limit of %d (too high for the helper to reach)", n, limit)
+	case n != limit || fields[1] != "EMFILE":
+		t.Errorf("%d inotify instances were made, stopped by %s, under a limit of %d: want exactly the limit and EMFILE", n, fields[1], limit)
 	}
 	_, out = helper(t, sb, sandbox.ExecOptions{}, "fanotify")
 	if got := strings.TrimSpace(out.out.String()); got == "ok" {
@@ -409,8 +481,21 @@ func TestTheFileSystemOfTheCommand(t *testing.T) {
 		if got := strings.TrimSpace(out.out.String()); got != "ok" {
 			t.Errorf("write in the workspace: %q", got)
 		}
+		// The files of the workspace layer belong to root inside, and a
+		// write lands in the writable layer, not in the layer itself.
+		_, out = helper(t, sb, sandbox.ExecOptions{}, "stat", "/workspace/hello")
+		if got := strings.Fields(out.out.String()); len(got) < 2 || got[0] != "0" || got[1] != "0" {
+			t.Errorf("/workspace/hello is owned by %q inside, want 0 0", strings.TrimSpace(out.out.String()))
+		}
 		if _, err := os.Stat(filepath.Join(ws, "workspace", "new")); err == nil {
 			t.Error("a write landed in the workspace layer instead of the writable one")
+		}
+		view, err := sb.Layers()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(view.Upper, "workspace", "new")); err != nil {
+			t.Errorf("the file written in the workspace is not in the writable layer %s: %v", view.Upper, err)
 		}
 	})
 
@@ -425,8 +510,25 @@ func TestTheFileSystemOfTheCommand(t *testing.T) {
 		if got := strings.TrimSpace(out.out.String()); got != "ENOSPC" {
 			t.Errorf("filling the upper answered %q, want ENOSPC", got)
 		}
-		if res.Storage.Upper != sandbox.StorageTmpfs {
-			t.Errorf("storage facts say %q", res.Storage.Upper)
+		// The escape suite judges its disk case from these figures: the
+		// limit that was set and what the layer holds after the fill.
+		st := res.Storage
+		if st.Upper != sandbox.StorageTmpfs {
+			t.Errorf("storage facts say %q", st.Upper)
+		}
+		if st.QuotaBytes == nil || *st.QuotaBytes != 8<<20 {
+			t.Errorf("quota bytes %v, want %d", st.QuotaBytes, 8<<20)
+		}
+		if st.QuotaInodes == nil || *st.QuotaInodes != sandbox.InodesFor(8<<20) {
+			t.Errorf("quota inodes %v, want %d", st.QuotaInodes, sandbox.InodesFor(8<<20))
+		}
+		switch {
+		case st.UsedBytes == nil || st.UsedInodes == nil:
+			t.Errorf("used bytes %v and inodes %v were not measured", st.UsedBytes, st.UsedInodes)
+		case *st.UsedBytes <= 0 || *st.UsedBytes > 8<<20:
+			t.Errorf("the layer holds %d bytes after a fill that hit its limit of %d", *st.UsedBytes, 8<<20)
+		case *st.UsedInodes <= 0 || *st.UsedInodes > *st.QuotaInodes:
+			t.Errorf("the layer holds %d inodes of a quota of %d", *st.UsedInodes, *st.QuotaInodes)
 		}
 	})
 }
@@ -471,39 +573,59 @@ func TestBelowTheFloor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Status != sandbox.StatusSetupFailed || !strings.Contains(strings.ToLower(res.Error), "floor") {
-		t.Fatalf("result %s error %q, want a set-up failure that names the floor", res.Status, res.Error)
+	if res.Status != sandbox.StatusSetupFailed || !strings.HasPrefix(res.Error, native.ReasonDiskFloor+": ") || !strings.Contains(res.Error, "floor") {
+		t.Fatalf("result %s error %q, want a set-up failure whose error starts with %q", res.Status, res.Error, native.ReasonDiskFloor+": ")
 	}
 }
 
 func TestOneCommandAtATime(t *testing.T) {
 	r := newRig(t)
 	sb := r.start(nil)
-	done := make(chan sandbox.Result, 1)
-	go func() {
-		res, _ := helper(t, sb, sandbox.ExecOptions{Timeout: 3 * time.Second}, "sleep")
-		done <- res
-	}()
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		_, err := sb.Exec(context.Background(), []string{helperName, "exit", "0"}, sandbox.ExecOptions{})
-		if err != nil {
-			if !errors.Is(err, sandbox.ErrBusy) {
-				t.Fatalf("second command: %v, want ErrBusy", err)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the second command was never refused as busy")
-		}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The first command says that it runs and then waits for as long as the
+	// test lets it: nothing here depends on how long anything takes.
+	first := startCmd(ctx, sb, sandbox.ExecOptions{}, helperName, "ready-sleep")
+	first.waitReady(t)
+
+	if _, err := sb.Exec(context.Background(), []string{helperName, "exit", "0"}, sandbox.ExecOptions{}); !errors.Is(err, sandbox.ErrBusy) {
+		t.Errorf("a second command while the first runs: %v, want ErrBusy", err)
 	}
-	<-done
+	if _, err := sb.Layers(); !errors.Is(err, sandbox.ErrBusy) {
+		t.Errorf("Layers while a command runs: %v, want ErrBusy", err)
+	}
+	if _, err := sb.Snapshot(context.Background()); !errors.Is(err, sandbox.ErrBusy) {
+		t.Errorf("Snapshot while a command runs: %v, want ErrBusy", err)
+	}
+	// Release the first, and the sandbox is free again.
+	cancel()
+	res := first.wait(t, time.Minute)
+	if res.Status != sandbox.StatusKilled || res.KillReason != sandbox.KillCancelled {
+		t.Fatalf("the first command: %s reason %q, want killed by the cancelled context", res.Status, res.KillReason)
+	}
+	res, _ = helper(t, sb, sandbox.ExecOptions{}, "exit", "0")
+	wantExited(t, res, 0)
 }
 
 func TestTheSandboxDiesWithItsSupervisor(t *testing.T) {
 	r := newRig(t)
 	dir := filepath.Dir(r.layer)
-	cmd := rerun(supervisorEnv, dir)
+	// The supervisor is another run of this binary, with a cgroup parent of
+	// its own: the groups to look at are those of the program that is killed,
+	// not of the test.
+	childParent := parentName() + "-supervisor"
+	testhost.AssertClean(t, testhost.Scope{CgroupParents: []string{childParent}})
+	parent := filepath.Join(cgroup.Root, childParent)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if p, err := cgroup.OpenParent(parent); err == nil {
+			if err := p.Destroy(ctx); err != nil {
+				t.Errorf("destroy the parent cgroup of the supervisor: %v", err)
+			}
+		}
+	})
+	cmd := rerun(supervisorEnv, dir, parentEnv+"="+childParent)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -517,7 +639,6 @@ func TestTheSandboxDiesWithItsSupervisor(t *testing.T) {
 		_ = cmd.Wait()
 		t.Fatalf("the supervisor said %q (%v)", line, err)
 	}
-	parent := filepath.Join(cgroup.Root, parentName())
 	procFiles := func() (files []string, pids int) {
 		_ = filepath.WalkDir(parent, func(path string, d os.DirEntry, err error) error {
 			if err == nil && d.Name() == "cgroup.procs" {
@@ -531,29 +652,34 @@ func TestTheSandboxDiesWithItsSupervisor(t *testing.T) {
 		return files, pids
 	}
 	// The command takes a moment to be in its group.
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for {
 		if _, n := procFiles(); n > 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the sandbox never had a process")
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("the sandbox of the supervisor never had a process: no process in any group below %s", parent)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	if err := cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
+	killedAt := time.Now()
 	_ = cmd.Wait()
-	deadline = time.Now().Add(30 * time.Second)
+	// The sandbox ends with the thread that started it and with the channel
+	// to its init: within seconds, not by the sweep of a service.
+	deadline = time.Now().Add(5 * time.Second)
 	for {
 		if _, n := procFiles(); n == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("processes of the sandbox outlived their supervisor")
+			t.Fatalf("processes of the sandbox outlived their supervisor by %v", time.Since(killedAt))
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
 	// The groups the dead supervisor could not remove: this is the sweep of
 	// the service, done by hand.
@@ -567,18 +693,35 @@ func TestTheSandboxDiesWithItsSupervisor(t *testing.T) {
 
 func TestTheMountNamespaceMustBePrivate(t *testing.T) {
 	testhost.Require(t, testhost.Root)
-	dir := t.TempDir()
-	out, err := rerun(hostNSEnv, dir).Output()
+	// This process made itself a private mount namespace in TestMain, and a
+	// child would inherit it: the program that tries to start a sandbox is
+	// run in the mount namespace of process 1, which is the host's.
+	nsenter, err := exec.LookPath("nsenter")
+	if err != nil {
+		t.Fatalf("nsenter (util-linux) is needed to run a program in the host's mount namespace: %v", err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(nsenter, "--mount=/proc/1/ns/mnt", "--", self)
+	cmd.Env = append(os.Environ(), hostNSEnv+"="+t.TempDir())
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("the program: %v\n%s", err, out)
 	}
-	if !strings.HasPrefix(string(out), "refused:") {
-		t.Fatalf("a backend started in the host's mount namespace: %q", out)
+	text := string(out)
+	if !strings.HasPrefix(text, "refused:") {
+		t.Fatalf("a backend started in the host's mount namespace: %q", text)
+	}
+	if !strings.Contains(text, "EnterPrivateMountNS") {
+		t.Errorf("the refusal %q does not name state.EnterPrivateMountNS, so it may be some other refusal", text)
 	}
 }
 
 func TestTheUsernsTrialAnswersYes(t *testing.T) {
 	testhost.Require(t, testhost.Root)
+	testhost.AssertClean(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	trial := native.Trials(layout.DefaultIDBase)[hostprobe.CheckUsernsLimit]

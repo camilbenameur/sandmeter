@@ -10,12 +10,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/camilbenameur/sandmeter/internal/backend/native"
 	"github.com/camilbenameur/sandmeter/internal/cgroup"
@@ -51,6 +49,10 @@ const (
 	// hostNSEnv makes the binary try to start a sandbox without a private
 	// mount namespace.
 	hostNSEnv = "SANDMETER_NATIVE_TEST_HOSTNS"
+	// parentEnv names the cgroup parent of a binary that runs as another
+	// program of the test: the parent a supervisor puts its sessions under
+	// is its own, not the one of the test that started it.
+	parentEnv = "SANDMETER_NATIVE_TEST_PARENT"
 )
 
 func TestMain(m *testing.M) {
@@ -78,8 +80,15 @@ func TestMain(m *testing.M) {
 }
 
 // parentName is the cgroup parent of the tests of this process, below the
-// cgroup root.
-func parentName() string { return fmt.Sprintf("sandmeter-native-test-%d", os.Getpid()) }
+// cgroup root. A test binary that runs as another program (the supervisor
+// that the test kills) is given its parent by the environment: its own pid
+// would name a group that the test that started it never looks at.
+func parentName() string {
+	if v := os.Getenv(parentEnv); v != "" {
+		return v
+	}
+	return fmt.Sprintf("sandmeter-native-test-%d", os.Getpid())
+}
 
 // rig is what one test runs in.
 type rig struct {
@@ -237,13 +246,6 @@ func readReport(t *testing.T, b *bufs) report {
 	return r
 }
 
-// sessionKeyring returns the id of the calling thread's session keyring.
-func sessionKeyring() (int, error) {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	return unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, false)
-}
-
 // runSupervisor is the body of the supervisor that the test kills: it starts
 // a sandbox that sleeps, prints the path of its cgroup session and waits.
 func runSupervisor(dir string) int {
@@ -307,9 +309,93 @@ func (p *plainTB) Fatalf(f string, a ...any) {
 }
 
 // rerun starts this test binary as another program with the environment
-// variable set, and returns the command, not yet started.
-func rerun(name, value string) *exec.Cmd {
+// variable set, and returns the command, not yet started. More variables, as
+// NAME=value, may follow.
+func rerun(name, value string, more ...string) *exec.Cmd {
 	cmd := exec.Command("/proc/self/exe")
-	cmd.Env = append(os.Environ(), name+"="+value)
+	cmd.Env = append(append(os.Environ(), name+"="+value), more...)
 	return cmd
+}
+
+// syncBuf is a writer that the supervisor writes to and a test reads from
+// another goroutine. Its first channel closes at the first byte: a helper
+// mode that prints a line when it is ready is thereby a signal the test can
+// wait for, in place of a sleep.
+type syncBuf struct {
+	mu    sync.Mutex
+	b     strings.Builder
+	once  sync.Once
+	first chan struct{}
+}
+
+func newSyncBuf() *syncBuf { return &syncBuf{first: make(chan struct{})} }
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	s.b.Write(p)
+	s.mu.Unlock()
+	s.once.Do(func() { close(s.first) })
+	return len(p), nil
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// running is a command that was started from a goroutine of its own.
+type running struct {
+	out  *syncBuf
+	done chan runResult
+}
+
+// runResult is what Exec returned.
+type runResult struct {
+	res sandbox.Result
+	err error
+}
+
+// startCmd starts argv in the sandbox in the background. Its output is
+// collected in out, whatever opts say of Stdout.
+func startCmd(ctx context.Context, sb sandbox.Sandbox, opts sandbox.ExecOptions, argv ...string) *running {
+	r := &running{out: newSyncBuf(), done: make(chan runResult, 1)}
+	opts.Stdout = r.out
+	go func() {
+		res, err := sb.Exec(ctx, argv, opts)
+		r.done <- runResult{res, err}
+	}()
+	return r
+}
+
+// waitReady returns when the command has written its first byte, which the
+// helper modes that stay alive do once they are in their final state: after
+// that, a test may stop, cancel or wait for the clock.
+func (r *running) waitReady(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.out.first:
+	case rr := <-r.done:
+		t.Fatalf("the command ended before it was ready: status %s kill %q error %q (%v)", rr.res.Status, rr.res.KillReason, rr.res.Error, rr.err)
+	case <-time.After(time.Minute):
+		t.Fatal("the command was not ready within a minute")
+	}
+}
+
+// wait returns the result of the command, or fails the test after d.
+func (r *running) wait(t *testing.T, d time.Duration) sandbox.Result {
+	t.Helper()
+	select {
+	case rr := <-r.done:
+		if rr.err != nil {
+			t.Fatalf("Exec: %v", rr.err)
+		}
+		if rr.res.CleanupErr != nil {
+			t.Errorf("the teardown failed: %v", rr.res.CleanupErr)
+		}
+		return rr.res
+	case <-time.After(d):
+		t.Fatalf("the command did not end within %v", d)
+	}
+	return sandbox.Result{}
 }

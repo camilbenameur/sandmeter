@@ -21,23 +21,22 @@ import (
 // These tests were written to run on the root job of the CI and were not run
 // where they were written.
 
-// leakDescriptor leaves a descriptor open on /etc at the number given, not
-// close-on-exec: what a launcher that forgot to close it passes down. The
-// caller closes it.
-func leakDescriptor(t *testing.T, n int) {
+// leakDescriptor leaves a descriptor open on /etc at the first free number
+// from 9 up, not close-on-exec: what a launcher that forgot to close it
+// passes down. It returns the descriptor, which the caller closes.
+func leakDescriptor(t *testing.T) int {
 	t.Helper()
-	if _, err := unix.FcntlInt(uintptr(n), unix.F_GETFD, 0); err == nil {
-		t.Skipf("descriptor %d of the test process is in use", n)
-	}
-	fd, err := unix.Open("/etc", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	fd, err := unix.Open("/etc", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Dup3(fd, n, 0); err != nil {
-		unix.Close(fd)
-		t.Fatal(err)
+	defer unix.Close(fd)
+	// F_DUPFD, unlike F_DUPFD_CLOEXEC, leaves the new descriptor inheritable.
+	leaked, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD, 9)
+	if err != nil {
+		t.Fatalf("leave a descriptor open: %v", err)
 	}
-	unix.Close(fd)
+	return leaked
 }
 
 // sandboxGroups lists the cgroups below the test's parent, which the backend
@@ -69,11 +68,23 @@ func TestTheCommandIsNotProcessOneAndItsLeftoversAreGone(t *testing.T) {
 	sb := r.start(nil)
 
 	t.Run("a child that outlives its parent is gone when Exec returns", func(t *testing.T) {
-		start := time.Now()
 		res, _ := helper(t, sb, sandbox.ExecOptions{}, "background")
 		wantExited(t, res, 0)
-		if d := time.Since(start); d > 30*time.Second {
-			t.Errorf("Exec took %v to return: the child that was left behind was waited for", d)
+		// The command ran from the order to the end of its first process; what
+		// it left behind is ended by the init within the grace of the reaper.
+		if res.Duration > 1500*time.Millisecond {
+			t.Errorf("the command took %v to end: the child that was left behind was waited for", res.Duration)
+		}
+		if n := processesLeft(); n != 0 {
+			t.Errorf("%d processes are left in the cgroups of the session", n)
+		}
+	})
+
+	t.Run("a leftover that ignores SIGTERM is killed", func(t *testing.T) {
+		res, _ := helper(t, sb, sandbox.ExecOptions{}, "background-ignore-term")
+		wantExited(t, res, 0)
+		if res.Duration > 1500*time.Millisecond {
+			t.Errorf("the command took %v to end: the init waited for a leftover that does not die of SIGTERM", res.Duration)
 		}
 		if n := processesLeft(); n != 0 {
 			t.Errorf("%d processes are left in the cgroups of the session", n)
@@ -112,6 +123,9 @@ func TestAForkBombThatNeverStopsCannotTakeTheInitDown(t *testing.T) {
 	if res.Counters.PIDsMaxHits == nil || *res.Counters.PIDsMaxHits == 0 {
 		t.Errorf("the limit on processes was never hit: counters %+v", res.Counters)
 	}
+	if n := processesLeft(); n != 0 {
+		t.Errorf("%d processes are left after the bomb", n)
+	}
 }
 
 func TestStopAndAnExpiredContext(t *testing.T) {
@@ -132,21 +146,21 @@ func TestStopAndAnExpiredContext(t *testing.T) {
 
 	t.Run("Stop of a running command, and twice", func(t *testing.T) {
 		sb := r.start(nil)
-		stopped := make(chan time.Duration, 1)
-		go func() {
-			time.Sleep(time.Second)
-			begin := time.Now()
-			if err := sb.Stop(context.Background()); err != nil {
-				t.Errorf("Stop: %v", err)
-			}
-			stopped <- time.Since(begin)
-		}()
-		res, _ := helper(t, sb, sandbox.ExecOptions{}, "sleep")
+		cmd := startCmd(context.Background(), sb, sandbox.ExecOptions{}, helperName, "ready-sleep")
+		cmd.waitReady(t)
+		begin := time.Now()
+		if err := sb.Stop(context.Background()); err != nil {
+			t.Errorf("Stop: %v", err)
+		}
+		stopped := time.Since(begin)
+		res := cmd.wait(t, time.Minute)
 		if res.Status != sandbox.StatusKilled || res.KillReason != sandbox.KillStopped {
 			t.Fatalf("result %s reason %q", res.Status, res.KillReason)
 		}
-		if d := <-stopped; d > 5*time.Second {
-			t.Errorf("Stop took %v: the grace of the command is 2 s", d)
+		// A command that ends on SIGTERM is gone at once; the grace of 2 s is
+		// for the one that does not, and is tested with it.
+		if stopped > 4*time.Second {
+			t.Errorf("Stop took %v", stopped)
 		}
 		if err := sb.Stop(context.Background()); err != nil {
 			t.Errorf("the second Stop: %v", err)
@@ -200,8 +214,8 @@ func TestWhatACommandLeftInTheMountPointsDoesNotRedirectTheNextOne(t *testing.T)
 			wantExited(t, res, 0)
 			plantInUpper(t, sb, tc.point, "")
 			res, _ = helper(t, sb, sandbox.ExecOptions{}, "exit", "0")
-			if res.Status != sandbox.StatusSetupFailed || !strings.Contains(res.Error, tc.point) {
-				t.Fatalf("result %s error %q, want a set-up failure that names %s", res.Status, res.Error, tc.point)
+			if res.Status != sandbox.StatusSetupFailed || !strings.Contains(res.Error, tc.point+" of the root file system is a symbolic link") {
+				t.Fatalf("result %s error %q, want a set-up failure that says that %s is a symbolic link", res.Status, res.Error, tc.point)
 			}
 			// Nothing of the host was mounted over or changed.
 			if _, err := os.Stat("/etc/passwd"); err != nil {

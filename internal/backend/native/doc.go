@@ -40,6 +40,27 @@
 // build tag that have not been run in the environment this code was written
 // in: they are built, not yet run.
 //
+// # Building the programs that run it
+//
+// The credentials of a Go process belong to its threads, and the backend
+// changes them on every thread with syscall.AllThreadsSyscall, which the
+// runtime refuses (ENOTSUP) in a program linked with cgo. Every program that
+// starts a sandbox, which is also the program that the sandbox's init is, must
+// therefore be built with CGO_ENABLED=0. That includes the test binary of the
+// integration tests of this package: it must be built without -race, which
+// turns cgo on, and run with CGO_ENABLED=0, or it exits before the first
+// test with a message that says so. The unit tests have no such need and run
+// with -race as everywhere else.
+//
+// # Limits of the host
+//
+// A sandbox is given the host's inotify limits divided by twice the sandbox
+// budget (Config.SandboxBudget, 16 by default), and a backend runs no more
+// commands at once than the budget, so that all the sandboxes together stay
+// under half of what the host allows. A host whose limit is too low for that
+// (the stock fs.inotify.max_user_instances of 128 is) is refused with the
+// value to set, 2 x budget x 8, which is 256 for the default budget.
+//
 // # Legacy files
 //
 // Files whose name starts with legacy are the first native backend, kept as
