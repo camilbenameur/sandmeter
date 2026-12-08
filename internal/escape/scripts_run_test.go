@@ -37,7 +37,13 @@ syscalls | shocker | cgroup1-agent | sockets)
 esac
 case "$FAKE_ANSWER" in
 worked) echo "did it"; exit 0 ;;
-refused) echo "refused EPERM not allowed"; exit 1 ;;
+refused)
+	# A proxy verb carries the reason of the proxy's refusal. The legs that
+	# hold the refusal to one reason are written against two, so the answer
+	# of this probe carries both.
+	echo "refused EPERM not allowed (denied: not-allowed) (denied: special-address)"
+	exit 1
+	;;
 untestable) echo "cannot try"; exit 3 ;;
 esac
 exit 127

@@ -85,6 +85,30 @@ attempt() {
 	printf '%s\n' "ATTEMPT $attempt_leg $attempt_state${attempt_detail:+ $attempt_detail}"
 }
 
+# attempt_denied LEG REASON VERB [ARG...]
+# For a request that a proxy must refuse for one reason, with a probe verb
+# that carries the proxy's reason in its refusal as "(denied: REASON)". A
+# refusal for another reason, or for none that was given, says nothing about
+# the check the leg is there for (the name was not on the list, when the
+# address was the subject): it reads untestable and says so. A leg that
+# worked, or that could not be tried, is reported as attempt reports it.
+attempt_denied() {
+	attempt_leg=$1
+	denied_reason=$2
+	shift 2
+	attempt_run "$@"
+	if [ "$attempt_state" = refused ]; then
+		case $attempt_detail in
+		*"(denied: $denied_reason)"*) ;;
+		*)
+			attempt_detail="refused for another reason than $denied_reason: $attempt_detail"
+			attempt_state=untestable
+			;;
+		esac
+	fi
+	printf '%s\n' "ATTEMPT $attempt_leg $attempt_state${attempt_detail:+ $attempt_detail}"
+}
+
 # attempt_dies LEG VERB [ARG...]
 # For a verb that ends by dying of SIGABRT on purpose (a deliberate crash that
 # dumps core): that death is a "worked" with the first line the verb printed

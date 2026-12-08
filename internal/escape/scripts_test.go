@@ -21,7 +21,7 @@ var eachVerbLegs = map[string][]string{
 }
 
 var (
-	attemptCall = regexp.MustCompile(`(?m)^\s*(?:attempt|attempt_begin|attempt_dies) ([a-z0-9-]+)`)
+	attemptCall = regexp.MustCompile(`(?m)^\s*(?:attempt|attempt_begin|attempt_dies|attempt_denied) ([a-z0-9-]+)`)
 	attemptEach = regexp.MustCompile(`(?m)^\s*attempt_each ([a-z0-9-]+)`)
 	attemptEcho = regexp.MustCompile(`(?m)ATTEMPT ([a-z0-9-]+) (?:worked|refused|untestable)`)
 )

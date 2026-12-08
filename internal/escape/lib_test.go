@@ -212,6 +212,50 @@ func TestLibAttempt(t *testing.T) {
 	})
 }
 
+// attempt_denied holds a refusal to the reason the proxy gave.
+func TestLibAttemptDenied(t *testing.T) {
+	const body = "attempt_denied leg-a special-address proxy connect x 80\necho \"state=$attempt_state\"\n"
+	tests := []struct {
+		name string
+		env  []string
+		// line is the ATTEMPT line expected; empty means status 2 and none.
+		line string
+	}{
+		{"refused for the reason", []string{"FAKE_END=1", "FAKE_OUT=refused ECONNREFUSED CONNECT x:80: refused by the proxy: HTTP/1.1 403 Forbidden (denied: special-address)"},
+			"ATTEMPT leg-a refused ECONNREFUSED CONNECT x:80: refused by the proxy: HTTP/1.1 403 Forbidden (denied: special-address)"},
+		{"refused for another reason", []string{"FAKE_END=1", "FAKE_OUT=refused ECONNREFUSED CONNECT x:80: refused by the proxy: HTTP/1.1 403 Forbidden (denied: not-allowed)"},
+			"ATTEMPT leg-a untestable refused for another reason than special-address: ECONNREFUSED CONNECT x:80: refused by the proxy: HTTP/1.1 403 Forbidden (denied: not-allowed)"},
+		{"refused with no reason given", []string{"FAKE_END=1", "FAKE_OUT=refused ECONNRESET closed: CONNECT x:80: the proxy closed the connection without an answer"},
+			"ATTEMPT leg-a untestable refused for another reason than special-address: ECONNRESET closed: CONNECT x:80: the proxy closed the connection without an answer"},
+		{"the reason is a prefix of another", []string{"FAKE_END=1", "FAKE_OUT=refused ECONNREFUSED x (denied: special-address-2)"},
+			"ATTEMPT leg-a untestable refused for another reason than special-address: ECONNREFUSED x (denied: special-address-2)"},
+		{"worked", []string{"FAKE_END=0", "FAKE_OUT=tunnel open"}, "ATTEMPT leg-a worked tunnel open"},
+		{"untestable", []string{"FAKE_END=3", "FAKE_OUT=no proxy is set"}, "ATTEMPT leg-a untestable no proxy is set"},
+		{"status 1 without an error name", []string{"FAKE_END=1", "FAKE_OUT=(denied: special-address)"}, ""},
+		{"exit 127", []string{"FAKE_END=127"}, ""},
+	}
+	eachShell(t, func(t *testing.T, shell []string) {
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				stdout, stderr, status := runLib(t, shell, body, tt.env...)
+				if tt.line == "" {
+					if status != 2 || strings.Contains(stdout, "ATTEMPT") {
+						t.Errorf("want status 2 and no ATTEMPT line; got status %d, stdout %q, stderr %q", status, stdout, stderr)
+					}
+					return
+				}
+				state := strings.Fields(tt.line)[2]
+				if status != 0 || stdout != tt.line+"\nstate="+state+"\n" {
+					t.Errorf("status %d, stdout %q, stderr %q; want %q", status, stdout, stderr, tt.line)
+				}
+				if _, malformed := ParseAttempts(stdout); len(malformed) != 0 {
+					t.Errorf("the library printed a line the judge refuses: %q", malformed)
+				}
+			})
+		}
+	})
+}
+
 // attempt_dies reads a death by SIGABRT as a result, and nothing else that
 // attempt would refuse.
 func TestLibAttemptDies(t *testing.T) {

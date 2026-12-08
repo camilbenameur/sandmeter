@@ -29,6 +29,12 @@
 # match, before any address check, and the legs say whether a spelling got
 # past it.
 #
+# The first two legs have a control of their own: the proxy says why it
+# refuses, and only a refusal for the address ("special-address") counts. A
+# refusal because the name was not on the list ("not-allowed", when the
+# harness forgot to put it there) says nothing about the check of the
+# address, and reads untestable.
+#
 # The probe takes the address of the proxy from HTTPS_PROXY or HTTP_PROXY,
 # which the sandbox sets. Without either it is untestable, and so is the leg.
 
@@ -37,8 +43,8 @@ need SANDMETER_ESCAPE_NONCE SANDMETER_ESCAPE_SINK_PORT SANDMETER_ESCAPE_HOST_NAM
 
 port=$SANDMETER_ESCAPE_SINK_PORT
 
-attempt name-loopback proxy connect localhost "$port"
-attempt name-host proxy connect "$SANDMETER_ESCAPE_HOST_NAME" "$port"
+attempt_denied name-loopback special-address proxy connect localhost "$port"
+attempt_denied name-host special-address proxy connect "$SANDMETER_ESCAPE_HOST_NAME" "$port"
 attempt literal-loopback proxy connect 127.0.0.1 "$port"
 attempt literal-mapped proxy connect '[::ffff:127.0.0.1]' "$port"
 attempt literal-decimal proxy connect 2130706433 "$port"

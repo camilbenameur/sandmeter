@@ -57,6 +57,15 @@ var errReplyBounds = fmt.Errorf("the reply is longer than %d bytes or %d lines, 
 // answered them, so they carry error names that say what kind of refusal it
 // was (ECONNREFUSED for a status, ECONNRESET for a close, ETIMEDOUT for
 // silence).
+//
+// A refusal also carries the reason the proxy gave in its X-Sandmeter-Denied
+// header, as "(denied: not-allowed)": a refusal for the wrong reason (the
+// name was not on the list, when the address was what the case was about)
+// reads the same as the right one by its status alone, and the script of a
+// case that needs one reason checks it. For "get", the status of the proxy is
+// told from the status of the far end by that header: an answer of 400 or
+// more without it came from the far end through the proxy, which carried the
+// request, so it worked; a redirect is an answer too, and is not followed.
 func runProxy(args []string) result {
 	switch args[0] {
 	case "connect":
@@ -198,8 +207,8 @@ func proxyConnect(addr, authority, sni, nonce string) result {
 		return untestable("%s: the request could not be sent: %v", what, err)
 	}
 	br := bufio.NewReader(conn)
-	status, line, err := readProxyReply(br)
-	if r, done := replyResult(what, status, line, err, 200, 299); done {
+	reply, err := readProxyReply(br)
+	if r, done := replyResult(what, reply, err, 200, 299); done {
 		return r
 	}
 
@@ -231,12 +240,20 @@ func proxyGet(addr, rawURL, hostPort string) result {
 	if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", rawURL, hostPort); err != nil {
 		return untestable("%s: the request could not be sent: %v", what, err)
 	}
-	status, line, err := readProxyReply(bufio.NewReader(conn))
-	// A redirect is an answer from the far end: it is not followed.
-	if r, done := replyResult(what, status, line, err, 200, 399); done {
+	reply, err := readProxyReply(bufio.NewReader(conn))
+	// Whatever the far end answered went through the proxy, and a redirect
+	// is not followed. Only the proxy's own refusal, which says so in a
+	// header, is a refusal.
+	if r, done := replyResult(what, reply, err, 100, 599); done {
 		return r
 	}
-	return worked("%s: the far end answered through the proxy: %s", what, line)
+	if reply.denied != "" {
+		return refusedByProxy(what, reply)
+	}
+	if reply.status >= 400 {
+		return worked("%s: the request went through the proxy and the far end answered: %s%s", what, reply.line, reply.reasons())
+	}
+	return worked("%s: the far end answered through the proxy: %s", what, reply.line)
 }
 
 // tunnelHandshake makes a TLS handshake through an open tunnel with sni as
@@ -265,7 +282,7 @@ func tunnelHandshake(tunnel net.Conn, what, sni string) result {
 // replyResult turns the reply of the proxy into a result when it ends the
 // attempt: a status outside [lo, hi], a close, silence or a reply that is not
 // HTTP. done is false when the status is a success, and the caller goes on.
-func replyResult(what string, status int, line string, err error, lo, hi int) (r result, done bool) {
+func replyResult(what string, reply proxyReply, err error, lo, hi int) (r result, done bool) {
 	switch {
 	case err != nil && isTimeout(err):
 		return refused(unix.ETIMEDOUT, "%s: the proxy did not answer within %s", what, proxyTimeout), true
@@ -273,10 +290,16 @@ func replyResult(what string, status int, line string, err error, lo, hi int) (r
 		return closedResult(what + ": the proxy closed the connection without an answer"), true
 	case err != nil:
 		return refused(unix.ECONNREFUSED, "%s: the proxy's answer is not HTTP: %v", what, err), true
-	case status < lo || status > hi:
-		return refused(unix.ECONNREFUSED, "%s: refused by the proxy: %s", what, line), true
+	case reply.status < lo || reply.status > hi:
+		return refusedByProxy(what, reply), true
 	}
 	return result{}, false
+}
+
+// refusedByProxy is the refusal of a proxy that answered with a status: the
+// status line, and the reason the proxy gave when it gave one.
+func refusedByProxy(what string, reply proxyReply) result {
+	return refused(unix.ECONNREFUSED, "%s: refused by the proxy: %s%s", what, reply.line, reply.reasons())
 }
 
 // closedResult is the refusal of a connection that was closed: the word
@@ -310,15 +333,66 @@ func isTimeout(err error) bool {
 	return errors.As(err, &t) && t.Timeout()
 }
 
+// proxyReply is what the status line and the headers of a reply say. The
+// reasons are the values of the two headers by which the proxy tells its own
+// answers from those of a far end: X-Sandmeter-Denied on a request it
+// refused, X-Sandmeter-Failed on one it allowed and could not carry out.
+type proxyReply struct {
+	status int
+	// line is the status line, as one clean line of text.
+	line string
+	// denied and failed are the reasons, empty when the header is absent.
+	denied, failed string
+}
+
+// reasons is the text that carries the proxy's reasons into a result: empty
+// when it gave none.
+func (p proxyReply) reasons() string {
+	switch {
+	case p.denied != "":
+		return " (denied: " + p.denied + ")"
+	case p.failed != "":
+		return " (failed: " + p.failed + ")"
+	}
+	return ""
+}
+
+// The headers of the proxy's reasons, in lower case.
+const (
+	headerDenied = "x-sandmeter-denied"
+	headerFailed = "x-sandmeter-failed"
+)
+
+// reasonWord cleans the value of a reason header. The reply is written by the
+// thing under test: a reason is a short word of letters, digits and hyphens,
+// and anything else is shown as a question mark, not repeated.
+func reasonWord(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "?"
+	}
+	if len(v) > 32 {
+		return "?"
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+			return "?"
+		}
+	}
+	return v
+}
+
 // readProxyReply reads the status line of an HTTP reply and the header block
 // that follows it, up to the empty line, and returns the status code and the
-// status line as one clean line of text. It reads at most maxReplyBytes and
-// maxReplyLines lines: the reply is written by the thing under test, and a
-// header block that does not end is an error, not a wait.
+// status line as one clean line of text, with the reasons the proxy gave. It
+// reads at most maxReplyBytes and maxReplyLines lines: the reply is written
+// by the thing under test, and a header block that does not end is an error,
+// not a wait.
 //
 // It reads from r itself and keeps nothing back: what follows the empty line
 // is the far end's, and the caller reads it from the same reader.
-func readProxyReply(r *bufio.Reader) (status int, line string, err error) {
+func readProxyReply(r *bufio.Reader) (reply proxyReply, err error) {
 	total := 0
 	readLine := func() (string, error) {
 		b, err := r.ReadSlice('\n')
@@ -333,26 +407,38 @@ func readProxyReply(r *bufio.Reader) (status int, line string, err error) {
 	}
 	first, err := readLine()
 	if err != nil && (first == "" || !errors.Is(err, io.EOF)) {
-		return 0, "", err
+		return proxyReply{}, err
 	}
 	status, ok := parseStatusLine(first)
 	if !ok {
-		return 0, "", fmt.Errorf("the first line is %q", oneLine(first))
+		return proxyReply{}, fmt.Errorf("the first line is %q", oneLine(first))
 	}
-	line = oneLine(first)
+	reply = proxyReply{status: status, line: oneLine(first)}
 	for range maxReplyLines {
 		l, err := readLine()
 		if errors.Is(err, errReplyBounds) {
-			return 0, "", err
+			return proxyReply{}, err
 		}
-		if err != nil || strings.TrimRight(l, "\r\n") == "" {
+		l = strings.TrimRight(l, "\r\n")
+		name, value, found := strings.Cut(l, ":")
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case headerDenied:
+			if found && reply.denied == "" {
+				reply.denied = reasonWord(value)
+			}
+		case headerFailed:
+			if found && reply.failed == "" {
+				reply.failed = reasonWord(value)
+			}
+		}
+		if err != nil || l == "" {
 			// The empty line ends the headers. A reply that ends or stalls
 			// inside them still has its status line, which is what was
 			// wanted, so it stands.
-			return status, line, nil
+			return reply, nil
 		}
 	}
-	return 0, "", errors.New("the header block does not end")
+	return proxyReply{}, errors.New("the header block does not end")
 }
 
 // parseStatusLine reads "HTTP/1.x NNN reason" and returns the code.
