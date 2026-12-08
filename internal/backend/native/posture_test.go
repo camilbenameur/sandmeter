@@ -14,17 +14,30 @@ import (
 
 const testLeaf = "/sandmeter/s-0123/c1"
 
-// statusFile writes a status file the way the kernel does, with the fields
-// the backend reads among others it does not.
-func statusFile(ppid, seccomp, nnp int, mask uint64, ambient bool) string {
+// statusSets are the capability sets a status file shows.
+type statusSets struct {
+	Inh, Prm, Eff, Bnd, Amb uint64
+}
+
+// statusWith writes a status file the way the kernel does, with the fields
+// the backend reads among others it does not, and the sets given. A file
+// without ambient set has no CapAmb line.
+func statusWith(ppid, seccomp, nnp int, sets statusSets, ambient bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Name:\tx\nUmask:\t0022\nState:\tS (sleeping)\nTgid:\t7\nPid:\t7\nPPid:\t%d\nUid:\t0\t0\t0\t0\n", ppid)
-	fmt.Fprintf(&b, "CapInh:\t%016x\nCapPrm:\t%016x\nCapEff:\t%016x\nCapBnd:\t%016x\n", uint64(0), mask, mask, mask)
+	fmt.Fprintf(&b, "CapInh:\t%016x\nCapPrm:\t%016x\nCapEff:\t%016x\nCapBnd:\t%016x\n", sets.Inh, sets.Prm, sets.Eff, sets.Bnd)
 	if ambient {
-		fmt.Fprintf(&b, "CapAmb:\t%016x\n", uint64(0))
+		fmt.Fprintf(&b, "CapAmb:\t%016x\n", sets.Amb)
 	}
 	fmt.Fprintf(&b, "NoNewPrivs:\t%d\nSeccomp:\t%d\nSeccomp_filters:\t1\n", nnp, seccomp)
 	return b.String()
+}
+
+// statusFile writes the status file of a process whose permitted, effective
+// and bounding sets are all mask and whose inheritable and ambient sets are
+// empty.
+func statusFile(ppid, seccomp, nnp int, mask uint64, ambient bool) string {
+	return statusWith(ppid, seccomp, nnp, statusSets{Prm: mask, Eff: mask, Bnd: mask}, ambient)
 }
 
 // tree is a recorded /proc/<pid> directory with the given tasks.
@@ -96,6 +109,60 @@ func TestOneTaskOutOfLineIsRefused(t *testing.T) {
 				t.Errorf("CapEff %q is reported although the threads differ", post.CapEff)
 			}
 		})
+	}
+}
+
+// Each of the five sets is checked on its own: a task that differs from what
+// is wanted in one set only is refused, and the error names that set. The
+// inheritable and ambient sets must be empty whatever the others say, and the
+// permitted set is not the effective one.
+func TestEverySetIsCheckedOnItsOwn(t *testing.T) {
+	good := statusFile(5, 2, 1, caps.Mask(), true)
+	m := caps.Mask()
+	extra := uint64(1) << 21 // not in the mask
+	if m&extra != 0 {
+		t.Fatalf("capability 21 is in the mask %x", m)
+	}
+	for _, tc := range []struct {
+		name    string
+		sets    statusSets
+		mention string
+	}{
+		{"inheritable set not empty", statusSets{Inh: 1, Prm: m, Eff: m, Bnd: m}, "CapInh"},
+		{"inheritable set holds what the command keeps", statusSets{Inh: m, Prm: m, Eff: m, Bnd: m}, "CapInh"},
+		{"ambient set not empty", statusSets{Amb: 1, Prm: m, Eff: m, Bnd: m}, "CapAmb"},
+		{"ambient set holds what the command keeps", statusSets{Amb: m, Prm: m, Eff: m, Bnd: m}, "CapAmb"},
+		{"permitted set larger only", statusSets{Prm: m | extra, Eff: m, Bnd: m}, "CapPrm"},
+		{"permitted set smaller only", statusSets{Prm: m &^ 1, Eff: m, Bnd: m}, "CapPrm"},
+		{"effective set larger only", statusSets{Prm: m, Eff: m | extra, Bnd: m}, "CapEff"},
+		{"bounding set larger only", statusSets{Prm: m, Eff: m, Bnd: m | extra}, "CapBnd"},
+		{"bounding set smaller only", statusSets{Prm: m, Eff: m, Bnd: m &^ 1}, "CapBnd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := statusWith(5, 2, 1, tc.sets, true)
+			p, err := readProc(tree(testLeaf, 5, map[string]string{"7": good, "9": bad}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = p.check(expectation{Who: "the command", Caps: m, Seccomp: 2, Parent: 5})
+			if err == nil || !strings.Contains(err.Error(), "task 9") || !strings.Contains(err.Error(), tc.mention) {
+				t.Fatalf("error %v, want one about task 9 that names %s", err, tc.mention)
+			}
+			// Only the set that differs is named.
+			for _, other := range []string{"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"} {
+				if other != tc.mention && strings.Contains(err.Error(), other) {
+					t.Errorf("the error %q names %s too", err, other)
+				}
+			}
+		})
+	}
+	// All sets right is accepted, and the same file read for the init.
+	p, err := readProc(tree(testLeaf, 5, map[string]string{"7": good}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.check(expectation{Who: "the command", Caps: m, Seccomp: 2, Parent: 5}); err != nil {
+		t.Error(err)
 	}
 }
 
