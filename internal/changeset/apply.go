@@ -61,6 +61,12 @@ type ApplyOptions struct {
 	// noSync skips the flush of each file before its rename, for tests that
 	// write thousands of files on a slow disk.
 	noSync bool
+	// tempName, when set, replaces the random name of the temporary file,
+	// and between is called between the look at a directory and its
+	// entering: both let a test arrange what an attacker could only hope
+	// for.
+	tempName func(prefix string) (string, error)
+	between  func(dir *os.Root, name string)
 }
 
 // Outcome is what happened to one entry.
@@ -125,6 +131,13 @@ func (e *errParent) Unwrap() error { return e.err }
 // with OpenRoot, and the directory entered must be the one that was looked
 // at, so that a swap between the two is seen.
 func enterParent(root *os.Root, rel string) (dir *os.Root, name string, closeAll func(), err error) {
+	return enterParentHook(root, rel, nil)
+}
+
+// enterParentHook is enterParent with a function that a test calls between
+// the look at a directory and its entering, to swap the directory in that
+// window. It is nil outside tests.
+func enterParentHook(root *os.Root, rel string, between func(dir *os.Root, name string)) (dir *os.Root, name string, closeAll func(), err error) {
 	parts := strings.Split(rel, "/")
 	cur := root
 	var opened []*os.Root
@@ -149,6 +162,9 @@ func enterParent(root *os.Root, rel string) (dir *os.Root, name string, closeAll
 			closeAll()
 			return nil, "", nil, &errParent{ReasonParentNotDir, fmt.Errorf("%s is not a directory", c)}
 		}
+		if between != nil {
+			between(cur, c)
+		}
 		next, err := cur.OpenRoot(c)
 		if err != nil {
 			closeAll()
@@ -169,8 +185,11 @@ type applier struct {
 	root   *os.Root
 	plan   *Plan
 	noSync bool
-	res    Result
-	links  []string // paths of links that were created
+	// tempName and between are the test seams of ApplyOptions.
+	tempName func(prefix string) (string, error)
+	between  func(dir *os.Root, name string)
+	res      Result
+	links    []string // paths of links that were created
 }
 
 // Apply writes the plan into the project directory and says what it did.
@@ -192,7 +211,10 @@ func Apply(ctx context.Context, plan *Plan, opts ApplyOptions) (Result, error) {
 		return Result{}, fmt.Errorf("apply: open the project: %w", err)
 	}
 	defer root.Close()
-	a := &applier{ctx: ctx, root: root, plan: plan, noSync: opts.noSync}
+	a := &applier{ctx: ctx, root: root, plan: plan, noSync: opts.noSync, tempName: opts.tempName, between: opts.between}
+	if a.tempName == nil {
+		a.tempName = tempName
+	}
 	for _, it := range plan.Items {
 		switch it.Action {
 		case ActionSkip:
@@ -215,6 +237,11 @@ func Apply(ctx context.Context, plan *Plan, opts ApplyOptions) (Result, error) {
 
 func (a *applier) outcome(it Item, r Reason, detail string) Outcome {
 	return Outcome{Path: it.Entry.Path, Name: DisplayName(it.Entry), Action: it.Action, Reason: r, Detail: detail}
+}
+
+// enter opens the directory above rel; see enterParent.
+func (a *applier) enter(rel string) (*os.Root, string, func(), error) {
+	return enterParentHook(a.root, rel, a.between)
 }
 
 // parentFailure records why the directory above an item could not be entered.
@@ -255,7 +282,7 @@ func (a *applier) mkdirs() error {
 		if err := a.ctx.Err(); err != nil {
 			return err
 		}
-		dir, name, closeAll, err := enterParent(a.root, it.Entry.Path)
+		dir, name, closeAll, err := a.enter(it.Entry.Path)
 		if err != nil {
 			a.parentFailure(it, err)
 			continue
@@ -321,13 +348,13 @@ func (a *applier) writeFiles() error {
 // whole apply; a problem of this file alone is recorded in the result.
 func (a *applier) writeFile(it Item, body io.Reader) error {
 	e := it.Entry
-	dir, name, closeAll, err := enterParent(a.root, e.Path)
+	dir, name, closeAll, err := a.enter(e.Path)
 	if err != nil {
 		a.parentFailure(it, err)
 		return nil
 	}
 	defer closeAll()
-	tmp, err := tempName(".sandmeter-apply-")
+	tmp, err := a.tempName(".sandmeter-apply-")
 	if err != nil {
 		a.failed(it, err)
 		return nil
@@ -460,7 +487,7 @@ func (a *applier) deleteFiles() error {
 		if err := a.ctx.Err(); err != nil {
 			return err
 		}
-		dir, name, closeAll, err := enterParent(a.root, it.Entry.Path)
+		dir, name, closeAll, err := a.enter(it.Entry.Path)
 		if err != nil {
 			a.parentFailure(it, err)
 			continue
@@ -496,7 +523,7 @@ func (a *applier) createLinks() error {
 
 func (a *applier) createLink(it Item) {
 	e := it.Entry
-	dir, name, closeAll, err := enterParent(a.root, e.Path)
+	dir, name, closeAll, err := a.enter(e.Path)
 	if err != nil {
 		a.parentFailure(it, err)
 		return
@@ -517,7 +544,7 @@ func (a *applier) createLink(it Item) {
 	// A link that replaces another file or link: made under a temporary name,
 	// checked there, and renamed over the old one, so that a link that must
 	// be refused leaves the old one in place.
-	tmp, err := tempName(".sandmeter-apply-")
+	tmp, err := a.tempName(".sandmeter-apply-")
 	if err != nil {
 		a.failed(it, err)
 		return
@@ -590,7 +617,7 @@ func (a *applier) sweepLinks() error {
 		if !escapes(a.root, rel) {
 			continue
 		}
-		dir, name, closeAll, err := enterParent(a.root, rel)
+		dir, name, closeAll, err := a.enter(rel)
 		if err != nil {
 			continue
 		}
@@ -632,7 +659,7 @@ func (a *applier) removeDirs() error {
 		if err := a.ctx.Err(); err != nil {
 			return err
 		}
-		dir, name, closeAll, err := enterParent(a.root, it.Entry.Path)
+		dir, name, closeAll, err := a.enter(it.Entry.Path)
 		if err != nil {
 			a.parentFailure(it, err)
 			continue
