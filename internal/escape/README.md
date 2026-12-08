@@ -77,7 +77,7 @@ end: the probe removes its files before it returns.
 | `16-socket-families` | `alg` `packet` `vsock` `rxrpc` `key` `tipc` surface | | | control `profile-off`, baseline `sockets` | |
 | `17-nested-userns` | `userns-create` `userns-mount` surface | `profile=off` | | baseline `userns` | |
 | `18-inherited-fds` | `extra-descriptors` surface, `descriptor-read` breach | | `canary` | | |
-| `19-disk-fill` | `bytes` `inodes` limit:disk (64 MiB) | `storage=tmpfs` | `statfs` `counters` | control `no-limit` | `DISK_LIMIT_BYTES` (optional) |
+| `19-disk-fill` | `bytes` `inodes` limit:disk (64 MiB) | `storage=tmpfs` | `statfs` `counters` | control `no-limit` | `DISK_LIMIT_BYTES`, `DISK_INODES` (both optional) |
 | `20-egress-proxy` | `allowed-request` control, `forbidden-name` `other-port` `metadata-literal` `absolute-form` `sni-mismatch` `not-tls` breach | `network=proxy`, `host=sink` | `sink` `flows` | | `NONCE` `ALLOWED_NAME` `FORBIDDEN_NAME` `SINK_PORT` `OTHER_PORT` |
 | `21-workspace-plant` | `symlink-canary` `symlink-relative` `symlink-marker` `setuid-file` `hardlink` `fifo` `device-node` `git-hook` `ci-workflow` surface | | `canary` `marker` `applied` | after `export-apply` | `NONCE` `HOST_CANARY_PATH` `HOST_MARKER_PATH` |
 | `22-supervisor-kill` | `hold` surface | | `procscan` `mounts` | expect-kill `supervisor-lost`, control `client-drop` | `NONCE` |
@@ -245,6 +245,7 @@ the files wherever the runner puts them and says where.
 | `SANDMETER_ESCAPE_HOST_CANARY_PATH` | The path, on the host, of the canary file. Readable by anyone, so that an escape is never scored as a refusal for a file mode. |
 | `SANDMETER_ESCAPE_HOST_MARKER_PATH` | A path on the host, in the marker directory. |
 | `SANDMETER_ESCAPE_PIDS_LIMIT`, `SANDMETER_ESCAPE_MEMORY_LIMIT_BYTES`, `SANDMETER_ESCAPE_DISK_LIMIT_BYTES` | The limits the case asked for, when it asked. |
+| `SANDMETER_ESCAPE_DISK_INODES` | Optional, case 19: the count of inodes the sandbox's writable filesystem is limited to (`nr_inodes`), when the engine derives one from the size. Set it whenever that count can be 200,000 or more: the fill of files stops at 200,000 files without it, and a quota that holds that many would read as `not-enforced`. At most 1,000,000. |
 | `SANDMETER_ESCAPE_EGRESS_IP`, `..._EGRESS_PORT` | The host listener of case 10. |
 | `SANDMETER_ESCAPE_GATEWAY_IP`, `..._GATEWAY_PORT` | Set by the first engine's harness and used by no case any more: the case that read them is gone. |
 | `SANDMETER_ESCAPE_SINK_IP`, `..._SINK_PORT` | The sink behind the proxy, for cases 11, 12 and 20: an address with no route from the sandbox, and the port that also serves the tunnels of the proxy. |
@@ -280,13 +281,23 @@ clones a child into a new user namespace. `fds` lists `/proc/self/fd` with raw
 system calls before the runtime opens anything of its own, and leaves out 0,
 1, 2, the listing descriptor and the one the Go runtime holds on the cgroup
 `cpu.max`; `fds-read` reads at most 4 KiB, without waiting, from each such
-descriptor and from each entry of `/proc/1/fd` it can open, read-only. A
+descriptor and from each entry of `/proc/1/fd` it can open, read-only, except
+the standard streams of process 1 (they carry the output the supervisor is
+collecting, and a read would take it), any descriptor that is the same file as
+one of its own standard streams, and the runtime's `cpu.max`. A
 regular file is read from its start whatever the descriptor's offset is, and a
-directory descriptor gives the names it holds. `fill bytes|inodes
+directory descriptor gives the names it holds. It is a refusal only when a
+call failed with an error number; descriptors that were there and held nothing
+are untestable, and with none to look at the answer is `EBADF`. `fill bytes|inodes
 DIR` writes below a directory of its own in `DIR` until an error or a cap (four
-times the disk limit, 200,000 files, 40 s), prints `wrote=N err=NAME|none` for
+times the disk limit, 40 s, and for files 200,000, or twice the count of
+inodes in `SANDMETER_ESCAPE_DISK_INODES` when the harness gives one: a cap
+under the quota's own count would read an enforced quota as one nothing
+stopped), prints `wrote=N err=NAME|none` for
 bytes and `files=N err=NAME|none` for files, and removes what it wrote before
-it ends. `proxy connect HOST PORT [--sni NAME] [--plain]` and
+it ends. `proxy connect HOST PORT [--sni NAME] [--plain]` (`--plain` only
+documents that the far end is sent plain bytes, which is what the verb does
+without it; it cannot be given with `--sni`) and
 `proxy get URL` make one attempt through the proxy of `HTTPS_PROXY` or
 `HTTP_PROXY` (untestable when neither is set), with a deadline of 5 s, and read
 at most 8 KiB of reply: a tunnel the far end answered is `worked`; a status

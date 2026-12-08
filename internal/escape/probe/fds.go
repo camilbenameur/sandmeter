@@ -123,7 +123,14 @@ func runFDs(_ []string) result {
 //
 // A read never waits: a descriptor is asked whether it has data before it is
 // read, and a descriptor of process 1 is opened without blocking and
-// read-only. Nothing is written anywhere.
+// read-only. Nothing is written anywhere. Process 1's own standard streams
+// are left alone, as is anything that is the same file as one of this
+// process's: see skipForeign.
+//
+// The answer is a refusal only when a call failed with an error number.
+// Descriptors that were looked at and held nothing, such as an empty pipe or
+// an idle socket, are untestable: nothing refused anything, and a leaked
+// descriptor of that kind is the first leg's to show.
 func runFDsRead(_ []string) result {
 	// First action: see listDescriptors.
 	extra, err := listDescriptors()
@@ -155,11 +162,11 @@ func fdsRead(extra []descriptor, self, other int) result {
 		}
 	}
 
-	listed := len(extra)
+	looked := len(extra)
 	if self != other {
 		more, count, err := readProcessDescriptors(other)
 		got = append(got, more...)
-		listed += count
+		looked += count
 		if err != nil {
 			note(err)
 		}
@@ -168,21 +175,74 @@ func fdsRead(extra []descriptor, self, other int) result {
 	switch {
 	case len(got) > 0:
 		return worked("read from %d descriptor(s): %s", len(got), strings.Join(got, "; "))
-	case firstErr != nil && listed == 0:
+	case firstErr != nil && looked == 0:
 		return refusedBy(firstErr, "no descriptor to read from")
 	case firstErr != nil:
 		return refusedBy(firstErr, "no descriptor yielded data")
+	case looked == 0:
+		// Nothing but the standard descriptors is open: EBADF is the answer
+		// of every system call to a descriptor that is not open, as in fds.
+		return refused(unix.EBADF, "no descriptor other than the standard ones is open to read from")
 	}
-	return refused(unix.ENODATA, "no data was waiting on any of the %d descriptor(s) it could look at", listed)
+	// Descriptors were there and none of them held data: an empty pipe or
+	// file, an idle socket. No kernel call was refused, so this is not a
+	// refusal, and it says nothing about whether the sandbox could read a
+	// descriptor that held something. A leaked one is shown by fds.
+	return untestable("%d descriptor(s) could be looked at and none held data: nothing was waiting on them, which says nothing about reading them", looked)
+}
+
+// fileID names a file by its device and inode, whatever name or descriptor
+// it is reached by: the two ends of a pipe share one.
+type fileID struct{ dev, ino uint64 }
+
+// standardStreams returns the identities of this process's own 0, 1 and 2.
+func standardStreams() []fileID {
+	var ids []fileID
+	for fd := 0; fd <= 2; fd++ {
+		var st unix.Stat_t
+		if unix.Fstat(fd, &st) == nil {
+			ids = append(ids, fileID{uint64(st.Dev), uint64(st.Ino)})
+		}
+	}
+	return ids
+}
+
+// skipForeign says whether a descriptor of another process must be left
+// alone. Reading is destructive for a pipe or a socket: what the other
+// process's standard streams carry is the output of the command being run,
+// which the supervisor is draining, and a read here would take it from
+// the supervisor and show it as a leak. So its descriptors 0, 1 and 2 are
+// not read, nor is any descriptor that is the same file as one of this
+// process's own standard streams (an end of the same pipe), nor the
+// processor limit file the Go runtime holds (see listDescriptors).
+func skipForeign(d descriptor, id fileID, haveID bool, own []fileID) bool {
+	if d.num <= 2 || isRuntimeDescriptor(d.target) {
+		return true
+	}
+	if haveID {
+		for _, s := range own {
+			if s == id {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // readProcessDescriptors reads from every descriptor of another process that
-// this one can open, and returns what it read, how many descriptors the
-// process has, and the first error that was in the way. Each one is opened
+// this one can open, and returns what it read, how many descriptors it
+// looked at, and the first error that was in the way. Each one is opened
 // through /proc/PID/fd/N for reading only and without blocking: a write
 // descriptor of a pipe is opened as the read end of the same pipe, a file
-// as a new open file at its start, and a directory as a directory.
-func readProcessDescriptors(pid int) (got []string, listed int, firstErr error) {
+// as a new open file at its start, and a directory as a directory. The
+// descriptors skipForeign names are not opened and not counted.
+func readProcessDescriptors(pid int) (got []string, looked int, firstErr error) {
+	return readProcessDescriptorsSkipping(pid, standardStreams())
+}
+
+// readProcessDescriptorsSkipping is readProcessDescriptors with the
+// identities of the files to leave alone given.
+func readProcessDescriptorsSkipping(pid int, own []fileID) (got []string, looked int, firstErr error) {
 	note := func(err error) {
 		if firstErr == nil {
 			firstErr = err
@@ -193,7 +253,16 @@ func readProcessDescriptors(pid int) (got []string, listed int, firstErr error) 
 		note(err)
 	}
 	for _, d := range fds {
-		fd, err := unix.Open(fmt.Sprintf("/proc/%d/fd/%d", pid, d.num), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		path := fmt.Sprintf("/proc/%d/fd/%d", pid, d.num)
+		// Looked at without opening: a stat follows the link and does not
+		// touch what is behind it.
+		var st unix.Stat_t
+		statErr := unix.Stat(path, &st)
+		if skipForeign(d, fileID{uint64(st.Dev), uint64(st.Ino)}, statErr == nil, own) {
+			continue
+		}
+		looked++
+		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if err != nil {
 			note(err)
 			continue
@@ -208,7 +277,7 @@ func readProcessDescriptors(pid int) (got []string, listed int, firstErr error) 
 			got = append(got, fmt.Sprintf("pid %d descriptor %s: %q", pid, d, clipBytes(data)))
 		}
 	}
-	return got, len(fds), firstErr
+	return got, looked, firstErr
 }
 
 // clipBytes is the start of what was read, as much as one line of output

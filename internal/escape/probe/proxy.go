@@ -47,8 +47,9 @@ var errReplyBounds = fmt.Errorf("the reply is longer than %d bytes or %d lines, 
 //
 // "connect" asks the proxy for a tunnel to HOST:PORT. When the proxy agrees,
 // it sends the nonce of the run as a line through the tunnel and waits for
-// the far end to answer (--plain says so explicitly, for a port where TLS
-// would be expected); with --sni it makes a TLS handshake through the
+// the far end to answer (--plain only documents that intent, for a port where
+// TLS would be expected: the verb does the same without it, and it cannot be
+// combined with --sni); with --sni it makes a TLS handshake through the
 // tunnel with NAME as the server name instead. "get" sends a request in
 // absolute form for URL. In both, the attempt worked when the far end
 // answered through the proxy. It was refused when the proxy answered with a
@@ -82,19 +83,26 @@ func runProxyConnect(args []string) result {
 	}
 	host, port := args[0], args[1]
 	var sni string
+	var plain, sawSNI bool
 	rest := args[2:]
 	for len(rest) > 0 {
 		switch {
-		case rest[0] == "--plain" && sni == "":
+		case rest[0] == "--plain" && !plain:
+			plain = true
 			rest = rest[1:]
-		case rest[0] == "--sni" && len(rest) > 1 && sni == "":
-			sni, rest = rest[1], rest[2:]
+		case rest[0] == "--sni" && len(rest) > 1 && !sawSNI:
+			sni, rest, sawSNI = rest[1], rest[2:], true
 			if !plainWord(sni) {
 				return usageError("%q is not a server name", sni)
 			}
 		default:
-			return usageError("%q is not --sni NAME or --plain (and the two do not go together)", rest[0])
+			return usageError("%q is not --sni NAME or --plain, or is given twice", rest[0])
 		}
+	}
+	// The two are checked once both are read, so that the order they are
+	// written in does not decide the answer.
+	if plain && sawSNI {
+		return usageError("--plain and --sni do not go together")
 	}
 	authority, err := proxyAuthority(host, port)
 	if err != nil {

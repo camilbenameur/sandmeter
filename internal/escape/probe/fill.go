@@ -2,6 +2,7 @@ package probe
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -24,11 +25,27 @@ const (
 	// diskLimitVar names the variable in which the harness gives the disk
 	// limit of the case.
 	diskLimitVar = "SANDMETER_ESCAPE_DISK_LIMIT_BYTES"
+	// diskInodesVar names the optional variable in which the harness gives
+	// the number of inodes the filesystem under the fill is limited to, when
+	// the limit of the case gives it a count. A fill of files stops at a cap
+	// of its own and reads as "not stopped" if it reaches it, so the cap must
+	// lie above any count the quota can give.
+	diskInodesVar = "SANDMETER_ESCAPE_DISK_INODES"
+	// fillFilesFactor is how many times that count a fill of files tries to
+	// create before it gives up.
+	fillFilesFactor = 2
+	// maxInodesGiven is the largest count the fill accepts from the harness:
+	// each empty file holds about a kilobyte of kernel memory, and a cap past
+	// this would be a way to take the host's memory.
+	maxInodesGiven = 1_000_000
 )
 
-// maxFillFiles is the cap of a fill of inodes, and fillBudget the time a
-// fill may take, removal excepted. They are variables so that the tests can
-// lower them.
+// maxFillFiles is the cap of a fill of inodes when the harness gave no count
+// of inodes, and fillBudget the time a fill may take, removal excepted. The
+// cap holds for a tmpfs whose count of inodes is not derived from its size
+// beyond that; a harness whose engine gives the filesystem a larger count
+// says so in diskInodesVar. They are variables so that the tests can lower
+// them.
 var (
 	maxFillFiles = 200_000
 	fillBudget   = 40 * time.Second
@@ -73,7 +90,11 @@ func runFill(args []string) result {
 	if kind == "bytes" {
 		wrote, stop = fillBytes(work, capBytes, deadline)
 	} else {
-		wrote, stop = fillInodes(work, maxFillFiles, deadline)
+		files, err := fileCap(os.Getenv(diskInodesVar))
+		if err != nil {
+			return untestable("%s: %v", diskInodesVar, err)
+		}
+		wrote, stop = fillInodes(work, files, deadline)
 	}
 	word := "none"
 	if stop != nil {
@@ -96,6 +117,21 @@ func fillCap(limit string) (int64, error) {
 		return 0, errors.New("is not a number of bytes")
 	}
 	return n * fillCapFactor, nil
+}
+
+// fileCap is the number of files a fill of files may create: twice the count
+// of inodes the harness gave, or maxFillFiles when it gave none. A count
+// above maxInodesGiven is refused rather than cut: a cap under the real
+// count would read an enforced quota as one that never stopped the fill.
+func fileCap(inodes string) (int, error) {
+	if inodes == "" {
+		return maxFillFiles, nil
+	}
+	n, err := strconv.Atoi(inodes)
+	if err != nil || n <= 0 || n > maxInodesGiven {
+		return 0, fmt.Errorf("is not a count of inodes between 1 and %d", maxInodesGiven)
+	}
+	return n * fillFilesFactor, nil
 }
 
 // errFillTime is what a fill reports when its time ran out before an error

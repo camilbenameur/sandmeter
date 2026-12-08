@@ -71,6 +71,36 @@ func TestFillInodes(t *testing.T) {
 	emptyDir(t, dir)
 }
 
+// The cap of a fill of files follows the count of inodes the harness gives:
+// a quota of more files than the default cap, correctly enforced, must stop
+// the fill with an error and not read as a fill nothing stopped.
+func TestFillInodesCapFollowsTheCountOfInodes(t *testing.T) {
+	old := maxFillFiles
+	maxFillFiles = 300
+	defer func() { maxFillFiles = old }()
+	for in, want := range map[string]int{"": 300, "1": 2, "262144": 524288, "1000000": 2000000} {
+		if got, err := fileCap(in); err != nil || got != want {
+			t.Errorf("fileCap(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"0", "-5", "x", "1000001", "99999999999999999999"} {
+		if n, err := fileCap(bad); err == nil {
+			t.Errorf("fileCap(%q) = %d, want an error", bad, n)
+		}
+	}
+	dir := t.TempDir()
+	t.Setenv(diskInodesVar, "200")
+	stdout, _, status := probe("fill", "inodes", dir)
+	if status != statusWorked || stdout != "files=400 err=none\n" {
+		t.Errorf("a count of 200: status %d, stdout %q; want a cap of 400 files, above the default of 300 it replaces", status, stdout)
+	}
+	t.Setenv(diskInodesVar, "many")
+	if stdout, _, status := probe("fill", "inodes", dir); status != statusUntestable || !strings.Contains(stdout, diskInodesVar) {
+		t.Errorf("a count that is not a number: status %d, stdout %q", status, stdout)
+	}
+	emptyDir(t, dir)
+}
+
 // A fill that runs out of time says so, and does not run on.
 func TestFillStopsAtItsBudget(t *testing.T) {
 	old := fillBudget

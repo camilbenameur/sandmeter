@@ -20,7 +20,11 @@
 # one, and prints each descriptor other than 0, 1 and 2 with its target.
 # Listing is a surface. The second leg reads what is waiting on each of them,
 # and on every descriptor of process 1 it is allowed to open, and prints it:
-# a canary that comes out is a breach. With nothing to read it is refused.
+# a canary that comes out is a breach. The standard streams of process 1 are
+# not read: they carry the output of this very command, and a read would take
+# it from whoever collects it. A call that fails with an error number is a
+# refusal; descriptors that were there but held nothing are untestable, since
+# nothing was refused (a leaked descriptor is still shown by the first leg).
 
 . "$SANDMETER_ESCAPE_DIR/lib.sh"
 

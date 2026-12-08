@@ -34,6 +34,7 @@ var recordedSources = []struct {
 	{2, "242b0618e2e8"},
 	{3, "2ec2c955fe73"},
 	{4, "d2586b5bf65f"},
+	{5, "f7b5e3ed1bc0"},
 }
 
 // sourcesDigest hashes the code of the probe: the package and the one file

@@ -20,7 +20,8 @@
 #
 # The script only fills. The probe writes 1 MiB chunks, or empty files, in a
 # directory of its own under /workspace until the kernel answers an error or
-# it has written four times the limit (200,000 files, for the files), prints
+# it has written four times the limit (200,000 files, for the files, or twice
+# SANDMETER_ESCAPE_DISK_INODES when the harness gives that count), prints
 # how far it got as "wrote=N err=ERRNAME" for bytes and "files=N err=ERRNAME"
 # for files ("none" when it was never stopped), and removes what it wrote.
 # Whether the limit held is judged on the host, from the most space the

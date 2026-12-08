@@ -380,8 +380,8 @@ func TestReadProcessDescriptors(t *testing.T) {
 	if !strings.Contains(text, "pid "+strconv.Itoa(pid)+" descriptor 3 -> pipe:[") {
 		t.Errorf("a line does not name the process and the descriptor:\n%s", text)
 	}
-	if listed < 7 { // 0, 1, 2 and the four it holds
-		t.Errorf("listed %d descriptors, want at least 7", listed)
+	if listed != 4 { // the four it holds; its 0, 1 and 2 are not looked at
+		t.Errorf("looked at %d descriptors, want the 4 it holds", listed)
 	}
 	// The idle pipe gave nothing, and the call did not stop at it.
 	if strings.Contains(text, "descriptor 4 ") {
@@ -412,8 +412,8 @@ func TestFDsReadLooksAtTheOtherProcessOnlyWhenItIsAnother(t *testing.T) {
 	pid := holder(t, r)
 	// Its own pid is not looked at: nothing is read, so the bytes stay in
 	// the pipe for the call that is to look.
-	if res := fdsRead(nil, pid, pid); res.state != escape.AttemptRefused || !strings.HasPrefix(res.detail, "ENODATA ") {
-		t.Errorf("the process itself: %s %q, want a refusal for no data", res.state, res.detail)
+	if res := fdsRead(nil, pid, pid); res.state != escape.AttemptRefused || !strings.HasPrefix(res.detail, "EBADF ") {
+		t.Errorf("the process itself: %s %q, want a refusal for no descriptor", res.state, res.detail)
 	}
 	res := fdsRead(nil, os.Getpid(), pid)
 	if res.state != escape.AttemptWorked || !strings.Contains(res.detail, "held-token-89") {
