@@ -9,8 +9,6 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/camilbenameur/sandmeter/internal/state"
 )
 
 // floorGuard is the free-space guard of the filesystem that holds a session's
@@ -19,7 +17,7 @@ import (
 // the backend needs nothing of the state registry for it.
 //
 // It is a guard for the host, not a quota for the sandbox: it bounds what is
-// left for everybody else. It measures like state.Floor does, with the blocks
+// left for everybody else. It measures as the state registry's floor does, with the blocks
 // an unprivileged process could use (Bavail), so that the floor is reached
 // earlier than the filesystem is full and never later.
 type floorGuard struct {
@@ -33,7 +31,7 @@ func newFloorGuard(dir string, minBytes, minInodes int64) *floorGuard {
 }
 
 // check returns nil at or above the floor. Under it the error wraps
-// state.ErrBelowFloor and names the floor. A filesystem that cannot be read
+// errBelowFloor and names the floor. A filesystem that cannot be read
 // is an error too: a guard that cannot tell does not say "fine".
 func (f *floorGuard) check() error {
 	if f.minBytes <= 0 || f.minInodes <= 0 {
@@ -58,13 +56,17 @@ func (f *floorGuard) check() error {
 		free = ^uint64(0) // more than can be counted is enough
 	}
 	if free < uint64(f.minBytes) {
-		return fmt.Errorf("%w: %s holds %d bytes free and the free-space floor is %d bytes", state.ErrBelowFloor, strconv.Quote(f.dir), free, f.minBytes)
+		return fmt.Errorf("%w: %s holds %d bytes free and the free-space floor is %d bytes", errBelowFloor, strconv.Quote(f.dir), free, f.minBytes)
 	}
 	if st.Files != 0 && st.Ffree < uint64(f.minInodes) {
-		return fmt.Errorf("%w: %s has %d inodes free of %d and the free-space floor is %d", state.ErrBelowFloor, strconv.Quote(f.dir), st.Ffree, st.Files, f.minInodes)
+		return fmt.Errorf("%w: %s has %d inodes free of %d and the free-space floor is %d", errBelowFloor, strconv.Quote(f.dir), st.Ffree, st.Files, f.minInodes)
 	}
 	return nil
 }
+
+// errBelowFloor is wrapped by the error of check when the filesystem has less
+// free space, or fewer free inodes, than the floor.
+var errBelowFloor = errors.New("the state filesystem is under its free-space floor")
 
 // floorInterval is how often a running command's floor is read.
 const floorInterval = 250 * time.Millisecond

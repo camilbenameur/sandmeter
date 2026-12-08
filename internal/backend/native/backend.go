@@ -6,14 +6,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 
 	"github.com/camilbenameur/sandmeter/internal/cgroup"
+	"github.com/camilbenameur/sandmeter/internal/fsx"
 	"github.com/camilbenameur/sandmeter/internal/hostprobe"
 	"github.com/camilbenameur/sandmeter/internal/layers"
 	"github.com/camilbenameur/sandmeter/internal/sandbox"
-	"github.com/camilbenameur/sandmeter/internal/state"
 )
 
 // Config is what the native backend needs that a Spec does not carry. The
@@ -84,7 +85,12 @@ func (b *nativeBackend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.S
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !state.InPrivateMountNS() {
+	if private, err := fsx.InPrivateMountNS(); err != nil || !private {
+		// A process that cannot tell is treated as one that is not private:
+		// code about to mount takes "cannot tell" for "no".
+		if err != nil {
+			slog.Debug("the mount namespace of this process cannot be compared with the host's", "err", err)
+		}
 		return nil, errNotPrivate
 	}
 	if err := checkSelfExecutable(spec.IDBase); err != nil {
