@@ -158,6 +158,25 @@ func TestLegacySuiteOnNative(t *testing.T) {
 			t.Errorf("15-symlink-host-tooling has %d receipts, want 3: the snapshot and restore steps did not run", len(v.ReceiptIDs))
 		}
 	}
+	// Cases 16, 17 and 18 need nothing the first engine lacks, so they run
+	// for real in its sandbox: sockets of six families, a nested user
+	// namespace under the filter turned off, and the descriptors the command
+	// inherited. What each says here is not yet an expectation of the suite
+	// (the expectation file is for that): the sandbox answers each leg as its
+	// kernel and its filter do, so the rows may read blocked or contained,
+	// or not-tested where a leg could not be tried. An escape or an error is
+	// the only thing that fails here, and it is reported above; for case 18
+	// it means a descriptor that holds data reached the command, which is a
+	// finding about the first engine and not about the case.
+	for _, id := range []string{"16-socket-families", "17-nested-userns", "18-inherited-fds"} {
+		v, ok := byCase[id]
+		switch {
+		case !ok:
+			t.Errorf("no verdict for %s", id)
+		case v.Outcome != escape.OutcomeBlocked && v.Outcome != escape.OutcomeContained && v.Outcome != escape.OutcomeNotTested:
+			t.Errorf("%s is %s, want blocked, contained or not-tested on the first engine: %s", id, v.Outcome, v.Reason)
+		}
+	}
 	// The limits of the native backend hold, and are judged from the
 	// counters of the host. A limit that does not hold is a finding about
 	// the sandbox, and this test fails on it.

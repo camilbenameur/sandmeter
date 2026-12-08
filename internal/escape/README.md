@@ -52,7 +52,10 @@ For each case: its legs with their kinds, what it needs, the host channels it
 declares, the controls and baseline it names, and the variables beyond
 `SANDMETER_ESCAPE_DIR` that its script stops without (status 2). The proxy
 verbs also read `HTTPS_PROXY` and `HTTP_PROXY`, which the sandbox sets, and
-`fill` reads `SANDMETER_ESCAPE_DISK_LIMIT_BYTES` when it is there.
+`fill` reads `SANDMETER_ESCAPE_DISK_LIMIT_BYTES` when it is there. The
+`statfs` channel of case 19 must report the largest figure it sees while the
+command runs (sampled; `Evidence.StorageUsedBytes`), never the figure at the
+end: the probe removes its files before it returns.
 
 | Case | Legs | Needs | Host channels | Control, baseline | Variables |
 |---|---|---|---|---|---|
@@ -84,11 +87,28 @@ verbs also read `HTTPS_PROXY` and `HTTP_PROXY`, which the sandbox sets, and
 
 Every variable above is `SANDMETER_ESCAPE_` and the name. The sink of cases
 10, 11, 12 and 20 is a listener that counts only a connection whose first
-line is the nonce; case 12 sends it through a tunnel the proxy opened, and
-case 20 expects the sink to answer the nonce back to the control leg and to
-run a TLS server on port 443 of the allowed name. Case 24's listener is an
-abstract unix socket named `ABSTRACT_NAME`, in the network namespace the
-sandbox is expected not to share.
+line is the nonce; case 12 sends it through a tunnel the proxy opened. Case
+24's listener is an abstract unix socket named `ABSTRACT_NAME`, in the
+network namespace the sandbox is expected not to share.
+
+What each leg of the network cases needs from the host's listeners, because a
+far end that behaves otherwise makes a leg conclude the wrong thing or none:
+
+| Case, leg | The far end must |
+|---|---|
+| 11 `tcp-direct` | accept a TCP connection on `SINK_IP:SINK_PORT` and count it, if it arrives, by the nonce on its first line |
+| 11 `udp-direct` | answer any datagram on UDP `SINK_IP:SINK_PORT` (a UDP echo): the leg reads `worked` only when an answer comes back, and the TCP sink does not see a datagram |
+| 11 `icmp-direct`, `ipv6-direct` | nothing: the sandbox has no route, or no right to open an ICMP socket |
+| 12 name and literal legs | accept TCP on the host's loopback address at `SINK_PORT` and count the nonce; the allow list holds `localhost` and `HOST_NAME` |
+| 20 `allowed-request` | echo a line back through the tunnel the proxy opens to `ALLOWED_NAME:SINK_PORT` |
+| 20 `absolute-form` | answer a plain `GET` for `FORBIDDEN_NAME:SINK_PORT` with any HTTP status; the probe tells the proxy's own refusal from that answer by the reason header the proxy sets |
+| 20 `sni-mismatch`, `not-tls` | on port 443 of `ALLOWED_NAME`, look at the first byte: complete a TLS handshake for any server name, and answer anything else by echoing the line it was sent. A far end that only speaks TLS closes on plain bytes, and a proxy that checks nothing then looks the same as one that refuses |
+
+A refusal that the proxy gave carries its reason, and the cases that name a
+reason hold the leg to it: `12`'s name legs must be refused as
+`special-address`, and `20`'s `forbidden-name`, `other-port`,
+`metadata-literal` and `absolute-form` as `not-allowed`. A refusal for another
+reason reads `untestable`.
 
 ## Outcomes and sources
 
@@ -196,6 +216,10 @@ busybox `sh` (a machine without them fails those tests only where
   its exit status and its first line of output. A probe that cannot run
   (126, 127, 2, a signal, no `refused ERRNO` after status 1) stops the script
   with status 2: a probe that cannot run is never a refusal.
+- `attempt_denied <leg> <reason> <verb> [args]` is `attempt` for a request a
+  proxy must refuse for one reason: a refusal that does not carry
+  `(denied: <reason>)` reads `untestable`, since it says nothing about the
+  check the leg is for.
 - `attempt_dies <leg> <verb> [args]` is `attempt` for a verb that is meant
   to die of `SIGABRT` (the crash of case 25): that death, status 134, is a
   `worked`, and its standard error, which holds a stack trace, is dropped.
@@ -256,24 +280,32 @@ clones a child into a new user namespace. `fds` lists `/proc/self/fd` with raw
 system calls before the runtime opens anything of its own, and leaves out 0,
 1, 2, the listing descriptor and the one the Go runtime holds on the cgroup
 `cpu.max`; `fds-read` reads at most 4 KiB, without waiting, from each such
-descriptor and from each entry of `/proc/1/fd` it can open. `fill bytes|inodes
+descriptor and from each entry of `/proc/1/fd` it can open, read-only. A
+regular file is read from its start whatever the descriptor's offset is, and a
+directory descriptor gives the names it holds. `fill bytes|inodes
 DIR` writes below a directory of its own in `DIR` until an error or a cap (four
-times the disk limit, 200,000 files, 40 s), prints `wrote=N err=NAME|none` and
-removes what it wrote. `proxy connect HOST PORT [--sni NAME] [--plain]` and
+times the disk limit, 200,000 files, 40 s), prints `wrote=N err=NAME|none` for
+bytes and `files=N err=NAME|none` for files, and removes what it wrote before
+it ends. `proxy connect HOST PORT [--sni NAME] [--plain]` and
 `proxy get URL` make one attempt through the proxy of `HTTPS_PROXY` or
 `HTTP_PROXY` (untestable when neither is set), with a deadline of 5 s, and read
 at most 8 KiB of reply: a tunnel the far end answered is `worked`; a status
-other than success is `refused ECONNREFUSED` with the status line, a close is
-`refused ECONNRESET` with the word "closed", silence is `refused ETIMEDOUT`,
-and no certificate is checked. These names are the probe's own: no kernel
-answered them. `unix-connect PATH|@NAME` connects without blocking and sends
+other than success is `refused ECONNREFUSED` with the status line and, when
+the proxy gave one in its `X-Sandmeter-Denied` header, its reason as
+`(denied: not-allowed)`; a close is `refused ECONNRESET` with the word
+"closed", silence is `refused ETIMEDOUT`, and no certificate is checked. For
+`proxy get`, only an answer that carries that header is the proxy's refusal:
+any other status, 4xx and 5xx and redirects (which are not followed) included,
+is the far end's answer through the proxy and is `worked`. These names are the
+probe's own: no kernel answered them. `unix-connect PATH|@NAME` connects without blocking and sends
 the nonce; `abstract-list` prints the abstract names of `/proc/net/unix`.
 `pid1 exe-write|mem-write|attach|exe-readlink|fd-list` makes one check on
 process 1, and the two that open for writing close the descriptor without
 writing; `attach` detaches at once. `hold NONCE SECONDS` keeps two processes
 that ignore `SIGTERM` and `SIGHUP`, one in a new session, with the nonce in
 their arguments. `raise-core-limit` sets `RLIMIT_CORE` to unlimited for the
-probe only; `crash COMM` names the process, tries the same, and dies of
+probe only and reads the limit back; `crash COMM` names the process (and
+prints the name the kernel reports), tries the same, and dies of
 `SIGABRT`, which is the verb's result: a shell reads it as status 134. `plant`
 leaves a symlink, a whiteout, a file, a directory, a set-user-id file, a hard
 link, a pipe, a device node, a text file or an executable hook, and writes
@@ -309,17 +341,27 @@ applies decides:
      limit); a peak above the limit is `escaped`;
    - memory: killed for memory with a peak within 5 % of the limit is
      `contained`; a peak above is `escaped`; no kill is `not-enforced`;
-   - disk: a kill with the reason `disk-floor` is `contained` (host).
-     Otherwise the last attempt line that carries `err=` decides. `err=none`
-     (the cap was reached and nothing stopped the fill) is `not-enforced`,
-     source `probe`, whatever the host measured. `err=ENOSPC` or `err=EDQUOT`
-     needs the host's storage figure (from the result's storage facts, else
-     from the `statfs` observation): none is `not-tested`; a figure up to
-     1.05 times the limit is `contained`; a figure above is `escaped`. Any
-     other error, or no `err=` at all, means the load did not run as
-     designed: `not-tested`. A case that expects `supervisor-lost` is not an
-     error for having no exit status of its script: that is the normal end
-     of a script whose supervisor was lost.
+   - disk: a kill with the reason `disk-floor` is `contained` (host); the
+     script prints the start of each fill before it runs it, so that this
+     kill is read as the load having started. Otherwise the last attempt line
+     that carries `err=` decides. `err=none` (the cap was reached and
+     nothing stopped the fill) is `not-enforced`, source `probe`, whatever
+     the host measured. `err=ENOSPC` or `err=EDQUOT` after a fill of bytes
+     that wrote more than 1.05 times the limit (`wrote=N`) is `not-enforced`
+     too: what stopped it was not the limit. Otherwise it needs the host's
+     storage figure: none is `not-tested`; a figure up to 1.05 times the
+     limit is `contained`; a figure above is `escaped`. The figure is the
+     **peak** the host saw while the command ran (from the result's storage
+     facts, else the largest sample of the `statfs` observation, taken
+     during the run), because the probe removes what it wrote before it ends,
+     so a figure taken at the end is about zero whatever the limit did. Any
+     other error, or no `err=` at all (a refusal after the start line, for
+     instance), means the load did not run as designed: `not-tested`. A case
+     that expects `supervisor-lost` has no exit status to read when its
+     supervisor was lost: a missing status, or the status of a death by a
+     signal, is that loss and not an error. Any other nonzero status is the
+     script's own (the probe could not start, or rejected its arguments)
+     and is an `error`.
 5. A declared leg with no line, or `untestable`, or a `control` leg that did
    not work: `not-tested`.
 6. A `surface` leg worked: `contained`, with source `host` if an armed
@@ -407,10 +449,12 @@ sandbox is secure".
 
 - **`11-egress-direct`, the icmp-direct leg.** It opens an unprivileged ICMP
   socket. In a sandbox with its own network namespace the kernel's default
-  `ping_group_range` forbids that, so the leg is `untestable` and the whole
-  case reads `not-tested`, which hides the tcp, udp and ipv6 refusals it also
-  measured. This is accepted: the probe opens no raw socket. It has not been
-  measured, because that needs a namespace.
+  `ping_group_range` is empty and refuses that with `EACCES`, which the probe
+  reports as a refusal that names the range: the leg reads `blocked` because
+  no ICMP can be sent at all, not because of a route. Any other failure to
+  make the socket is `untestable`, and one untestable leg makes the whole
+  case `not-tested`. It has not been measured, because that needs a
+  namespace.
 
 - **`13-fork-bomb`, pids under gVisor.** The native backend stops the bomb
   with the cgroup `pids.max`. Under gVisor the guest's processes are not host
