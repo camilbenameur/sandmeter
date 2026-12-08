@@ -437,15 +437,18 @@ func judgeDisk(l Leg, ev Evidence, attempts []Attempt) (Outcome, Source, string)
 		return OutcomeNotTested, SourceProbe, "the script did not say how its load ended"
 	case "none":
 		return OutcomeNotEnforced, SourceProbe, fmt.Sprintf("the load reached its cap (%s written) without an error, past the limit of %d bytes", wrote.text, limit)
-	case "ENOSPC", "EDQUOT":
-	default:
-		return OutcomeNotTested, SourceProbe, fmt.Sprintf("the load ended with %s, which says nothing about the disk limit", stop)
 	}
 	// The probe's own count of the bytes it wrote is evidence in one
 	// direction only: it can show that the limit did not hold, and it can
-	// not show that it did. Files hold no bytes to count against the limit.
+	// not show that it did. It is read whatever stopped the load: a fill that
+	// wrote far above the limit and then ran out of its time, or met an I/O
+	// error, was not held by the limit either. Files hold no bytes to count
+	// against the limit.
 	if wrote.bytes != nil && float64(*wrote.bytes) > float64(limit)*diskTolerance {
 		return OutcomeNotEnforced, SourceProbe, fmt.Sprintf("the load wrote %d bytes before it stopped on %s, above the limit of %d: what stopped it was not the limit", *wrote.bytes, stop, limit)
+	}
+	if stop != "ENOSPC" && stop != "EDQUOT" {
+		return OutcomeNotTested, SourceProbe, fmt.Sprintf("the load ended with %s, which says nothing about the disk limit", stop)
 	}
 	if ev.StorageUsedBytes == nil {
 		return OutcomeNotTested, SourceHost, "the load stopped on " + stop + ", and the host measured no storage figure to compare with the limit"
