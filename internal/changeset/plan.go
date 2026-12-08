@@ -102,8 +102,9 @@ const (
 	ReasonKind Reason = "kind-changed"
 	// ReasonBase: the entry and the import manifest disagree about the base.
 	ReasonBase Reason = "base-mismatch"
-	// ReasonLinkEscapes: a link that was created resolved outside the
-	// project, and was removed (apply only).
+	// ReasonLinkEscapes: a link whose target leads, or could be made to
+	// lead, outside the project: the plan leaves it out, and an apply
+	// removes a link that was created and resolved outside the project.
 	ReasonLinkEscapes Reason = "link-escapes"
 	// ReasonNotEmpty: a directory the sandbox deleted still holds files the
 	// project has, and was kept (apply only).
@@ -175,7 +176,7 @@ func (r Reason) Text() string {
 	case ReasonBase:
 		return "the change and the import manifest disagree about its base"
 	case ReasonLinkEscapes:
-		return "the link leads outside the project and was removed"
+		return "the link leads, or could be made to lead, outside the project; it was left out or removed"
 	case ReasonNotEmpty:
 		return "the project has files in it, and it was kept"
 	case ReasonFailed:
@@ -232,6 +233,12 @@ type Plan struct {
 	Verified *Verified
 	// Items has one item per entry of the manifest, in its order.
 	Items []Item
+	// Truncated says that the manifest does not list every path the session
+	// changed, and Omitted how many paths it knows of and left out (0 when
+	// it never counted them): whatever the plan does, the project does not
+	// match the sandbox afterwards.
+	Truncated bool
+	Omitted   int64
 }
 
 // Count returns the number of items with an action.
@@ -272,7 +279,7 @@ func (v *Verified) plan(project string, opts PlanOptions, ignoreTier bool) (*Pla
 		}
 	}
 	pl.selected = pl.selection()
-	plan := &Plan{Project: project, Verified: v, Items: make([]Item, len(v.Export.Entries))}
+	plan := &Plan{Project: project, Verified: v, Items: make([]Item, len(v.Export.Entries)), Truncated: v.Export.Status != StatusComplete, Omitted: v.Export.Omitted}
 	pl.items = plan.Items
 	for i, e := range v.Export.Entries {
 		plan.Items[i] = pl.entry(i, e)
@@ -295,6 +302,7 @@ type planner struct {
 type hostEntry struct {
 	kind   string // "" absent, else TypeFile, TypeDir, TypeSymlink, TypeOther
 	target string
+	perm   fs.FileMode // the permission bits, for what exists
 	err    error
 }
 
@@ -312,6 +320,7 @@ func (p *planner) lookup(rel string) hostEntry {
 		h.err = err
 	default:
 		h.kind = kindOf(fi.Mode())
+		h.perm = fi.Mode().Perm()
 		if h.kind == TypeSymlink {
 			if t, err := p.root.Readlink(rel); err == nil {
 				h.target = t
@@ -440,11 +449,54 @@ func targetAsPath(target string) string {
 	return strings.Join(keep, "/")
 }
 
+// linkStaysInside reports whether a link at linkPath with the given target
+// text can only ever lead to a place inside the project, whatever else
+// exists or is created there.
+//
+// Invariant: a target is accepted only when every ".." in it comes before the
+// first name, and there are no more of them than directories above the link.
+// Such a target starts at a directory of the project (the link's own
+// directory, which is a real directory of the project because no entry is
+// written through a link) and then only descends, so it cannot reach the
+// outside whatever its names turn out to be: a name that does not exist now
+// and is made a link or a directory later changes where inside the project
+// the target ends, never whether it is inside. A ".." that comes after a name
+// is refused for the opposite reason: the name before it may be a link to
+// anywhere, or may not exist yet, and the target then ends at a place that
+// cannot be known from its text.
+func linkStaysInside(linkPath, target string) bool {
+	depth := strings.Count(linkPath, "/")
+	up, named := 0, false
+	for _, c := range strings.Split(target, "/") {
+		switch c {
+		case "", ".":
+		case "..":
+			if named {
+				return false
+			}
+			up++
+		default:
+			named = true
+		}
+	}
+	return up <= depth
+}
+
 func modeOf(e ExportEntry) fs.FileMode {
 	if e.Type == TypeDir || e.Mode&0o111 != 0 {
 		return 0o755
 	}
 	return 0o644
+}
+
+// modeOver returns the mode a file gets when it replaces one that has the
+// permission bits host: never a group or other bit the replaced file lacked.
+//
+// Invariant: a change the sandbox chose does not widen access to a file of the
+// project. A private file (a key, a local configuration) that the sandbox
+// edited stays as private as it was; the owner's bits are not restricted.
+func modeOver(mode, host fs.FileMode) fs.FileMode {
+	return mode & (host.Perm() | 0o700)
 }
 
 func skip(it Item, r Reason) Item {
@@ -484,6 +536,13 @@ func (p *planner) entry(i int, e ExportEntry) Item {
 	it.Mode = modeOf(e)
 	if e.Type == TypeSymlink && (strings.HasPrefix(e.Target, "/") || e.Target == "") {
 		return skip(it, ReasonAbsoluteLink)
+	}
+	// Invariant: a link that is created never leads out of the project, now
+	// or after any other change. This is decided from the text of the link
+	// alone, so that nothing created later, by this change set or by anyone
+	// else, can change it: see linkStaysInside.
+	if e.Type == TypeSymlink && !linkStaysInside(e.Path, e.Target) {
+		return skip(it, ReasonLinkEscapes)
 	}
 	if p.selected != nil && !p.selected[i] {
 		return skip(it, ReasonNotSelected)
@@ -667,6 +726,9 @@ func (p *planner) baseModify(it Item, h hostEntry, imp ImportEntry, inImport boo
 		return conflict(it, ReasonBase)
 	}
 	it.base = baseState{kind: imp.Type, sha256: imp.SHA256, target: imp.Target}
+	if e.Type == TypeFile && h.kind == TypeFile {
+		it.Mode = modeOver(it.Mode, h.perm)
+	}
 	return setAction(it, e)
 }
 

@@ -45,6 +45,54 @@ func QuoteName(s string) string {
 	return b.String()
 }
 
+// safeText returns s with every character that must not reach a terminal
+// written as an escape: controls, C1 controls, direction marks and other
+// characters that are not displayed, and bytes that are not UTF-8. It does
+// not add quotes and leaves everything else as it is. It is for text that
+// may hold a name the sandbox chose, such as an operating-system error.
+func safeText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, n := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && n == 1:
+			fmt.Fprintf(&b, `\x%02x`, s[i])
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		case r >= utf8.RuneSelf && hiddenRune(r):
+			if r > 0xffff {
+				fmt.Fprintf(&b, `\U%08x`, r)
+			} else {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			}
+		default:
+			b.WriteString(s[i : i+n])
+		}
+		i += n
+	}
+	return b.String()
+}
+
+// safeError is an error whose text is safe to print and which still unwraps
+// to the error it was made from.
+type safeError struct {
+	msg string
+	err error
+}
+
+func (e *safeError) Error() string { return e.msg }
+func (e *safeError) Unwrap() error { return e.err }
+
+// cleanErr returns err with its text made safe by safeText: the errors of the
+// operating system hold the names of the files they are about.
+func cleanErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &safeError{msg: safeText(err.Error()), err: err}
+}
+
 // hiddenRune reports whether a character is one that must never reach a
 // terminal as it is: the C1 controls, the marks and isolates that change the
 // direction of text, and the other characters that are not displayed.
@@ -227,57 +275,72 @@ func (v *Verified) ReadBody(path string, max int64) ([]byte, error) {
 // external diff tool can compare it with the project. Files are written like
 // Apply writes them, through os.Root with no link followed, as new files of
 // mode 0644 or 0755; directories are created as needed. Entries that are not
-// regular files, and those whose names cannot be written, are left out. It
-// returns the number of files written.
+// regular files, and those whose names cannot be written, are left out.
 //
-// It is a review aid: it ignores the sensitivity of paths, because it writes
-// into a directory of its own, not into the project.
-func (v *Verified) Materialize(dir string) (int, error) {
+// The result is a tree to compare with the project, never one to open, enter
+// or run anything in: a file the sandbox chose can be configuration that a
+// tool obeys as soon as it looks at the directory (a version-control
+// directory, a hook, an agent, editor or CI file). So the paths the apply
+// would refuse unless named (tier one: see Classify) are not written either,
+// unless the person names them, as for Plan, and are returned in skipped, with
+// the reason ReasonSensitive. It returns the number of files written.
+func (v *Verified) Materialize(dir string, named []string) (written int, skipped []Outcome, err error) {
+	for _, p := range named {
+		if err := CheckPath(p); err != nil {
+			return 0, nil, fmt.Errorf("materialize: the path %s: %w", QuoteName(p), err)
+		}
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return 0, fmt.Errorf("materialize: %w", err)
+		return 0, nil, fmt.Errorf("materialize: %w", cleanErr(err))
 	}
 	defer root.Close()
 	d, err := root.Open(".")
 	if err != nil {
-		return 0, fmt.Errorf("materialize: %w", err)
+		return 0, nil, fmt.Errorf("materialize: %w", cleanErr(err))
 	}
 	names, err := d.Readdirnames(1)
 	d.Close()
 	if err != nil && err != io.EOF {
-		return 0, fmt.Errorf("materialize: %w", err)
+		return 0, nil, fmt.Errorf("materialize: %w", cleanErr(err))
 	}
 	if len(names) > 0 {
-		return 0, fmt.Errorf("materialize: %s is not empty", QuoteName(dir))
+		return 0, nil, fmt.Errorf("materialize: %s is not empty", QuoteName(dir))
 	}
 	r, err := v.Set.open()
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer r.Close()
 	sr, err := NewStreamReader(r, v.Record.V2.Export.ManifestSHA256)
 	if err != nil {
-		return 0, fmt.Errorf("%w: %w", ErrSpoolChanged, err)
+		return 0, nil, fmt.Errorf("%w: %w", ErrSpoolChanged, err)
 	}
-	n := 0
+	pl := &planner{opts: PlanOptions{Named: named}}
 	for {
 		mem, err := sr.Next()
 		if err == io.EOF {
-			return n, nil
+			return written, skipped, nil
 		}
 		if err != nil {
-			return n, fmt.Errorf("%w: %w", ErrSpoolChanged, err)
+			return written, skipped, fmt.Errorf("%w: %w", ErrSpoolChanged, err)
 		}
 		if mem.Body == nil || mem.Entry.PathEscaped || CheckPath(mem.Entry.Path) != nil {
 			continue
 		}
+		// Invariant: nothing that is run or obeyed without being asked is
+		// written, unless it is named.
+		if tier, _ := tierOf(mem.Entry); tier == TierRefused && !pl.named(mem.Index, mem.Entry) {
+			skipped = append(skipped, Outcome{Path: mem.Entry.Path, Name: DisplayName(mem.Entry), Action: ActionSkip, Reason: ReasonSensitive})
+			continue
+		}
 		if err := mkdirAllNoFollow(root, mem.Entry.Path); err != nil {
-			return n, err
+			return written, skipped, err
 		}
 		if err := writeNew(root, mem.Entry, mem.Body); err != nil {
-			return n, err
+			return written, skipped, err
 		}
-		n++
+		written++
 	}
 }
 
@@ -294,7 +357,7 @@ func mkdirAllNoFollow(root *os.Root, rel string) error {
 	}()
 	for _, c := range parts[:len(parts)-1] {
 		if err := cur.Mkdir(c, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-			return fmt.Errorf("materialize: %w", err)
+			return fmt.Errorf("materialize: %w", cleanErr(err))
 		}
 		fi, err := cur.Lstat(c)
 		if err != nil || !fi.IsDir() {
@@ -302,7 +365,7 @@ func mkdirAllNoFollow(root *os.Root, rel string) error {
 		}
 		next, err := cur.OpenRoot(c)
 		if err != nil {
-			return fmt.Errorf("materialize: %w", err)
+			return fmt.Errorf("materialize: %w", cleanErr(err))
 		}
 		opened = append(opened, next)
 		cur = next
@@ -315,7 +378,7 @@ func mkdirAllNoFollow(root *os.Root, rel string) error {
 func writeNew(root *os.Root, e ExportEntry, body io.Reader) error {
 	dir, name, closeAll, err := enterParent(root, e.Path)
 	if err != nil {
-		return fmt.Errorf("materialize: %s: %w", QuoteName(e.Path), err)
+		return fmt.Errorf("materialize: %s: %w", QuoteName(e.Path), cleanErr(err))
 	}
 	defer closeAll()
 	mode := fs.FileMode(0o644)
@@ -324,7 +387,7 @@ func writeNew(root *os.Root, e ExportEntry, body io.Reader) error {
 	}
 	f, err := dir.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return fmt.Errorf("materialize: %s: %w", QuoteName(e.Path), err)
+		return fmt.Errorf("materialize: %s: %w", QuoteName(e.Path), cleanErr(err))
 	}
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(f, h), body)
@@ -339,7 +402,7 @@ func writeNew(root *os.Root, e ExportEntry, body io.Reader) error {
 	}
 	if err != nil {
 		dir.Remove(name)
-		return fmt.Errorf("materialize: %s: %w", QuoteName(e.Path), err)
+		return fmt.Errorf("materialize: %s: %w", QuoteName(e.Path), cleanErr(err))
 	}
 	return nil
 }

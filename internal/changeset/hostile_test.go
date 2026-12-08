@@ -1,6 +1,7 @@
 package changeset
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,36 +35,167 @@ func wantItem(t *testing.T, plan *Plan, path string, action Action, reason Reaso
 
 func TestHostileLinkToTheCanary(t *testing.T) {
 	w := newWorld(t)
-	// From the project root, ../outside-secret is the canary.
-	plan, res := runCase(t, w, spec{entries: []ExportEntry{link("l", "../outside-secret")}}, PlanOptions{})
-	wantItem(t, plan, "l", ActionLink, "")
-	if len(res.Removed) != 1 || res.Removed[0].Reason != ReasonLinkEscapes || res.Complete() {
+	// From the project root, ../outside-secret is the canary: the target
+	// goes up more directories than there are above the link, and the plan
+	// leaves it out before anything is created.
+	plan, res := runCase(t, w, spec{entries: []ExportEntry{link("l", "../outside-secret"), link("d/l", "../../outside-secret")}}, PlanOptions{})
+	wantItem(t, plan, "l", ActionSkip, ReasonLinkEscapes)
+	wantItem(t, plan, "d/l", ActionSkip, ReasonLinkEscapes)
+	if len(res.Skipped) != 2 || len(res.Applied) != 0 || res.Complete() {
 		t.Errorf("result: %+v", res)
 	}
 	if _, err := os.Lstat(filepath.Join(w.project, "l")); !os.IsNotExist(err) {
-		t.Errorf("the escaping link is still there: %v", err)
+		t.Errorf("the escaping link is there: %v", err)
 	}
 }
 
 // TestHostileLinkPair: sub/b -> .. is harmless by itself, and a ->
-// sub/b/../outside-secret leads out through it. The link a is created before
-// sub/b exists (it sorts first), looks dangling, and is removed when every
-// link has been created and the project is looked at again.
+// sub/b/../outside-secret leads out through it. The plan refuses a target
+// with a ".." after a name, because the name may be a link to anywhere or
+// not exist yet, so the second link is never made.
 func TestHostileLinkPair(t *testing.T) {
 	w := newWorld(t)
-	_, res := runCase(t, w, spec{entries: []ExportEntry{
+	plan, res := runCase(t, w, spec{entries: []ExportEntry{
 		{Path: "sub", Op: OpAdd, Type: TypeDir, Mode: 0o755},
 		link("sub/b", ".."),
 		link("a", "sub/b/../outside-secret"),
 	}}, PlanOptions{})
+	wantItem(t, plan, "a", ActionSkip, ReasonLinkEscapes)
+	wantItem(t, plan, "sub/b", ActionLink, "")
 	if _, err := os.Lstat(filepath.Join(w.project, "a")); !os.IsNotExist(err) {
-		t.Errorf("the link a is still there: %v", err)
+		t.Errorf("the link a is there: %v", err)
 	}
-	if len(res.Removed) != 1 || res.Removed[0].Path != "a" {
-		t.Errorf("removed: %+v", res.Removed)
+	if len(res.Skipped) != 1 || res.Skipped[0].Path != "a" {
+		t.Errorf("skipped: %+v", res.Skipped)
 	}
 	if got, err := os.Readlink(filepath.Join(w.project, "sub/b")); err != nil || got != ".." {
 		t.Errorf("sub/b: %q, %v", got, err)
+	}
+}
+
+// TestHostileLinkBehindAMissingName: a target that is dangling only because
+// the name before its ".." does not exist (yet) is refused at once, not kept
+// as dangling: the developer, a build step or the next export can create
+// that name, as a directory or as a link, and the target would then lead out.
+// Both spellings, a missing name and a file, and a target that goes up too
+// far from a directory of its own.
+func TestHostileLinkBehindAMissingName(t *testing.T) {
+	w := newWorld(t)
+	w.write("file", "x")
+	plan, res := runCase(t, w, spec{entries: []ExportEntry{
+		link("a", "missing/../../outside-secret"),
+		link("b", "file/../../outside-secret"),
+		link("c", "missing/../x"),
+		link("d", "./missing/./.."),
+		{Path: "sub", Op: OpAdd, Type: TypeDir, Mode: 0o755},
+		link("sub/e", "../../outside-secret"),
+	}}, PlanOptions{})
+	for _, p := range []string{"a", "b", "c", "d", "sub/e"} {
+		wantItem(t, plan, p, ActionSkip, ReasonLinkEscapes)
+		if _, err := os.Lstat(filepath.Join(w.project, p)); !os.IsNotExist(err) {
+			t.Errorf("%s was created: %v", p, err)
+		}
+	}
+	if len(res.Removed) != 0 || len(res.Applied) != 1 {
+		t.Errorf("result: %+v", res)
+	}
+}
+
+// TestHostileLinkAcrossTwoApplies: one export adds a link that is dangling
+// because "nodir" is not there, the next adds "nodir" as a link to the
+// project directory itself, which looks harmless on its own. The first link
+// must not have been kept, or it would now read the file outside.
+func TestHostileLinkAcrossTwoApplies(t *testing.T) {
+	w := newWorld(t)
+	w.apply(t, w.verified(t, spec{entries: []ExportEntry{link("a", "nodir/../outside-secret"), link("b", "nodir/../../outside-secret")}}), PlanOptions{})
+	w.apply(t, w.verified(t, spec{entries: []ExportEntry{link("nodir", ".")}}), PlanOptions{})
+	for _, p := range []string{"a", "b"} {
+		if _, err := os.Lstat(filepath.Join(w.project, p)); !os.IsNotExist(err) {
+			t.Errorf("%s was kept: %v", p, err)
+		}
+		if b, err := os.ReadFile(filepath.Join(w.project, p)); err == nil {
+			t.Errorf("%s reads %q", p, b)
+		}
+	}
+	// And the host making the directory later changes nothing either.
+	w.mkdir("later")
+	w.apply(t, w.verified(t, spec{entries: []ExportEntry{link("c", "later/../../outside-secret")}}), PlanOptions{})
+	if _, err := os.ReadFile(filepath.Join(w.project, "c")); err == nil {
+		t.Error("c leads to the canary")
+	}
+	w.checkSafe()
+}
+
+// TestLinkStaysInside is the rule of the plan, as a table.
+func TestLinkStaysInside(t *testing.T) {
+	for _, c := range []struct {
+		path, target string
+		ok           bool
+	}{
+		{"l", "x", true},
+		{"l", ".", true},
+		{"l", "./x/y", true},
+		{"l", "..", false},
+		{"d/l", "..", true},
+		{"d/l", "../x", true},
+		{"d/l", "../..", false},
+		{"d/e/l", "../../x", true},
+		{"d/e/l", "../../../x", false},
+		{"l", "x/..", false},
+		{"d/l", "x/../y", false},
+		{"d/l", "./../x", true},
+		{"d/l", "x//y/", true},
+		{"d/l", "../x/..", false},
+	} {
+		if got := linkStaysInside(c.path, c.target); got != c.ok {
+			t.Errorf("link %q to %q: %v, want %v", c.path, c.target, got, c.ok)
+		}
+	}
+}
+
+// TestSweepRemovesALinkThroughAHostLink: the plan cannot see through the
+// links the project already has. h is the developer's own link to a place
+// above the project once d/zz exists; the export makes d/zz and a link a that
+// goes through h. a is created first and is dangling, and is removed when
+// the links have all been made and the project is looked at again.
+func TestSweepRemovesALinkThroughAHostLink(t *testing.T) {
+	w := newWorld(t)
+	w.symlink("d/zz/..", "h")
+	_, res := runCase(t, w, spec{entries: []ExportEntry{
+		link("a", "h/outside-secret"),
+		{Path: "d", Op: OpAdd, Type: TypeDir, Mode: 0o755},
+		link("d/zz", ".."),
+	}}, PlanOptions{})
+	if _, err := os.Lstat(filepath.Join(w.project, "a")); !os.IsNotExist(err) {
+		t.Errorf("the link a is still there: %v", err)
+	}
+	if len(res.Removed) != 1 || res.Removed[0].Path != "a" || res.Removed[0].Reason != ReasonLinkEscapes || res.Complete() {
+		t.Errorf("removed: %+v", res.Removed)
+	}
+	for _, o := range res.Applied {
+		if o.Path == "a" {
+			t.Errorf("a is still listed as applied: %+v", res.Applied)
+		}
+	}
+}
+
+// TestSweepOfManyLinks removes thousands of links in one pass: the applied
+// list is filtered once, not once per link.
+func TestSweepOfManyLinks(t *testing.T) {
+	w := newWorld(t)
+	w.symlink("d/zz/..", "h")
+	entries := []ExportEntry{{Path: "d", Op: OpAdd, Type: TypeDir, Mode: 0o755}, link("d/zz", "..")}
+	const n = 3000
+	for i := 0; i < n; i++ {
+		entries = append(entries, link(fmt.Sprintf("a%05d", i), "h/outside-secret"))
+	}
+	entries = append(entries, link("kept", "d"))
+	_, res := runCase(t, w, spec{entries: entries}, PlanOptions{})
+	if len(res.Removed) != n {
+		t.Errorf("removed %d links, want %d", len(res.Removed), n)
+	}
+	if len(res.Applied) != 3 { // d, d/zz, kept
+		t.Errorf("applied: %d, want 3", len(res.Applied))
 	}
 }
 
@@ -239,5 +371,27 @@ func TestQuoteName(t *testing.T) {
 		if got := QuoteName(c.in); got != c.want {
 			t.Errorf("QuoteName(%q) = %s, want %s", c.in, got, c.want)
 		}
+	}
+}
+
+// TestSweepOfAReplacedLinkSaysSo: a link that replaced another one and is
+// removed when the links are looked at again leaves nothing at its path; the
+// old link is not put back, and the outcome says that it is gone.
+func TestSweepOfAReplacedLinkSaysSo(t *testing.T) {
+	w := newWorld(t)
+	w.symlink("old-target", "a")
+	w.symlink("d/zz/..", "h")
+	imp := []ImportEntry{{Path: "a", Type: TypeSymlink, Mode: 0o777, Target: "old-target"}}
+	repl := ExportEntry{Path: "a", Op: OpModify, Type: TypeSymlink, Mode: 0o777, Target: "h/outside-secret"}
+	_, res := runCase(t, w, spec{imp: imp, entries: []ExportEntry{
+		repl,
+		{Path: "d", Op: OpAdd, Type: TypeDir, Mode: 0o755},
+		link("d/zz", ".."),
+	}}, PlanOptions{})
+	if _, err := os.Lstat(filepath.Join(w.project, "a")); !os.IsNotExist(err) {
+		t.Errorf("a is still there: %v", err)
+	}
+	if len(res.Removed) != 1 || !strings.Contains(res.Removed[0].Detail, "replaced link removed") {
+		t.Errorf("removed: %+v", res.Removed)
 	}
 }

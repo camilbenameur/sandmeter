@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -319,7 +320,7 @@ func (w *world) apply(t *testing.T, v *Verified, po PlanOptions) (*Plan, Result)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := Apply(t.Context(), plan, ApplyOptions{geteuid: func() int { return 1000 }})
+	res, err := Apply(t.Context(), plan, ApplyOptions{geteuid: func() int { return 1000 }, umask: func() fs.FileMode { return 0o022 }})
 	if err != nil {
 		t.Fatalf("apply: %v", err)
 	}

@@ -13,15 +13,18 @@ package changeset
 //     one component at a time, and the directory entered is the one checked;
 //   - a file is always a new inode: created under a temporary name with
 //     O_CREATE|O_EXCL in its directory, filled while hashed, compared with the
-//     manifest again, chmod to 0644 or 0755, then renamed onto its name. There
+//     manifest again, chmod to 0644 or 0755 (less when the process umask, or
+//     the file it replaces, allows less), then renamed onto its name. There
 //     is no O_TRUNC and no write into an inode that exists, so a hard link to a
 //     file elsewhere is left as it was;
 //   - an addition never replaces: it is linked into place, and fails if
 //     something is there; a modification or a deletion checks, immediately
 //     before it acts, that the project still holds what the import held;
-//   - symbolic links are created last, then resolved inside the project with
-//     Root.Stat: one that leads out is removed and reported, one that leads
-//     nowhere is kept;
+//   - a symbolic link is made only when its target text cannot lead out of
+//     the project whatever is created later (the plan decides this); the links
+//     are created last, then resolved inside the project with Root.Stat: one
+//     that leads out anyway (through a link the project already had) is
+//     removed and reported, one that leads nowhere is kept;
 //   - directories the sandbox deleted are removed last, deepest first, with
 //     rmdir only, and kept and reported when they are not empty.
 //
@@ -40,6 +43,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -67,6 +71,10 @@ type ApplyOptions struct {
 	// for.
 	tempName func(prefix string) (string, error)
 	between  func(dir *os.Root, name string)
+	// umask, when set, replaces the process umask, and dest wraps the
+	// destination of each file body, to let a test make a write fail.
+	umask func() fs.FileMode
+	dest  func(io.Writer) io.Writer
 }
 
 // Outcome is what happened to one entry.
@@ -79,7 +87,10 @@ type Outcome struct {
 	Action Action
 	// Reason is set for everything that is not a plain success.
 	Reason Reason
-	// Detail adds what the reason does not say: an error, a link target.
+	// Detail adds what the reason does not say: an error, a link target. It
+	// is safe to print: every control, direction and invisible character in
+	// it, which may come from a name the sandbox chose, is written as an
+	// escape.
 	Detail string
 }
 
@@ -99,12 +110,23 @@ type Result struct {
 	Kept []Outcome
 	// Failed lists operations that failed.
 	Failed []Outcome
+	// Truncated says that the change set itself does not list every path the
+	// session changed (its manifest is signed as truncated), and Omitted how
+	// many such paths it knows of and left out, 0 when it never counted
+	// them. Nothing in Skipped says so, because those paths are not in the
+	// manifest at all.
+	Truncated bool
+	Omitted   int64
 }
 
-// Complete reports whether everything the plan held was applied or was
-// already in place: nothing is skipped for a reason that is not benign, in
-// conflict, removed, kept or failed.
+// Complete reports whether the project now matches the sandbox as far as the
+// change set goes: the change set is not truncated, nothing is skipped for a
+// reason that is not benign, and nothing is in conflict, removed, kept or
+// failed.
 func (r Result) Complete() bool {
+	if r.Truncated {
+		return false
+	}
 	for _, o := range r.Skipped {
 		if !o.Reason.Benign() {
 			return false
@@ -119,7 +141,7 @@ type errParent struct {
 	err    error
 }
 
-func (e *errParent) Error() string { return string(e.reason) + ": " + e.err.Error() }
+func (e *errParent) Error() string { return string(e.reason) + ": " + safeText(e.err.Error()) }
 func (e *errParent) Unwrap() error { return e.err }
 
 // enterParent opens the directory that holds rel, one component at a time,
@@ -157,10 +179,10 @@ func enterParentHook(root *os.Root, rel string, between func(dir *os.Root, name 
 			return nil, "", nil, &errParent{ReasonFailed, err}
 		case fi.Mode()&fs.ModeSymlink != 0:
 			closeAll()
-			return nil, "", nil, &errParent{ReasonParentLink, fmt.Errorf("%s is a link", c)}
+			return nil, "", nil, &errParent{ReasonParentLink, fmt.Errorf("%s is a link", QuoteName(c))}
 		case !fi.IsDir():
 			closeAll()
-			return nil, "", nil, &errParent{ReasonParentNotDir, fmt.Errorf("%s is not a directory", c)}
+			return nil, "", nil, &errParent{ReasonParentNotDir, fmt.Errorf("%s is not a directory", QuoteName(c))}
 		}
 		if between != nil {
 			between(cur, c)
@@ -173,7 +195,7 @@ func enterParentHook(root *os.Root, rel string, between func(dir *os.Root, name 
 		opened = append(opened, next)
 		if st, err := next.Stat("."); err != nil || !os.SameFile(fi, st) {
 			closeAll()
-			return nil, "", nil, &errParent{ReasonParentLink, fmt.Errorf("%s was replaced while it was entered", c)}
+			return nil, "", nil, &errParent{ReasonParentLink, fmt.Errorf("%s was replaced while it was entered", QuoteName(c))}
 		}
 		cur = next
 	}
@@ -188,8 +210,10 @@ type applier struct {
 	// tempName and between are the test seams of ApplyOptions.
 	tempName func(prefix string) (string, error)
 	between  func(dir *os.Root, name string)
+	umask    fs.FileMode
+	dest     func(io.Writer) io.Writer
 	res      Result
-	links    []string // paths of links that were created
+	links    []Item // the links that were created
 }
 
 // Apply writes the plan into the project directory and says what it did.
@@ -211,10 +235,16 @@ func Apply(ctx context.Context, plan *Plan, opts ApplyOptions) (Result, error) {
 		return Result{}, fmt.Errorf("apply: open the project: %w", err)
 	}
 	defer root.Close()
-	a := &applier{ctx: ctx, root: root, plan: plan, noSync: opts.noSync, tempName: opts.tempName, between: opts.between}
+	a := &applier{ctx: ctx, root: root, plan: plan, noSync: opts.noSync, tempName: opts.tempName, between: opts.between, dest: opts.dest}
 	if a.tempName == nil {
 		a.tempName = tempName
 	}
+	if opts.umask != nil {
+		a.umask = opts.umask()
+	} else {
+		a.umask = processUmask()
+	}
+	a.res.Truncated, a.res.Omitted = plan.Truncated, plan.Omitted
 	for _, it := range plan.Items {
 		switch it.Action {
 		case ActionSkip:
@@ -235,8 +265,24 @@ func Apply(ctx context.Context, plan *Plan, opts ApplyOptions) (Result, error) {
 	return a.res, nil
 }
 
+// outcome builds the outcome of an item. It is the one place where a Detail
+// is made, and so the one place that makes it safe to print: the text may
+// hold an operating-system error, and that holds the name the sandbox chose.
 func (a *applier) outcome(it Item, r Reason, detail string) Outcome {
-	return Outcome{Path: it.Entry.Path, Name: DisplayName(it.Entry), Action: it.Action, Reason: r, Detail: detail}
+	return Outcome{Path: it.Entry.Path, Name: DisplayName(it.Entry), Action: it.Action, Reason: r, Detail: safeText(detail)}
+}
+
+var umaskMu sync.Mutex
+
+// processUmask returns the umask of the process. The umask can only be read
+// by setting it, so it is set to the strictest value that matters while it is
+// read, never to a looser one, and put back at once.
+func processUmask() fs.FileMode {
+	umaskMu.Lock()
+	defer umaskMu.Unlock()
+	old := syscall.Umask(0o077)
+	syscall.Umask(old)
+	return fs.FileMode(old) & 0o777
 }
 
 // enter opens the directory above rel; see enterParent.
@@ -376,22 +422,46 @@ func (a *applier) writeFile(it Item, body io.Reader) error {
 		}
 	}()
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), &ctxReader{ctx: a.ctx, r: body})
+	var dst io.Writer = f
+	if a.dest != nil {
+		dst = a.dest(f)
+	}
+	out := &errWriter{w: dst}
+	n, err := io.Copy(io.MultiWriter(out, h), &ctxReader{ctx: a.ctx, r: body})
 	if err != nil {
-		if a.ctx.Err() != nil {
+		switch {
+		case a.ctx.Err() != nil:
 			return a.ctx.Err()
+		case out.err != nil:
+			// Invariant: a failure to write is the project's disk, not the
+			// change set: it is that file's failure (the disk is full, the
+			// quota is spent), reported as such, and the next file is tried.
+			// Only a failure to read the body, or a body that does not
+			// hash, says the stream changed after it was verified.
+			a.failed(it, out.err)
+			return nil
 		}
-		return fmt.Errorf("apply: reading the body of %s: %w: %w", it.Entry.Path, ErrSpoolChanged, err)
+		return fmt.Errorf("apply: reading the body of %s: %w: %w", QuoteName(e.Path), ErrSpoolChanged, err)
 	}
 	// Invariant: the bytes written are the bytes the signed manifest names.
 	// The hash was checked by Verify; it is checked again as the bytes are
 	// copied, because the stream is a file that could have been changed since.
 	if got := hex.EncodeToString(h.Sum(nil)); n != e.Size || got != e.SHA256 {
-		return fmt.Errorf("apply: the body of %s hashes to %s (%d bytes) and the manifest says %s (%d bytes): %w; nothing more was written", e.Path, got, n, e.SHA256, e.Size, ErrSpoolChanged)
+		return fmt.Errorf("apply: the body of %s hashes to %s (%d bytes) and the manifest says %s (%d bytes): %w; nothing more was written", QuoteName(e.Path), got, n, e.SHA256, e.Size, ErrSpoolChanged)
 	}
-	// Invariant: a mode is 0644 or 0755 and nothing else: no setuid, setgid
-	// or sticky bit, no write bit for group or others.
-	if err := f.Chmod(it.Mode); err != nil {
+	// Invariant: a mode is 0644 or 0755 or less, and nothing else: no
+	// setuid, setgid or sticky bit, no write bit for group or others, and
+	// never more access than the user gave. A new file gets the plan's mode
+	// less the umask of the process; a file that replaces another gets no
+	// group or other bit that the file it replaces lacks, so that a change
+	// the sandbox chose cannot make a private file readable by others.
+	mode := it.Mode
+	if e.Op == OpAdd {
+		mode &^= a.umask
+	} else if fi, err := dir.Lstat(name); err == nil {
+		mode = modeOver(mode, fi.Mode())
+	}
+	if err := f.Chmod(mode); err != nil {
 		a.failed(it, err)
 		return nil
 	}
@@ -438,6 +508,25 @@ func (a *applier) writeFile(it Item, body io.Reader) error {
 	cleanup = false
 	a.applied(it, "")
 	return nil
+}
+
+// errWriter remembers the first error of the writer it wraps, so that a
+// failure to write can be told from a failure to read the other side of a
+// copy.
+type errWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (e *errWriter) Write(p []byte) (int, error) {
+	n, err := e.w.Write(p)
+	if err == nil && n < len(p) {
+		err = io.ErrShortWrite
+	}
+	if err != nil && e.err == nil {
+		e.err = err
+	}
+	return n, err
 }
 
 // recheck compares what is at name with what the import held, and returns ""
@@ -569,7 +658,7 @@ func (a *applier) createLink(it Item) {
 		a.failed(it, err)
 		return
 	}
-	a.links = append(a.links, e.Path)
+	a.links = append(a.links, it)
 	a.applied(it, "")
 }
 
@@ -588,14 +677,16 @@ func (a *applier) checkLink(it Item, dir *os.Root, name, rel string) {
 		a.res.Removed = append(a.res.Removed, a.outcome(it, ReasonLinkEscapes, "target "+quoteTarget(it.Entry.Target)))
 		return
 	}
-	a.links = append(a.links, rel)
+	a.links = append(a.links, it)
 	a.applied(it, "")
 }
 
 // escapes reports whether the link at rel, resolved inside the root, leads
 // out of it or cannot be checked. A target that does not exist, is not a
 // directory where one is needed, or is a loop does not count: those are
-// kept.
+// kept. That is safe because the plan only lets through a link whose text
+// cannot lead out whatever its names become (linkStaysInside); this check
+// catches what the text cannot show: a link the project already had.
 func escapes(root *os.Root, rel string) bool {
 	_, err := root.Stat(rel)
 	switch {
@@ -612,8 +703,13 @@ func quoteTarget(t string) string { return QuoteName(t) }
 // sweepLinks resolves every link that was created once more, now that all of
 // them exist: a link that looked dangling when it was made may lead through
 // another one that was created after it.
+//
+// A link that replaced another one is not put back: the old link is gone
+// when the new one is removed, and the outcome says so.
 func (a *applier) sweepLinks() error {
-	for _, rel := range a.links {
+	removed := map[string]bool{}
+	for _, it := range a.links {
+		rel := it.Entry.Path
 		if !escapes(a.root, rel) {
 			continue
 		}
@@ -623,17 +719,27 @@ func (a *applier) sweepLinks() error {
 		}
 		if fi, err := dir.Lstat(name); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
 			if err := dir.Remove(name); err == nil {
-				for i, o := range a.res.Applied {
-					if o.Path == rel {
-						a.res.Applied = append(a.res.Applied[:i], a.res.Applied[i+1:]...)
-						a.res.Removed = append(a.res.Removed, Outcome{Path: o.Path, Name: o.Name, Action: ActionLink, Reason: ReasonLinkEscapes})
-						break
-					}
+				detail := "target " + quoteTarget(it.Entry.Target)
+				if it.Entry.Op == OpModify {
+					detail = "replaced link removed: the link that was there before is gone too; " + detail
 				}
+				removed[rel] = true
+				a.res.Removed = append(a.res.Removed, a.outcome(it, ReasonLinkEscapes, detail))
 			}
 		}
 		closeAll()
 	}
+	if len(removed) == 0 {
+		return nil
+	}
+	// One pass over the applied list, however many links were removed.
+	kept := a.res.Applied[:0]
+	for _, o := range a.res.Applied {
+		if !removed[o.Path] {
+			kept = append(kept, o)
+		}
+	}
+	a.res.Applied = kept
 	return nil
 }
 

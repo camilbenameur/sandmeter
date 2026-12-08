@@ -93,22 +93,23 @@ func TestGateIsNotAPattern(t *testing.T) {
 func TestGateSymlinkTargets(t *testing.T) {
 	w := newWorld(t)
 	w.mkdir("d")
-	for _, target := range []string{".git/hooks", "../.git/hooks", "x/.GIT/y", "../../AGENTS.md"} {
-		plan, _ := w.apply(t, w.verified(t, spec{entries: []ExportEntry{link("l", target)}}), PlanOptions{})
-		wantItem(t, plan, "l", ActionSkip, ReasonSensitive)
-		if _, err := os.Lstat(filepath.Join(w.project, "l")); !os.IsNotExist(err) {
+	for _, target := range []string{".git/hooks", "../.git/hooks", "x/.GIT/y", "../AGENTS.md"} {
+		plan, _ := w.apply(t, w.verified(t, spec{entries: []ExportEntry{link("d/l", target)}}), PlanOptions{})
+		wantItem(t, plan, "d/l", ActionSkip, ReasonSensitive)
+		if _, err := os.Lstat(filepath.Join(w.project, "d/l")); !os.IsNotExist(err) {
 			t.Errorf("link to %q created", target)
 		}
 	}
-	plan, res := w.apply(t, w.verified(t, spec{entries: []ExportEntry{link("l", ".git/hooks")}}), PlanOptions{Named: []string{"l"}})
-	wantItem(t, plan, "l", ActionLink, "")
+	plan, res := w.apply(t, w.verified(t, spec{entries: []ExportEntry{link("d/l", ".git/hooks")}}), PlanOptions{Named: []string{"d/l"}})
+	wantItem(t, plan, "d/l", ActionLink, "")
 	if len(res.Applied) != 1 {
 		t.Errorf("named link: %+v", res)
 	}
 	for _, target := range []string{"..", "../x", "./y/z", "sibling.txt", "gitignore"} {
 		w2 := newWorld(t)
-		plan, _ := w2.apply(t, w2.verified(t, spec{entries: []ExportEntry{link("l", target)}}), PlanOptions{})
-		if it := find(plan, "l"); it.Tier != TierOrdinary {
+		w2.mkdir("d")
+		plan, _ := w2.apply(t, w2.verified(t, spec{entries: []ExportEntry{link("d/l", target)}}), PlanOptions{})
+		if it := find(plan, "d/l"); it.Tier != TierOrdinary {
 			t.Errorf("link to %q: tier %v", target, it.Tier)
 		}
 	}
@@ -520,7 +521,9 @@ func TestLinkReplacement(t *testing.T) {
 	mod := func(p, target string) ExportEntry {
 		return ExportEntry{Path: p, Op: OpModify, Type: TypeSymlink, Mode: 0o777, Target: target}
 	}
-	_, res := w.apply(t, w.verified(t, spec{imp: imp, entries: []ExportEntry{mod("l", "new-target"), mod("esc", "../outside-secret")}}), PlanOptions{})
+	// h is the developer's own link to the directory above the project.
+	w.symlink("..", "h")
+	_, res := w.apply(t, w.verified(t, spec{imp: imp, entries: []ExportEntry{mod("l", "new-target"), mod("esc", "h/outside-secret")}}), PlanOptions{})
 	if got, _ := os.Readlink(filepath.Join(w.project, "l")); got != "new-target" {
 		t.Errorf("l -> %q", got)
 	}
@@ -709,9 +712,17 @@ func TestMaterialize(t *testing.T) {
 		bodies:  map[string][]byte{"bin/run": []byte("#!/bin/sh\n"), ".git/hooks/x": []byte("h")},
 	})
 	dir := t.TempDir()
-	n, err := v.Materialize(dir)
-	if err != nil || n != 2 {
+	n, skipped, err := v.Materialize(dir, nil)
+	if err != nil || n != 1 {
 		t.Fatalf("Materialize = %d, %v", n, err)
+	}
+	// A path that a tool would obey as soon as it looked at the directory is
+	// not written: the directory is for diffing, not for entering.
+	if len(skipped) != 1 || skipped[0].Path != ".git/hooks/x" || skipped[0].Reason != ReasonSensitive {
+		t.Errorf("skipped: %+v", skipped)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, ".git")); !os.IsNotExist(err) {
+		t.Errorf(".git was written: %v", err)
 	}
 	if b, _ := os.ReadFile(filepath.Join(dir, "bin/run")); string(b) != "#!/bin/sh\n" {
 		t.Errorf("bin/run: %q", b)
@@ -722,10 +733,51 @@ func TestMaterialize(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(dir, "l")); !os.IsNotExist(err) {
 		t.Error("a link was materialized")
 	}
-	if _, err := v.Materialize(dir); err == nil {
+	if _, _, err := v.Materialize(dir, nil); err == nil {
 		t.Error("Materialize into a directory that is not empty")
 	}
+	// Named, as for the apply, the path is written.
+	dir2 := t.TempDir()
+	n, skipped, err = v.Materialize(dir2, []string{".git/hooks/x"})
+	if err != nil || n != 2 || len(skipped) != 0 {
+		t.Errorf("named: %d, %+v, %v", n, skipped, err)
+	}
+	if _, _, err := v.Materialize(t.TempDir(), []string{"../x"}); err == nil {
+		t.Error("an unclean named path was accepted")
+	}
 	w.checkSafe()
+}
+
+// TestMaterializeRefusesTheTiersOfTheGate: every kind of path the gate
+// refuses stays out of the tree, with .git/config (a core.fsmonitor there
+// runs a command at the next "git status") first among them.
+func TestMaterializeRefusesTheTiersOfTheGate(t *testing.T) {
+	w := newWorld(t)
+	paths := []string{".git/config", ".git/hooks/pre-commit", "sub/.git/config", ".claude/settings.json", ".envrc", ".vscode/tasks.json", ".hg/hgrc"}
+	var entries []ExportEntry
+	bodies := map[string][]byte{}
+	for _, p := range paths {
+		entries = append(entries, fileEntry(p, "x", OpAdd))
+		bodies[p] = []byte("x")
+	}
+	entries = append(entries, fileEntry("main.go", "x", OpAdd))
+	bodies["main.go"] = []byte("x")
+	v := w.verified(t, spec{entries: entries, bodies: bodies})
+	dir := t.TempDir()
+	n, skipped, err := v.Materialize(dir, nil)
+	if err != nil || n != 1 || len(skipped) != len(paths) {
+		t.Fatalf("Materialize = %d, %d skipped, %v", n, len(skipped), err)
+	}
+	var found []string
+	filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			found = append(found, p)
+		}
+		return nil
+	})
+	if len(found) != 1 || filepath.Base(found[0]) != "main.go" {
+		t.Errorf("the tree holds %v", found)
+	}
 }
 
 // ---- source rules ----
