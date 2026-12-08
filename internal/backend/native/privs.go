@@ -30,6 +30,15 @@ import (
 var errCgo = errors.New("this program was built with cgo, where Go cannot change the credentials of every thread: the native backend needs a build with CGO_ENABLED=0")
 
 // allThreads runs one system call on every thread of the process.
+//
+// Invariant: arguments that are pointers converted to uintptr stay valid for
+// the whole call. The //go:uintptrescapes directive makes the compiler keep
+// the objects such arguments came from alive, and on the heap, until the
+// function returns; without it a conversion that is not written inside the
+// call expression of the system call itself leaves the object free to move or
+// to be collected before the kernel reads it.
+//
+//go:uintptrescapes
 func allThreads(trap, a1, a2, a3 uintptr) error {
 	_, _, errno := syscall.AllThreadsSyscall(trap, a1, a2, a3)
 	switch errno {
