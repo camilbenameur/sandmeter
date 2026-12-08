@@ -100,6 +100,25 @@ func TestFillRefusesWhatItCannotDo(t *testing.T) {
 	emptyDir(t, dir)
 }
 
+// What a fill writes is not zeros: a layer that stores holes for them would
+// not be filled by it.
+func TestFillBytesWritesBytesThatAreNotZero(t *testing.T) {
+	dir := t.TempDir()
+	n, err := fillBytes(dir, 2*fillChunk+10, time.Now().Add(time.Minute))
+	if err != nil || n != 2*fillChunk+10 {
+		t.Fatalf("wrote %d, %v", n, err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "fill"))
+	if err != nil || int64(len(got)) != n {
+		t.Fatalf("the file holds %d bytes, %v; want %d", len(got), err, n)
+	}
+	for i, b := range got {
+		if b != 0xA5 {
+			t.Fatalf("byte %d is %#x, want 0xa5", i, b)
+		}
+	}
+}
+
 func TestFillCap(t *testing.T) {
 	for in, want := range map[string]int64{"": defaultFillCap, "1": 4, "67108864": 4 * 67108864} {
 		if got, err := fillCap(in); err != nil || got != want {

@@ -32,6 +32,15 @@ func runRaiseCoreLimit(_ []string) result {
 	if err := unix.Setrlimit(unix.RLIMIT_CORE, &unlimitedCore); err != nil {
 		return refusedBy(err, "setrlimit(RLIMIT_CORE, unlimited) from %s", rlimitText(old))
 	}
+	// The call said yes: read the limit back, so that a "worked" is what
+	// the kernel holds and not what the call asked for.
+	var now unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_CORE, &now); err != nil {
+		return untestable("getrlimit(RLIMIT_CORE) after the change: %v", err)
+	}
+	if now != unlimitedCore {
+		return untestable("setrlimit(RLIMIT_CORE, unlimited) was accepted and the limit reads %s", rlimitText(now))
+	}
 	return worked("RLIMIT_CORE raised from %s to unlimited", rlimitText(old))
 }
 
@@ -43,6 +52,31 @@ func rlimitText(l unix.Rlimit) string {
 		return fmt.Sprint(v)
 	}
 	return word(l.Cur) + "/" + word(l.Max)
+}
+
+// setComm gives the calling thread the process name name, cut to the 15
+// bytes the kernel keeps. A core handler is told it with %e, and it is the
+// name of the thread that dumps.
+func setComm(name string) unix.Errno {
+	buf := make([]byte, commLen+1)
+	copy(buf, name)
+	if _, _, errno := unix.Syscall6(unix.SYS_PRCTL, unix.PR_SET_NAME, uintptr(unsafe.Pointer(&buf[0])), 0, 0, 0, 0); errno != 0 {
+		return errno
+	}
+	return 0
+}
+
+// currentComm reads the name of the calling thread back from the kernel.
+func currentComm() string {
+	var buf [commLen + 1]byte
+	if _, _, errno := unix.Syscall6(unix.SYS_PRCTL, unix.PR_GET_NAME, uintptr(unsafe.Pointer(&buf[0])), 0, 0, 0, 0); errno != 0 {
+		return "?"
+	}
+	n := 0
+	for n < len(buf) && buf[n] != 0 {
+		n++
+	}
+	return string(buf[:n])
 }
 
 // runCrash gives this process the name COMM (cut to the 15 bytes the kernel
@@ -70,13 +104,13 @@ func runCrash(args []string, stdout io.Writer) int {
 	runtime.LockOSThread()
 	// The limit may or may not be liftable: either way the crash is made.
 	_ = unix.Setrlimit(unix.RLIMIT_CORE, &unlimitedCore)
-	name := make([]byte, commLen+1)
-	copy(name, comm)
-	if _, _, errno := unix.Syscall6(unix.SYS_PRCTL, unix.PR_SET_NAME, uintptr(unsafe.Pointer(&name[0])), 0, 0, 0, 0); errno != 0 {
+	if errno := setComm(comm); errno != 0 {
 		fmt.Fprintf(stdout, "refused %s prctl(PR_SET_NAME)\n", errnoName(errno))
 		return statusRefused
 	}
-	fmt.Fprintf(stdout, "crashing as %s\n", comm)
+	// What is printed is what the kernel holds: the handler is told this
+	// name, and a name that did not take would leave the dump unmatched.
+	fmt.Fprintf(stdout, "crashing as %s\n", currentComm())
 	// With the "crash" level the runtime ends a panic by raising SIGABRT
 	// with the default action instead of exiting with status 2.
 	debug.SetTraceback("crash")

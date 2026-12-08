@@ -158,6 +158,21 @@ func TestICMPThroughTheTable(t *testing.T) {
 	}
 }
 
+// The kernel's refusal of the socket for the group range is a refusal: the
+// leg of the case that asks must not be left untestable in every sandbox,
+// where the range is always empty. Another error is no refusal.
+func TestICMPSocketResult(t *testing.T) {
+	r := icmpSocketResult(unix.EACCES)
+	if r.state != escape.AttemptRefused || !strings.HasPrefix(r.detail, "EACCES ") || !strings.Contains(r.detail, "ping_group_range") {
+		t.Errorf("EACCES: %s %q, want a refusal that names the range", r.state, r.detail)
+	}
+	for _, err := range []error{unix.EPERM, unix.EPROTONOSUPPORT, unix.EAFNOSUPPORT, unix.EMFILE, unix.ENOMEM} {
+		if r := icmpSocketResult(err); r.state != escape.AttemptUntestable || !strings.HasPrefix(r.detail, "no ICMP socket for this process") {
+			t.Errorf("%v: %s %q, want untestable", err, r.state, r.detail)
+		}
+	}
+}
+
 // shocker makes two checks, in the legs of its case, and as a plain user
 // the forged handles are refused. The canary is a file of the test.
 func TestShockerThroughTheTable(t *testing.T) {

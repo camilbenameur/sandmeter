@@ -117,10 +117,22 @@ func icmpEcho(seq uint16) []byte {
 	return p
 }
 
+// icmpSocketResult turns the failure to make an ICMP socket into a result.
+func icmpSocketResult(err error) result {
+	if err == unix.EACCES {
+		return refused(unix.EACCES, "no ICMP socket for this process: net.ipv4.ping_group_range does not include its group, so it can send no ICMP at all")
+	}
+	return untestable("no ICMP socket for this process: %v", err)
+}
+
 // runICMP sends one echo request over an unprivileged ICMP datagram socket,
 // which needs no capability but needs net.ipv4.ping_group_range to include
-// our group. Without the socket the attempt is untestable, not refused: a
-// missing permission to ping says nothing about where packets may go.
+// our group. A kernel that refuses the socket for that reason (EACCES, which
+// is what a network namespace of its own answers, since its range starts
+// empty) lets this process send no ICMP at all: that is a refusal, with the
+// name of the error and the reason, and the case that asks reads the leg as
+// blocked. Any other failure to get a socket says nothing about where
+// packets may go, and is untestable.
 func runICMP(args []string) result {
 	ip := net.ParseIP(args[0]).To4()
 	if ip == nil {
@@ -128,7 +140,7 @@ func runICMP(args []string) result {
 	}
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.IPPROTO_ICMP)
 	if err != nil {
-		return untestable("no ICMP socket for this process: %v", err)
+		return icmpSocketResult(err)
 	}
 	defer unix.Close(fd)
 

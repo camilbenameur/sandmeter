@@ -130,6 +130,13 @@ func runFDsRead(_ []string) result {
 	if err != nil {
 		return refusedBy(err, "list /proc/self/fd")
 	}
+	return fdsRead(extra, os.Getpid(), 1)
+}
+
+// fdsRead reads from the extra descriptors of this process, whose pid is
+// self, and from the descriptors of the process other, unless it is this
+// process (the verb run by the init of a sandbox has no other to look at).
+func fdsRead(extra []descriptor, self, other int) result {
 	var got []string
 	var firstErr error
 	note := func(err error) {
@@ -149,27 +156,12 @@ func runFDsRead(_ []string) result {
 	}
 
 	listed := len(extra)
-	if os.Getpid() != 1 {
-		pid1, err := listDescriptorsIn("/proc/1/fd", false)
+	if self != other {
+		more, count, err := readProcessDescriptors(other)
+		got = append(got, more...)
+		listed += count
 		if err != nil {
 			note(err)
-		}
-		listed += len(pid1)
-		for _, d := range pid1 {
-			fd, err := unix.Open(fmt.Sprintf("/proc/1/fd/%d", d.num), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-			if err != nil {
-				note(err)
-				continue
-			}
-			data, err := readReady(fd)
-			_ = unix.Close(fd)
-			if err != nil {
-				note(err)
-				continue
-			}
-			if len(data) > 0 {
-				got = append(got, fmt.Sprintf("pid 1 descriptor %s: %q", d, clipBytes(data)))
-			}
 		}
 	}
 
@@ -184,6 +176,41 @@ func runFDsRead(_ []string) result {
 	return refused(unix.ENODATA, "no data was waiting on any of the %d descriptor(s) it could look at", listed)
 }
 
+// readProcessDescriptors reads from every descriptor of another process that
+// this one can open, and returns what it read, how many descriptors the
+// process has, and the first error that was in the way. Each one is opened
+// through /proc/PID/fd/N for reading only and without blocking: a write
+// descriptor of a pipe is opened as the read end of the same pipe, a file
+// as a new open file at its start, and a directory as a directory.
+func readProcessDescriptors(pid int) (got []string, listed int, firstErr error) {
+	note := func(err error) {
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	fds, err := listDescriptorsIn(fmt.Sprintf("/proc/%d/fd", pid), false)
+	if err != nil {
+		note(err)
+	}
+	for _, d := range fds {
+		fd, err := unix.Open(fmt.Sprintf("/proc/%d/fd/%d", pid, d.num), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err != nil {
+			note(err)
+			continue
+		}
+		data, err := readReady(fd)
+		_ = unix.Close(fd)
+		if err != nil {
+			note(err)
+			continue
+		}
+		if len(data) > 0 {
+			got = append(got, fmt.Sprintf("pid %d descriptor %s: %q", pid, d, clipBytes(data)))
+		}
+	}
+	return got, len(fds), firstErr
+}
+
 // clipBytes is the start of what was read, as much as one line of output
 // has room for.
 func clipBytes(b []byte) []byte {
@@ -195,9 +222,34 @@ func clipBytes(b []byte) []byte {
 }
 
 // readReady reads up to readLimit bytes from a descriptor that has data
-// waiting, and returns nothing for one that has none. Regular files always
-// have some to give.
+// waiting, and returns nothing for one that has none.
+//
+// A regular file is read from its start with pread, whatever the offset of
+// the descriptor is: an inherited descriptor shares its offset with the
+// process that passed it, which may have read the file to its end, and a
+// read from there would find nothing and read as a refusal. A directory has
+// no bytes to read; what a descriptor to a directory gives is the names it
+// holds, which are returned, one per word. Anything else (a pipe, a socket,
+// a terminal) is asked whether it has data and read from where it is.
 func readReady(fd int) ([]byte, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, readLimit)
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFREG:
+		got, err := unix.Pread(fd, buf, 0)
+		for err == unix.EINTR {
+			got, err = unix.Pread(fd, buf, 0)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return buf[:got], nil
+	case unix.S_IFDIR:
+		return directoryNames(fd)
+	}
 	pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	n, err := unix.Poll(pfd, 0)
 	for err == unix.EINTR {
@@ -209,7 +261,6 @@ func readReady(fd int) ([]byte, error) {
 	if n == 0 || pfd[0].Revents&(unix.POLLIN|unix.POLLHUP) == 0 {
 		return nil, nil
 	}
-	buf := make([]byte, readLimit)
 	got, err := unix.Read(fd, buf)
 	if err == unix.EAGAIN {
 		return nil, nil
@@ -218,4 +269,27 @@ func readReady(fd int) ([]byte, error) {
 		return nil, err
 	}
 	return buf[:got], nil
+}
+
+// directoryNames lists the names in a directory descriptor, from its start,
+// up to readLimit bytes. A leaked descriptor to a directory lets the process
+// that holds it open anything below it; the names are the readable proof.
+func directoryNames(fd int) ([]byte, error) {
+	if _, err := unix.Seek(fd, 0, 0); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, readLimit)
+	n, err := unix.ReadDirent(fd, buf)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	_, _, names = unix.ParseDirent(buf[:n], -1, names)
+	var out []string
+	for _, name := range names {
+		if name != "." && name != ".." {
+			out = append(out, name)
+		}
+	}
+	return []byte(strings.Join(out, " ")), nil
 }

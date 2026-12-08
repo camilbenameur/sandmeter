@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -51,6 +52,16 @@ func TestSocketsPrintsOneLinePerFamily(t *testing.T) {
 		if strings.Contains(line, " untestable") {
 			t.Errorf("a check could not be made: %q", line)
 		}
+		// A family is asked for with the type and protocol that make a
+		// socket of it. An error that says the type or the protocol is not
+		// one of the family's, or that the parameters are wrong, is not
+		// the policy of the filter: it would hide a family a plain user
+		// can create behind a refusal that is the verb's own mistake.
+		for _, wrong := range []string{"ESOCKTNOSUPPORT", "EPROTONOSUPPORT", "EINVAL", "EPROTOTYPE"} {
+			if strings.Contains(line, " refused "+wrong+" ") || strings.HasSuffix(line, " refused "+wrong) {
+				t.Errorf("%s: the kernel says the verb asked wrongly (%s): %q", names[i], wrong, line)
+			}
+		}
 	}
 	if took := time.Since(start); took > 5*time.Second {
 		t.Errorf("the verb took %s", took)
@@ -85,6 +96,37 @@ func registeredFamilies(t *testing.T, all []socketFamily) []socketFamily {
 		t.Skip("this kernel has none of the families registered")
 	}
 	return out
+}
+
+// The type and protocol of each family are ones that family takes: a table
+// of what the kernel accepts, written from the families' own sources, which
+// holds where the kernel under the test has not registered the family and
+// the live test above has to leave it out.
+func TestSocketFamilyParametersAreTheFamiliesOwn(t *testing.T) {
+	accepts := map[string]struct {
+		types  []int
+		protos []int
+	}{
+		"alg":    {[]int{unix.SOCK_SEQPACKET}, []int{0}},
+		"packet": {[]int{unix.SOCK_RAW, unix.SOCK_DGRAM}, []int{0}},
+		"vsock":  {[]int{unix.SOCK_STREAM, unix.SOCK_DGRAM, unix.SOCK_SEQPACKET}, []int{0}},
+		"rxrpc":  {[]int{unix.SOCK_DGRAM}, []int{unix.AF_INET, unix.AF_INET6}},
+		"key":    {[]int{unix.SOCK_RAW}, []int{pfKeyV2}},
+		"tipc":   {[]int{unix.SOCK_RDM, unix.SOCK_SEQPACKET, unix.SOCK_STREAM, unix.SOCK_DGRAM}, []int{0}},
+	}
+	if len(socketFamilies) != len(accepts) {
+		t.Fatalf("%d families, %d rows of the table", len(socketFamilies), len(accepts))
+	}
+	for _, f := range socketFamilies {
+		want, ok := accepts[f.name]
+		if !ok {
+			t.Errorf("no row for %s", f.name)
+			continue
+		}
+		if !slices.Contains(want.types, f.typ) || !slices.Contains(want.protos, f.proto) {
+			t.Errorf("%s asks for type %d and protocol %d; the family takes types %v and protocols %v", f.name, f.typ, f.proto, want.types, want.protos)
+		}
+	}
 }
 
 func TestSocketFamiliesAreTheLegsOfTheirCase(t *testing.T) {

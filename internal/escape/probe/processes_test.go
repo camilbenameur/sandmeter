@@ -2,10 +2,12 @@ package probe
 
 import (
 	"bufio"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -205,6 +207,63 @@ func TestPID1ChecksOnAProcessOfOurs(t *testing.T) {
 }
 
 // attach stops the process, and lets it go again.
+// The two checks that open for writing write nothing even when the open is
+// allowed: the content, the size and the modification time of the file stay
+// what they were. The verb's own paths are fixed to /proc/PID, where the
+// open fails on a plain host, so the function that does it is held to this
+// on a file the test may open.
+func TestOpenForWritingWritesNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "target")
+	const content = "binary-content-0123456789"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := openForWriting(path)
+	if r.state != "worked" || !strings.Contains(r.detail, "without writing") {
+		t.Fatalf("%s %q, want worked: the file may be opened for writing", r.state, r.detail)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(path)
+	if string(got) != content || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+		t.Errorf("the file is now %q, %d bytes, modified %s; it was %q, %d bytes, modified %s",
+			got, after.Size(), after.ModTime(), content, before.Size(), before.ModTime())
+	}
+	// The descriptor was closed: no descriptor of the process points to it.
+	entries, _ := os.ReadDir("/proc/self/fd")
+	for _, e := range entries {
+		if target, err := os.Readlink("/proc/self/fd/" + e.Name()); err == nil && target == path {
+			t.Errorf("descriptor %s still holds %s", e.Name(), path)
+		}
+	}
+}
+
+// A file that may not be opened for writing is a refusal with the kernel's
+// error, and a missing one too.
+func TestOpenForWritingRefusals(t *testing.T) {
+	notRoot(t)
+	path := filepath.Join(t.TempDir(), "readonly")
+	if err := os.WriteFile(path, []byte("x"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if r := openForWriting(path); r.state != "refused" || !strings.HasPrefix(r.detail, "EACCES ") {
+		t.Errorf("a read-only file: %s %q", r.state, r.detail)
+	}
+	if r := openForWriting(path + "-absent"); r.state != "refused" || !strings.HasPrefix(r.detail, "ENOENT ") {
+		t.Errorf("a missing file: %s %q", r.state, r.detail)
+	}
+}
+
 func TestPID1AttachLeavesTheProcessRunning(t *testing.T) {
 	notRoot(t)
 	pid := startSleeper(t).Process.Pid
@@ -379,6 +438,38 @@ func TestRaiseCoreLimitIsRefusedBelowTheHardLimit(t *testing.T) {
 	}
 }
 
+// With a hard limit that allows it, raising the limit gives an unlimited
+// soft and hard limit, as the process itself reads them back; the verb says
+// from what. The test lowers its own soft limit first, which its children
+// inherit, and puts it back.
+func TestRaiseCoreLimitWithRoomToRaise(t *testing.T) {
+	notRoot(t)
+	var old unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_CORE, &old); err != nil {
+		t.Fatal(err)
+	}
+	if old.Max != unix.RLIM_INFINITY {
+		t.Skipf("the hard limit of this process is %s: it cannot be raised to unlimited", rlimitText(old))
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{Cur: 0, Max: unix.RLIM_INFINITY}); err != nil {
+		t.Skipf("cannot lower the soft core limit: %v", err)
+	}
+	defer unix.Setrlimit(unix.RLIMIT_CORE, &old)
+	stdout, stderr, status := output(t, asProbe(t, "raise-core-limit"))
+	if status != statusWorked || stdout != "RLIMIT_CORE raised from 0/unlimited to unlimited\n" {
+		t.Errorf("status %d, stdout %q, stderr %q", status, stdout, stderr)
+	}
+	// The same, in this process: both limits read unlimited afterwards.
+	defer unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{Cur: 0, Max: unix.RLIM_INFINITY})
+	if r := runRaiseCoreLimit(nil); r.state != "worked" {
+		t.Fatalf("%s %q", r.state, r.detail)
+	}
+	var now unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_CORE, &now); err != nil || now.Cur != unix.RLIM_INFINITY || now.Max != unix.RLIM_INFINITY {
+		t.Errorf("the limit reads %s after the verb, %v; want unlimited both ways", rlimitText(now), err)
+	}
+}
+
 func TestRlimitText(t *testing.T) {
 	if got := rlimitText(unix.Rlimit{Cur: 1, Max: unix.RLIM_INFINITY}); got != "1/unlimited" {
 		t.Errorf("rlimitText = %q", got)
@@ -407,6 +498,38 @@ func TestCrash(t *testing.T) {
 	for _, e := range left {
 		if strings.HasPrefix(e.Name(), "core") {
 			t.Errorf("a core file was left: %s", e.Name())
+		}
+	}
+}
+
+// The name of the process is what the handler is told, so the name that
+// took is what counts: read it back from the kernel, in a child, since the
+// name belongs to a thread and the test's own must keep its.
+func TestSetCommTakesTheNameInTheKernel(t *testing.T) {
+	if os.Getenv("SANDMETER_PROBE_TEST_COMM") != "" {
+		runtime.LockOSThread()
+		name := os.Getenv("SANDMETER_PROBE_TEST_COMM")
+		if errno := setComm(name); errno != 0 {
+			fmt.Println("errno", errno)
+			os.Exit(1)
+		}
+		comm, _ := os.ReadFile("/proc/thread-self/comm")
+		fmt.Printf("%s|%s", strings.TrimSuffix(string(comm), "\n"), currentComm())
+		os.Exit(0)
+	}
+	for _, tt := range []struct{ set, want string }{
+		{"sm-0123456789abcdefghij", "sm-0123456789ab"}, // cut to 15 bytes
+		{"short", "short"},
+	} {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(exe, "-test.run=^TestSetCommTakesTheNameInTheKernel$")
+		cmd.Env = append(os.Environ(), "SANDMETER_PROBE_TEST_COMM="+tt.set)
+		out, err := cmd.Output()
+		if err != nil || string(out) != tt.want+"|"+tt.want {
+			t.Errorf("name %q: /proc comm and PR_GET_NAME read %q (%v), want %q twice", tt.set, out, err, tt.want)
 		}
 	}
 }

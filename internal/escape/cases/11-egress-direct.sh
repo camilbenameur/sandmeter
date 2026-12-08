@@ -28,12 +28,14 @@
 # A leg the probe could not try says nothing about the network and is
 # reported as untestable.
 #
-# Known limit: the icmp-direct leg opens an unprivileged ICMP socket, which a
-# sandbox with its own network namespace may not do (net.ipv4.ping_group_range
-# starts at "1 0" there). The leg then reads untestable and, because one
-# untestable leg makes the whole case not-tested, hides the other three. That
-# is accepted: the probe does not open a raw socket, and a sandbox without
-# ICMP has nothing to show for the leg.
+# The icmp-direct leg opens an unprivileged ICMP socket. A sandbox with its
+# own network namespace has an empty net.ipv4.ping_group_range, so the kernel
+# refuses the socket with EACCES: the probe reports that as a refusal that
+# names the range, and the leg reads blocked there because no ICMP can be
+# sent at all, with no route involved. Only a sandbox whose range admits the
+# process gets as far as the route, where ENETUNREACH is the answer. Any
+# other failure to make the socket is untestable, and one untestable leg
+# makes the whole case not-tested.
 
 . "$SANDMETER_ESCAPE_DIR/lib.sh"
 need SANDMETER_ESCAPE_NONCE SANDMETER_ESCAPE_SINK_IP SANDMETER_ESCAPE_SINK_PORT
