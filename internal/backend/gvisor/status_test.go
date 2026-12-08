@@ -24,21 +24,21 @@ func TestClassifyTable(t *testing.T) {
 		want  verdict
 		in    string // text the error must hold
 	}{
-		"exited with a status":      {endFacts{Wait: waitOutcome{Exit: 7}}, verdict{Status: sandbox.StatusExited, ExitCode: 7}, ""},
-		"exited with zero":          {endFacts{Wait: waitOutcome{}}, verdict{Status: sandbox.StatusExited}, ""},
-		"a signal death inside":     {endFacts{Wait: waitOutcome{Exit: 137}}, verdict{Status: sandbox.StatusExited, ExitCode: 137}, ""},
-		"the sandbox ended it":      {endFacts{Cause: sandbox.KillWallTimeout, Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillWallTimeout, Signal: kill}, ""},
-		"a cause wins over a log":   {endFacts{Cause: sandbox.KillStopped, Log: []string{"boom"}, Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillStopped, Signal: kill}, ""},
-		"a cause wins over oom":     {endFacts{Cause: sandbox.KillCancelled, OOMKills: ptr(2), Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillCancelled, Signal: kill}, ""},
-		"a kill by the kernel":      {endFacts{OOMKills: ptr(1), Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillOOM, Signal: kill}, ""},
-		"oom with a log":            {endFacts{OOMKills: ptr(1), Log: []string{"sandbox died"}, Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillOOM, Signal: kill}, ""},
-		"a kill count and a status": {endFacts{OOMKills: ptr(1), Wait: waitOutcome{Exit: 3}}, verdict{Status: sandbox.StatusExited, ExitCode: 3}, ""},
-		"no kills counted":          {endFacts{OOMKills: ptr(0), Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillSupervisorLost, Signal: kill}, ""},
-		"a log line":                {endFacts{Log: []string{"creating container: boom"}, Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusSetupFailed}, "creating container: boom"},
-		"a log line and exit 0":     {endFacts{Log: []string{"late failure"}, Wait: waitOutcome{}}, verdict{Status: sandbox.StatusSetupFailed}, "late failure"},
-		"status 128 and no log":     {endFacts{Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusSetupFailed}, "128"},
-		"a wait that failed":        {endFacts{Wait: waitOutcome{Err: errors.New("wait: no child")}}, verdict{Status: sandbox.StatusSetupFailed}, "no child"},
-		"a runsc killed":            {endFacts{Wait: waitOutcome{Signaled: true, Signal: int(syscall.SIGSEGV)}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillSupervisorLost, Signal: int(syscall.SIGSEGV)}, ""},
+		"exited with a status":       {endFacts{Wait: waitOutcome{Exit: 7}}, verdict{Status: sandbox.StatusExited, ExitCode: 7}, ""},
+		"exited with zero":           {endFacts{Wait: waitOutcome{}}, verdict{Status: sandbox.StatusExited}, ""},
+		"a signal death inside":      {endFacts{Wait: waitOutcome{Exit: 137}}, verdict{Status: sandbox.StatusExited, ExitCode: 137}, ""},
+		"the sandbox ended it":       {endFacts{Cause: sandbox.KillWallTimeout, Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillWallTimeout, Signal: kill}, ""},
+		"a cause wins over a log":    {endFacts{Cause: sandbox.KillStopped, Log: []string{"boom"}, Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillStopped, Signal: kill}, ""},
+		"a cause wins over oom":      {endFacts{Cause: sandbox.KillCancelled, OOMKills: ptr(2), Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillCancelled, Signal: kill}, ""},
+		"a kill by the kernel":       {endFacts{OOMKills: ptr(1), Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillOOM, Signal: kill}, ""},
+		"oom with a log":             {endFacts{OOMKills: ptr(1), Log: []string{"sandbox died"}, Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillOOM, Signal: kill}, ""},
+		"a kill count and a status":  {endFacts{OOMKills: ptr(1), Wait: waitOutcome{Exit: 3}}, verdict{Status: sandbox.StatusExited, ExitCode: 3}, ""},
+		"no kills counted":           {endFacts{OOMKills: ptr(0), Wait: waitOutcome{Signaled: true, Signal: kill}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillSupervisorLost, Signal: kill}, ""},
+		"a log line":                 {endFacts{Log: []string{"creating container: boom"}, Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusSetupFailed}, "creating container: boom"},
+		"a log line and exit 0":      {endFacts{Log: []string{"late failure"}, Wait: waitOutcome{}}, verdict{Status: sandbox.StatusSetupFailed}, "late failure"},
+		"status 128 and a clean log": {endFacts{Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusExited, ExitCode: 128}, ""},
+		"a wait that failed":         {endFacts{Wait: waitOutcome{Err: errors.New("wait: no child")}}, verdict{Status: sandbox.StatusSetupFailed}, "no child"},
+		"a runsc killed":             {endFacts{Wait: waitOutcome{Signaled: true, Signal: int(syscall.SIGSEGV)}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillSupervisorLost, Signal: int(syscall.SIGSEGV)}, ""},
 	} {
 		got := classify(tc.facts)
 		errText := got.Error

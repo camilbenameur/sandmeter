@@ -49,19 +49,20 @@
 // --root (one per session, never shared), --network=none, --overlay2=none
 // (writes go to the overlay, which the diff reads) and --ignore-cgroups
 // (runsc leaves alone the cgroup it was started in). The create, start and
-// wait sequence is not used: "runsc wait" asks a sandbox for the status of a
-// container, and a separate process that arrives after a short command has
-// already finished is told that the exit status is unavailable, because only
-// the process that started a sandbox can ask the kernel for how it ended.
-// "runsc run" is that process.
+// wait sequence is not used: "runsc wait" asks the sandbox process, over its
+// control socket, for the status of a container, and a separate process that
+// arrives after a short command has already finished finds no sandbox to ask.
+// "runsc run" is the invocation that waits for the sandbox directly, and the
+// one that has been run on the supported kernels with the configuration below.
 //
 // The status that "runsc run" ends with is the command's exit status, and
-// runsc's own failures end with 128 as well, a value a command may legitimately
-// use. A failure is therefore told by another witness: runsc is given a log
-// file (--log), in which it writes one JSON line for every failure it reports
-// (the file stays empty otherwise), and a non-empty log makes the result a
-// set-up failure that carries those lines. A failure of runsc is never signed
-// as the exit code of the command.
+// runsc's own failures end with 128 as well, a value a command may use
+// legitimately (git does, for every fatal error). A failure is therefore told
+// by another witness: runsc is given a log file (--log), in which every
+// failure that it reports is written as one JSON line with the level "error"
+// before it ends (the file holds nothing otherwise), and an error line makes
+// the result a set-up failure that carries those lines and the end of runsc's
+// output. A status of 128 with a clean log is the command's.
 //
 // Whether a command can be started at all is decided before runsc runs: the
 // program is looked up in the mounted root with openat2(RESOLVE_IN_ROOT), by

@@ -135,11 +135,14 @@ func TestARunscFailureIsNeverTheCommandsExitCode(t *testing.T) {
 	}
 }
 
-func TestStatus128WithoutALogLineIsNotSigned(t *testing.T) {
+// A command that exits with 128 (git does on every fatal error) is not a
+// runsc failure: runsc reports its own failures in its log, and the log is
+// clean here.
+func TestStatus128WithACleanLogIsTheCommands(t *testing.T) {
 	r := newRig(t, scriptBodies{run: "exit 128"})
 	res := execOK(t, r.start(r.spec()), "true")
-	if res.Status != sandbox.StatusSetupFailed || res.ExitCode != 0 || !strings.Contains(res.Error, "128") {
-		t.Fatalf("status %s code %d error %q", res.Status, res.ExitCode, res.Error)
+	if res.Status != sandbox.StatusExited || res.ExitCode != 128 {
+		t.Fatalf("status %s code %d error %q, want exited 128", res.Status, res.ExitCode, res.Error)
 	}
 }
 

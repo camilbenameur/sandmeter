@@ -21,8 +21,10 @@ import (
 )
 
 // runscFailure is the exit status runsc ends with when it fails itself. A
-// command may end with it too, so it never decides by itself: only the log
-// that runsc writes for its failures does.
+// command may end with it too (git does, for every fatal error), so the
+// status never decides by itself: only the log that runsc writes for its
+// failures does. Each failure that runsc reports goes through its error
+// function, which writes one line to that log before the process ends.
 const runscFailure = 128
 
 // waitOutcome is how the process "runsc run" ended.
@@ -88,10 +90,9 @@ type verdict struct {
 //     exit status of such a run is never the command's.
 //  4. A failure to wait: a set-up failure.
 //  5. A signal that nobody here sent ended runsc: killed, "supervisor-lost".
-//  6. The status 128 without an error line: runsc fails with it and a command
-//     may exit with it. It is not signed as either: a set-up failure that
-//     says so.
-//  7. Otherwise the command exited with the status.
+//  6. Otherwise the command exited with the status, 128 included: runsc
+//     reports each of its own failures in its log (case 3), so a status of
+//     128 with a clean log is the command's.
 //
 // A program that dies of a signal inside gVisor ends with 128 plus the signal
 // number and is exited with that code: the host does not see it die.
@@ -111,8 +112,6 @@ func classify(f endFacts) verdict {
 		return verdict{Status: sandbox.StatusSetupFailed, Error: "wait for runsc: " + f.Wait.Err.Error()}
 	case f.Wait.Signaled:
 		return verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillSupervisorLost, Signal: f.Wait.Signal}
-	case f.Wait.Exit == runscFailure:
-		return verdict{Status: sandbox.StatusSetupFailed, Error: "runsc ended with the status 128, which is the status of its own failures and may be the command's: it is not signed as the command's exit code"}
 	}
 	return verdict{Status: sandbox.StatusExited, ExitCode: f.Wait.Exit}
 }
