@@ -55,6 +55,10 @@ func TestWhatTheCommandFindsIsWhatWasAsked(t *testing.T) {
 	if err != nil {
 		t.Skipf("the keyring of the test process cannot be read: %v", err)
 	}
+	// A descriptor the launcher left open and inheritable, on a directory of
+	// the host: the command must not find it.
+	leakDescriptor(t, 9)
+	defer unix.Close(9)
 	r := newRig(t)
 	sb := r.start(func(s *sandbox.Spec) {
 		s.Env = []string{"TEST_PARENT_KEYRING=" + strconv.Itoa(parentKeyring), "PATH=/"}
@@ -99,8 +103,10 @@ func TestWhatTheCommandFindsIsWhatWasAsked(t *testing.T) {
 	}
 	for fd, target := range rep.Fds {
 		n, _ := strconv.Atoi(fd)
-		if n > 2 && !(strings.HasPrefix(target, "/proc/") && strings.HasSuffix(target, "/fd")) {
-			t.Errorf("descriptor %s of the command is open on %q", fd, target)
+		// The listing of the descriptors is itself a descriptor, and the Go
+		// runtime may hold a read-only one on the cpu.max file of the cgroup.
+		if n > 2 && !(strings.HasPrefix(target, "/proc/") && strings.HasSuffix(target, "/fd")) && !strings.HasSuffix(target, "/cpu.max") {
+			t.Errorf("descriptor %s of the command is open on %q: the launcher's descriptors reach the command", fd, target)
 		}
 	}
 	if rep.Keyring != 0 && rep.Keyring == parentKeyring {
@@ -178,12 +184,22 @@ func TestEveryWayACommandEnds(t *testing.T) {
 		res, _ := helper(t, sb, sandbox.ExecOptions{}, "exit", "7")
 		wantExited(t, res, 7)
 	})
-	t.Run("signal", func(t *testing.T) {
-		res, _ := helper(t, sb, sandbox.ExecOptions{}, "segv")
-		if res.Status != sandbox.StatusSignalled || res.Signal != int(unix.SIGSEGV) {
-			t.Fatalf("result %s signal %d", res.Status, res.Signal)
-		}
-	})
+	for _, tc := range []struct {
+		name string
+		mode []string
+		want unix.Signal
+	}{
+		{"segmentation fault", []string{"segv"}, unix.SIGSEGV},
+		{"abort", []string{"abort"}, unix.SIGABRT},
+		{"terminated by itself", []string{"raise", strconv.Itoa(int(unix.SIGTERM))}, unix.SIGTERM},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, _ := helper(t, sb, sandbox.ExecOptions{}, tc.mode[0], tc.mode[1:]...)
+			if res.Status != sandbox.StatusSignalled || res.Signal != int(tc.want) {
+				t.Fatalf("result %s signal %d exit %d, want signalled %d", res.Status, res.Signal, res.ExitCode, int(tc.want))
+			}
+		})
+	}
 	t.Run("no such program", func(t *testing.T) {
 		res, out := exec1(t, sb, sandbox.ExecOptions{}, "/does-not-exist")
 		wantExecFailed(t, res, sandbox.ExitNotFound)

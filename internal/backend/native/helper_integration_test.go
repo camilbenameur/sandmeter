@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -51,9 +52,65 @@ func runHelper(mode string) int {
 		time.Sleep(time.Hour)
 		return 0
 	case "segv":
-		_ = syscall.Kill(os.Getpid(), syscall.SIGSEGV)
-		time.Sleep(time.Second)
+		raise(syscall.SIGSEGV)
 		return 0
+	case "abort":
+		raise(syscall.SIGABRT)
+		return 0
+	case "raise":
+		// raise N: end by signal N, as a program without a handler does.
+		n, _ := strconv.Atoi(args[0])
+		raise(syscall.Signal(n))
+		return 0
+	case "background":
+		// A child that outlives its parent, which ends at once.
+		_, err := syscall.ForkExec("/helper", []string{"/helper", "sleep"}, &syscall.ProcAttr{Files: []uintptr{0, 1, 2}})
+		if err != nil {
+			fmt.Println(errnoName(err))
+			return 1
+		}
+		return 0
+	case "orphan-parent":
+		// Makes a child that ends at once and ends itself without waiting
+		// for it: the child is an orphan of process 1 for a moment.
+		_, _ = syscall.ForkExec("/helper", []string{"/helper", "exit", "0"}, &syscall.ProcAttr{Files: []uintptr{0, 1, 2}})
+		return 0
+	case "zombies":
+		// Orphans the children of a child, waits, and counts the processes
+		// that are zombies: process 1 reaps them.
+		var ws syscall.WaitStatus
+		for i := 0; i < 8; i++ {
+			pid, err := syscall.ForkExec("/helper", []string{"/helper", "orphan-parent"}, &syscall.ProcAttr{Files: []uintptr{0, 1, 2}})
+			if err != nil {
+				fmt.Println(errnoName(err))
+				return 1
+			}
+			_, _ = syscall.Wait4(pid, &ws, 0, nil)
+		}
+		time.Sleep(time.Second)
+		fmt.Println(countZombies())
+		return 0
+	case "init-secrets":
+		// What the command can learn from process 1.
+		_, err := os.Readlink("/proc/1/exe")
+		fmt.Println("exe", errnoName(err))
+		_, err = os.ReadDir("/proc/1/fd")
+		fmt.Println("fd", errnoName(err))
+		f, err := os.Open("/proc/1/mem")
+		if f != nil {
+			f.Close()
+		}
+		fmt.Println("mem", errnoName(err))
+		return 0
+	case "forkbomb-forever":
+		// Keeps trying to make processes until it is killed: the leaf stays
+		// at its limit for as long as the command runs.
+		for {
+			_, err := syscall.ForkExec("/helper", []string{"/helper", "sleep"}, &syscall.ProcAttr{Files: []uintptr{0, 1, 2}})
+			if err != nil {
+				time.Sleep(time.Millisecond)
+			}
+		}
 	case "signal-init":
 		// Every signal there is, to process 1, which is the init.
 		for sig := 1; sig <= 64; sig++ {
@@ -141,6 +198,38 @@ func runHelper(mode string) int {
 	}
 	fmt.Fprintf(os.Stderr, "unknown helper mode %q\n", mode)
 	return 2
+}
+
+// raise ends the process by the signal as a program with no handler does:
+// the Go runtime handles several of them, and turns a few into an exit with a
+// status, which is not what a test of the exit status is about.
+func raise(sig syscall.Signal) {
+	var dfl [4]uintptr
+	_, _, _ = syscall.RawSyscall6(unix.SYS_RT_SIGACTION, uintptr(sig), uintptr(unsafe.Pointer(&dfl[0])), 0, 8, 0, 0)
+	_ = syscall.Kill(os.Getpid(), sig)
+	time.Sleep(5 * time.Second)
+}
+
+// countZombies counts the processes of the sandbox that have ended and were
+// not waited for.
+func countZombies() int {
+	n := 0
+	entries, _ := os.ReadDir("/proc")
+	for _, e := range entries {
+		if _, err := strconv.Atoi(e.Name()); err != nil {
+			continue
+		}
+		b, err := os.ReadFile("/proc/" + e.Name() + "/stat")
+		if err != nil {
+			continue
+		}
+		// pid (comm) state ...: the command name may hold spaces and brackets.
+		i := strings.LastIndexByte(string(b), ')')
+		if i >= 0 && i+2 < len(b) && b[i+2] == 'Z' {
+			n++
+		}
+	}
+	return n
 }
 
 // errnoName names an error by its errno; "ok" for nil.
