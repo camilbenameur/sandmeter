@@ -109,6 +109,12 @@ func Verify(set *Set, key ed25519.PublicKey, origin receipt.KeyOrigin, opts Veri
 		return nil, verifyErr("the record is not an export record: a command or another record cannot vouch for a change set")
 	}
 	exp := rec.V2.Export
+	// Invariant: every later read of the stream (apply, review, materialize)
+	// checks its manifest against this hash, and none of them skips the check
+	// for an empty one, so a record without a usable hash is refused here.
+	if !isSHA256(exp.ManifestSHA256) {
+		return nil, verifyErr("the export record carries no usable manifest hash, so the stream cannot be checked against what was signed")
+	}
 	session, err := ids.Parse(rec.V2.Chain.Session)
 	if err != nil {
 		return nil, verifyErr("the session of the record: %v", err)

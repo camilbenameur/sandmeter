@@ -244,15 +244,31 @@ type Member struct {
 	Body io.Reader
 }
 
-// NewStreamReader reads the first line and the manifest, and checks them. If
-// wantSHA256 is not empty, the hash of the manifest bytes must be that one,
-// and it is checked before a byte of the manifest is parsed: nothing is read
-// from a manifest the signed record does not vouch for.
+// NewStreamReader reads the first line and the manifest, and checks them. The
+// hash of the manifest bytes must be wantSHA256, a lower-case hexadecimal
+// SHA-256, and it is checked before a byte of the manifest is parsed: nothing
+// is read from a manifest the signed record does not vouch for. An empty or
+// malformed hash is an error, not a request to skip the check, so that a
+// caller that lost the hash cannot read an unsigned manifest without knowing.
 //
 // Invariant: the manifest bytes are hashed as received and the manifest is
 // then required to be their canonical form, so that the hash a record holds
 // and the manifest this code acts on are one and the same.
 func NewStreamReader(r io.Reader, wantSHA256 string) (*StreamReader, error) {
+	if !isSHA256(wantSHA256) {
+		return nil, streamErr("no manifest hash to check the stream against: the export record must carry one")
+	}
+	return newStreamReader(r, wantSHA256)
+}
+
+// newUncheckedStreamReader reads a stream without a hash to check its
+// manifest against. Only tests of the format itself use it: nothing that acts
+// on a change set may.
+func newUncheckedStreamReader(r io.Reader) (*StreamReader, error) {
+	return newStreamReader(r, "")
+}
+
+func newStreamReader(r io.Reader, wantSHA256 string) (*StreamReader, error) {
 	magic := make([]byte, len(StreamMagic))
 	if _, err := io.ReadFull(r, magic); err != nil {
 		return nil, streamErr("the first line is missing: %v", err)

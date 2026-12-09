@@ -145,7 +145,7 @@ func TestManifestLengthIsCapped(t *testing.T) {
 		binary.BigEndian.PutUint32(l[:], n)
 		head.Write(l[:])
 		src := &endless{}
-		_, err := NewStreamReader(io.MultiReader(&head, src), "")
+		_, err := newUncheckedStreamReader(io.MultiReader(&head, src))
 		if !errors.Is(err, ErrStream) || !strings.Contains(err.Error(), "must be between") {
 			t.Errorf("length %d: %v", n, err)
 		}

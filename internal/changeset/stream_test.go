@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -124,7 +126,7 @@ func TestStreamRefusals(t *testing.T) {
 	m := manifestOf(a, b)
 	good := func(tw *tar.Writer) { put(tw, "a", tar.TypeReg, "aaa"); put(tw, "b", tar.TypeReg, "bbb") }
 	if err := func() error {
-		sr, err := NewStreamReader(bytes.NewReader(rawStream(t, m, good)), "")
+		sr, err := newUncheckedStreamReader(bytes.NewReader(rawStream(t, m, good)))
 		if err != nil {
 			return err
 		}
@@ -157,7 +159,7 @@ func TestStreamRefusals(t *testing.T) {
 		"wrong type":      {func(tw *tar.Writer) { put(tw, "a", tar.TypeSymlink, ""); put(tw, "b", tar.TypeReg, "bbb") }, "has type"},
 		"a whiteout name": {func(tw *tar.Writer) { put(tw, ".wh.a", tar.TypeReg, ""); put(tw, "b", tar.TypeReg, "bbb") }, "is named"},
 	} {
-		sr, err := NewStreamReader(bytes.NewReader(rawStream(t, m, c.fill)), "")
+		sr, err := newUncheckedStreamReader(bytes.NewReader(rawStream(t, m, c.fill)))
 		if err == nil {
 			err = drain(sr)
 		}
@@ -191,21 +193,23 @@ func TestStreamHeaderRefusals(t *testing.T) {
 		"wrong declared hash": prefix(uint32(len(canon)), canon),
 	}
 	for name, stream := range cases {
-		want := ""
+		var err error
 		if name == "wrong declared hash" {
-			want = hashB
+			_, err = NewStreamReader(bytes.NewReader(stream), hashB)
+		} else {
+			_, err = newUncheckedStreamReader(bytes.NewReader(stream))
 		}
-		if _, err := NewStreamReader(bytes.NewReader(stream), want); !errors.Is(err, ErrStream) {
+		if !errors.Is(err, ErrStream) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 	// Data after the archive.
 	good := rawStream(t, m, func(tw *tar.Writer) { put(tw, "a", tar.TypeReg, "aaa") })
-	sr, _ := NewStreamReader(bytes.NewReader(append(append([]byte(nil), good...), 'x')), "")
+	sr, _ := newUncheckedStreamReader(bytes.NewReader(append(append([]byte(nil), good...), 'x')))
 	if err := drain(sr); !errors.Is(err, ErrStream) {
 		t.Errorf("trailing data: %v", err)
 	}
-	sr, _ = NewStreamReader(bytes.NewReader(append(append([]byte(nil), good...), make([]byte, 1000)...)), "")
+	sr, _ = newUncheckedStreamReader(bytes.NewReader(append(append([]byte(nil), good...), make([]byte, 1000)...)))
 	if err := drain(sr); err != nil {
 		t.Errorf("trailing zeros: %v", err)
 	}
@@ -283,4 +287,59 @@ func TestEscapedNameRoundTrip(t *testing.T) {
 		t.Errorf("DisplayName = %s, want %s", got, text)
 	}
 	w.checkSafe()
+}
+
+// TestAStreamIsNeverReadWithoutAManifestHash: an empty or malformed hash is
+// an error, not a request to skip the check, in the reader and in everything
+// that reads the stream of a verified set.
+func TestAStreamIsNeverReadWithoutAManifestHash(t *testing.T) {
+	w := newWorld(t)
+	b := w.build(t, sampleSpec(w))
+	for _, h := range []string{"", "abc", strings.ToUpper(HashBytes(b.exp)), HashBytes(b.exp) + "0"} {
+		if _, err := NewStreamReader(bytes.NewReader(b.stream), h); !errors.Is(err, ErrStream) {
+			t.Errorf("hash %q: %v", h, err)
+		}
+	}
+
+	// A verified set whose record lost its hash is refused by everything that
+	// reads the stream, not read unchecked.
+	v := w.verified(t, spec{
+		entries: []ExportEntry{fileEntry("a.txt", "x", OpAdd)},
+		bodies:  map[string][]byte{"a.txt": []byte("x")},
+	})
+	plan, err := v.Plan(w.project, PlanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := *v.Record.V2
+	exp := *rec.Export
+	exp.ManifestSHA256 = ""
+	rec.Export = &exp
+	bad := *v
+	bad.Record.V2 = &rec
+	if _, err := bad.ReadBody("a.txt", 0); !errors.Is(err, ErrSpoolChanged) {
+		t.Errorf("ReadBody: %v", err)
+	}
+	if _, _, err := bad.Materialize(t.TempDir(), nil); !errors.Is(err, ErrSpoolChanged) {
+		t.Errorf("Materialize: %v", err)
+	}
+	badPlan := *plan
+	badPlan.Verified = &bad
+	if _, err := Apply(t.Context(), &badPlan, ApplyOptions{geteuid: func() int { return 1000 }}); !errors.Is(err, ErrSpoolChanged) {
+		t.Errorf("Apply: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(w.project, "a.txt")); !os.IsNotExist(err) {
+		t.Errorf("a file was written from an unchecked stream: %v", err)
+	}
+
+	// Verify refuses a record that carries none.
+	built := w.build(t, spec{
+		entries:      []ExportEntry{fileEntry("a.txt", "x", OpAdd)},
+		bodies:       map[string][]byte{"a.txt": []byte("x")},
+		mutateRecord: func(r *receipt.RecordV2) { r.Export.ManifestSHA256 = "" },
+	})
+	_, pub := testKey()
+	if _, err := Verify(built.set, pub, receipt.OriginPinned, VerifyOptions{}); !errors.Is(err, ErrVerify) {
+		t.Errorf("Verify: %v", err)
+	}
 }

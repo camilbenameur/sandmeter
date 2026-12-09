@@ -26,7 +26,7 @@ func FuzzReadStream(f *testing.F) {
 		if len(data) > 1<<20 {
 			return
 		}
-		sr, err := NewStreamReader(bytes.NewReader(data), "")
+		sr, err := newUncheckedStreamReader(bytes.NewReader(data))
 		if err != nil {
 			return
 		}
