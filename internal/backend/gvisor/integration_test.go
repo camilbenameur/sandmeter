@@ -9,14 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
+	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -32,119 +30,59 @@ import (
 )
 
 // These tests start real sandboxes under runsc and need root, the unified
-// cgroup hierarchy and runsc. The binary of the tests is the program that runs
-// inside the sandbox, which is why it must be static: build it with
-// CGO_ENABLED=0.
+// cgroup hierarchy and runsc. The program that runs inside the sandbox is
+// insideprobe, a static program built when the tests start: the test binary
+// itself cannot be that program, since it is dynamically linked whenever the
+// race detector is on, and the image of a sandbox holds no loader.
 
-// insideArg is the first argument of the test binary when it is the program
-// inside a sandbox.
-const insideArg = "__gvisor-inside"
+// probePath is the static program that the images carry as /bin/probe.
+var probePath string
+
+// buildProbe builds the program that runs inside the sandbox, without cgo, in
+// dir, and returns its path.
+func buildProbe(dir string) (string, error) {
+	goTool, err := exec.LookPath("go")
+	if err != nil {
+		goTool = filepath.Join(runtime.GOROOT(), "bin", "go")
+	}
+	out := filepath.Join(dir, "probe")
+	cmd := exec.Command(goTool, "build", "-o", out, "github.com/camilbenameur/sandmeter/internal/backend/gvisor/insideprobe")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if msg, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("build the program that runs inside the sandbox: %v\n%s", err, msg)
+	}
+	f, err := elf.Open(out)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	for _, p := range f.Progs {
+		if p.Type == elf.PT_INTERP {
+			return "", fmt.Errorf("%s is dynamically linked: the image of a sandbox holds no loader", out)
+		}
+	}
+	return out, nil
+}
 
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == insideArg {
-		os.Exit(inside(os.Args[2:]))
-	}
 	hidden.Dispatch(os.Args)
 	if err := state.EnterPrivateMountNS(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	os.Exit(testhost.Main(m))
-}
-
-// inside is what the program in the sandbox does. Its output is the test's
-// evidence: it never says "ok" on its own account.
-func inside(args []string) int {
-	if len(args) == 0 {
-		return 2
+	dir, err := os.MkdirTemp("", "gvisor-probe-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
-	arg := func(i int) string {
-		if i < len(args) {
-			return args[i]
-		}
-		return ""
+	if probePath, err = buildProbe(dir); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		_ = os.RemoveAll(dir)
+		os.Exit(1)
 	}
-	switch args[0] {
-	case "exit":
-		n, _ := strconv.Atoi(arg(1))
-		return n
-	case "write":
-		if err := os.WriteFile(arg(1), []byte(arg(2)), 0o644); err != nil {
-			fmt.Println("write:", errnoName(err))
-			return 1
-		}
-		fmt.Println("write: ok")
-	case "cat":
-		b, err := os.ReadFile(arg(1))
-		if err != nil {
-			fmt.Println("cat:", errnoName(err))
-			return 1
-		}
-		fmt.Print(string(b))
-	case "owner":
-		var st unix.Stat_t
-		if err := unix.Stat(arg(1), &st); err != nil {
-			fmt.Println("owner:", errnoName(err))
-			return 1
-		}
-		fmt.Printf("%d:%d\n", st.Uid, st.Gid)
-	case "id":
-		fmt.Printf("%d:%d\n", os.Getuid(), os.Getgid())
-	case "uidmap":
-		b, _ := os.ReadFile("/proc/self/uid_map")
-		fmt.Println(strings.Join(strings.Fields(string(b)), " "))
-	case "ls":
-		entries, err := os.ReadDir(arg(1))
-		if err != nil {
-			fmt.Println("ls:", errnoName(err))
-			return 1
-		}
-		for _, e := range entries {
-			fmt.Println(e.Name())
-		}
-	case "hold":
-		n, _ := strconv.Atoi(arg(1))
-		time.Sleep(time.Duration(n) * time.Second)
-	case "hog":
-		mb, _ := strconv.Atoi(arg(1))
-		buf := make([]byte, mb<<20)
-		for i := 0; i < len(buf); i += 4096 {
-			buf[i] = 1
-		}
-		time.Sleep(time.Minute)
-	case "userns":
-		// A new user namespace through clone, which is what a program that
-		// wants one asks for; unshare cannot be tried from a process of
-		// several threads, which a Go program always is.
-		cmd := exec.Command("/bin/probe", insideArg, "exit", "0")
-		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWUSER}
-		fmt.Println("clone(CLONE_NEWUSER):", errnoName(cmd.Run()))
-	case "alg":
-		_, err := unix.Socket(unix.AF_ALG, unix.SOCK_SEQPACKET, 0)
-		fmt.Println("socket(AF_ALG):", errnoName(err))
-	case "connect":
-		c, err := net.DialTimeout("tcp", arg(1), 3*time.Second)
-		if err == nil {
-			c.Close()
-			fmt.Println("connect: connected")
-			return 0
-		}
-		fmt.Println("connect:", err)
-	default:
-		return 2
-	}
-	return 0
-}
-
-func errnoName(err error) string {
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
-		return errno.Error()
-	}
-	if err == nil {
-		return "ok"
-	}
-	return err.Error()
+	code := testhost.Main(m)
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
 }
 
 // requireHost declares what the tests need and returns the path of runsc.
@@ -159,16 +97,6 @@ func requireHost(t *testing.T) string {
 	}
 	if !filepath.IsAbs(runsc) {
 		t.Fatalf("runsc is at %s, not an absolute path", runsc)
-	}
-	f, err := elf.Open("/proc/self/exe")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	for _, p := range f.Progs {
-		if p.Type == elf.PT_INTERP {
-			t.Fatal("the test binary is dynamically linked and cannot be the program inside the sandbox: build it with CGO_ENABLED=0")
-		}
 	}
 	return runsc
 }
@@ -214,7 +142,7 @@ func makeImage(t *testing.T, idBase int) string {
 			t.Fatal(err)
 		}
 	}
-	self, err := os.Open("/proc/self/exe")
+	self, err := os.Open(probePath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +282,7 @@ func run(t *testing.T, sb sandbox.Sandbox, args ...string) (sandbox.Result, stri
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	var out syncBuffer
-	res, err := sb.Exec(ctx, append([]string{"probe", insideArg}, args...), sandbox.ExecOptions{Stdout: &out, Stderr: &out})
+	res, err := sb.Exec(ctx, append([]string{"probe"}, args...), sandbox.ExecOptions{Stdout: &out, Stderr: &out})
 	if err != nil {
 		t.Fatalf("Exec %v: %v", args, err)
 	}
@@ -567,7 +495,7 @@ func TestStopping(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		go func() { time.Sleep(20 * time.Millisecond); cancel() }()
 		started := time.Now()
-		res, err := sb.Exec(ctx, []string{"probe", insideArg, "hold", "1000"}, sandbox.ExecOptions{})
+		res, err := sb.Exec(ctx, []string{"probe", "hold", "1000"}, sandbox.ExecOptions{})
 		if err != nil || res.Status != sandbox.StatusKilled || res.KillReason != sandbox.KillCancelled {
 			t.Fatalf("%+v, %v", res, err)
 		}
@@ -580,7 +508,7 @@ func TestStopping(t *testing.T) {
 		sb := w.start(t)
 		done := make(chan sandbox.Result, 1)
 		go func() {
-			res, _ := sb.Exec(context.Background(), []string{"probe", insideArg, "hold", "1000"}, sandbox.ExecOptions{})
+			res, _ := sb.Exec(context.Background(), []string{"probe", "hold", "1000"}, sandbox.ExecOptions{})
 			done <- res
 		}()
 		time.Sleep(3 * time.Second)
