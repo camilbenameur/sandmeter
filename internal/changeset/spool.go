@@ -692,18 +692,11 @@ func (s *Set) SaveFile(dest string) error {
 // three members, in order, and nothing after them. Nothing in it is trusted:
 // the set is to go through Verify.
 func OpenFile(path string) (*Set, error) {
-	f, err := os.Open(path)
+	f, fi, err := openRegular(path)
 	if err != nil {
 		return nil, fmt.Errorf("open change set: %w", err)
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("open change set: %w", err)
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("open change set: %s is not a regular file", QuoteName(path))
-	}
 	tr := tar.NewReader(f)
 	next := func(name string) (*tar.Header, error) {
 		hdr, err := nextFileMember(tr, name, fi.Size())
@@ -741,6 +734,43 @@ func OpenFile(path string) (*Set, error) {
 		size:        size,
 		open:        func() (io.ReadCloser, error) { return openFileStream(path, fi) },
 	}, nil
+}
+
+// openRegular opens a file that a person named, only when it is a regular
+// file, and returns it with its information.
+//
+// Invariant: opening never blocks and never follows a link. A named pipe
+// blocks an open for reading until a writer appears, and a link would make
+// the file that is read a different one from the one that was named, so the
+// path is looked at without following (Lstat) and refused unless it is a
+// regular file, then opened without waiting (O_NONBLOCK) and without
+// following a link (O_NOFOLLOW), and the descriptor is required to be the
+// file that was looked at: a name swapped between the two is refused.
+func openRegular(path string) (*os.File, fs.FileInfo, error) {
+	li, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, cleanErr(err)
+	}
+	if li.Mode()&fs.ModeSymlink != 0 {
+		return nil, nil, fmt.Errorf("%s is a symbolic link: name the file itself", QuoteName(path))
+	}
+	if !li.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s is not a regular file", QuoteName(path))
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, cleanErr(err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, cleanErr(err)
+	}
+	if !fi.Mode().IsRegular() || !os.SameFile(li, fi) {
+		f.Close()
+		return nil, nil, fmt.Errorf("%s changed while it was opened", QuoteName(path))
+	}
+	return f, fi, nil
 }
 
 // nextFileMember reads the header of the next member of the one-file form and
@@ -788,12 +818,11 @@ func nextFileMember(tr *tar.Reader, name string, fileSize int64) (*tar.Header, e
 // caught by the hashes of the bodies, which are checked again as they are
 // read.
 func openFileStream(path string, opened fs.FileInfo) (io.ReadCloser, error) {
-	f, err := os.Open(path)
+	f, fi, err := openRegular(path)
 	if err != nil {
 		return nil, err
 	}
-	fi, err := f.Stat()
-	if err != nil || !os.SameFile(opened, fi) || fi.Size() != opened.Size() || !fi.ModTime().Equal(opened.ModTime()) {
+	if !os.SameFile(opened, fi) || fi.Size() != opened.Size() || !fi.ModTime().Equal(opened.ModTime()) {
 		f.Close()
 		return nil, fmt.Errorf("%s changed after it was opened", QuoteName(path))
 	}

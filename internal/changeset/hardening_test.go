@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/camilbenameur/sandmeter/receipt"
 )
@@ -453,5 +454,43 @@ func TestATruncatedChangeSetIsNotComplete(t *testing.T) {
 	_, res2 := w2.apply(t, w2.verified(t, spec{entries: s.entries, bodies: s.bodies}), PlanOptions{})
 	if res2.Truncated || !res2.Complete() {
 		t.Errorf("a complete set: %+v", res2)
+	}
+}
+
+// TestOpenFileNeverBlocksAndNeverFollowsALink: a named pipe given as the
+// change-set file is refused at once (opening it for reading would wait for
+// a writer for ever), and so is a link, even to a good file.
+func TestOpenFileNeverBlocksAndNeverFollowsALink(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "pipe")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("no named pipes here: %v", err)
+	}
+	good := fileWith(t, &tar.Header{Name: FileStreamMember, Typeflag: tar.TypeReg, Size: 3, Mode: 0o600}, "abc", true)
+	if _, err := OpenFile(good); err != nil {
+		t.Fatalf("the plain file: %v", err)
+	}
+	linkPath := filepath.Join(dir, "link")
+	if err := os.Symlink(good, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	for name, p := range map[string]string{"a named pipe": fifo, "a link to a good file": linkPath} {
+		done := make(chan error, 1)
+		go func() {
+			_, err := OpenFile(p)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Errorf("%s: OpenFile accepted it", name)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s: OpenFile is stuck", name)
+			// Let the stuck open end, so that the goroutine does not outlive the test.
+			if w, err := os.OpenFile(p, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+				w.Close()
+			}
+		}
 	}
 }
