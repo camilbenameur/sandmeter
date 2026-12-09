@@ -185,22 +185,14 @@ func (r *runner) build() error {
 	if err := s.floor.check(); err != nil {
 		return &setupError{Reason: ReasonDiskFloor, Err: fmt.Errorf("the command is not started: %w", err)}
 	}
-	instances, err := hostLimit("max_inotify_instances")
+	// Read again for each command: the host's limits may have changed since
+	// Start looked at them.
+	instanceShare, watchShare, err := inotifyShares(s.backend.limitReader(), s.backend.budget())
 	if err != nil {
-		return fmt.Errorf("read the host's inotify limits: %w", err)
-	}
-	watches, err := hostLimit("max_inotify_watches")
-	if err != nil {
-		return fmt.Errorf("read the host's inotify limits: %w", err)
-	}
-	budget := s.backend.budget()
-	instanceShare, err := inotifyShare("fs.inotify.max_user_instances", instances, budget)
-	if err != nil {
-		return &setupError{Reason: ReasonHostLimit, Err: fmt.Errorf("the command is not started: %w", err)}
-	}
-	watchShare, err := inotifyShare("fs.inotify.max_user_watches", watches, budget)
-	if err != nil {
-		return &setupError{Reason: ReasonHostLimit, Err: fmt.Errorf("the command is not started: %w", err)}
+		if errors.Is(err, errInotifyHostLimit) {
+			return &setupError{Reason: ReasonHostLimit, Err: fmt.Errorf("the command is not started: %w", err)}
+		}
+		return err
 	}
 
 	s.mu.Lock()

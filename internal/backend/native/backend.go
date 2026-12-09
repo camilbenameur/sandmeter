@@ -27,9 +27,12 @@ type Config struct {
 	// creates when only its last component is missing. It has no default.
 	CgroupParent string
 	// SandboxBudget is the number of sandboxes the host is meant to hold at
-	// once. A sandbox is given the host's inotify limits divided by twice
-	// this number, which keeps one of them from using up what every root
-	// process of the host can create. Zero means 16.
+	// once, all backends together. A sandbox is given the host's inotify
+	// limits divided by twice this number, which keeps one of them from
+	// using up what every root process of the host can create. The backend
+	// refuses a command when it already runs this many; a program that makes
+	// more than one backend must keep the total within the number itself
+	// (see the package comment). Zero means 16.
 	SandboxBudget int
 }
 
@@ -47,6 +50,12 @@ type nativeBackend struct {
 	// privateNS says whether this process is in a mount namespace of its
 	// own; fsx.InPrivateMountNS, replaced in tests.
 	privateNS func() (bool, error)
+	// readLimit reads a limit of the host's /proc/sys/user, corePattern the
+	// kernel's core pattern and checkBuild asks whether this program can be
+	// the init of a sandbox; replaced in tests, which cannot change the host.
+	readLimit   hostLimitReader
+	corePattern func() (string, error)
+	checkBuild  func() error
 }
 
 // budget returns the sandbox budget; a nil backend has the default.
@@ -57,14 +66,30 @@ func (b *nativeBackend) budget() int {
 	return b.cfg.SandboxBudget
 }
 
+// limitReader returns the reader of the host's user limits.
+func (b *nativeBackend) limitReader() hostLimitReader {
+	if b == nil || b.readLimit == nil {
+		return hostLimit
+	}
+	return b.readLimit
+}
+
 // admit takes one of the places of the sandbox budget for a command and
 // returns the function that gives it back.
 //
-// Invariant: no more commands than the budget run at once on a backend. The
+// Invariant: no more commands than the budget run at once on one backend. The
 // inotify limits of a sandbox are the host's divided by twice the budget, so
-// that all the sandboxes stay under half of what the host allows; that holds
-// only while no more than the budget run together. A command over the budget
-// is refused with ErrBusy and nothing is built for it.
+// that the sandboxes of the budget stay under half of what the host allows.
+// A command over the budget is refused with ErrBusy and nothing is built for
+// it.
+//
+// The count is the backend's own. It does not see the commands of another
+// backend, in this process or in another one, so a program that makes several
+// backends (the service makes one for each worker) keeps the host-wide
+// guarantee only if it bounds the commands of all of them by the same budget,
+// for instance by capping its connections at Config.SandboxBudget. This
+// package cannot do it from the inside: nothing in it is shared between
+// processes.
 func (b *nativeBackend) admit() (release func(), err error) {
 	if b == nil {
 		return func() {}, nil
@@ -98,7 +123,13 @@ func NewBackend(cfg Config) (sandbox.Backend, error) {
 	if cfg.SandboxBudget == 0 {
 		cfg.SandboxBudget = defaultSandboxBudget
 	}
-	return &nativeBackend{cfg: cfg, privateNS: fsx.InPrivateMountNS}, nil
+	return &nativeBackend{
+		cfg:         cfg,
+		privateNS:   fsx.InPrivateMountNS,
+		readLimit:   hostLimit,
+		corePattern: readCorePattern,
+		checkBuild:  checkProgramBuild,
+	}, nil
 }
 
 // Info describes the backend.
@@ -141,6 +172,9 @@ func (b *nativeBackend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.S
 	if err := checkSelfExecutable(spec.IDBase); err != nil {
 		return nil, err
 	}
+	if err := b.checkHost(spec); err != nil {
+		return nil, err
+	}
 	parent, err := cgroup.OpenParent(b.cfg.CgroupParent)
 	if err != nil {
 		return nil, fmt.Errorf("open the cgroup parent: %w", err)
@@ -175,6 +209,27 @@ func (b *nativeBackend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.S
 		closeLayers: tree.Close,
 		removeGroup: cg.Remove,
 	}, nil
+}
+
+// checkHost refuses, before anything is made, a host or a program that cannot
+// run a command of this spec: a core handler that the profile cannot keep
+// from running, inotify limits too low to be shared by the budget, a program
+// built in a way that cannot be the init. Each is a limit the first command
+// would run into, late and as a raw error.
+func (b *nativeBackend) checkHost(spec sandbox.Spec) error {
+	if b.corePattern == nil || b.readLimit == nil || b.checkBuild == nil {
+		return errors.New("the backend was not made by NewBackend: it has no way to read the host")
+	}
+	if err := checkCoreHandler(spec.SyscallProfile, b.corePattern); err != nil {
+		return err
+	}
+	if _, _, err := inotifyShares(b.readLimit, b.budget()); err != nil {
+		if errors.Is(err, errInotifyHostLimit) {
+			return fmt.Errorf("%w: %w", sandbox.ErrUnsupported, err)
+		}
+		return err
+	}
+	return b.checkBuild()
 }
 
 // inPrivateMountNS is the check of Start, which a backend built without

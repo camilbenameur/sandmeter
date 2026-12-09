@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/camilbenameur/sandmeter/internal/backend/native"
 	"github.com/camilbenameur/sandmeter/internal/cgroup"
 	"github.com/camilbenameur/sandmeter/internal/hidden"
@@ -197,6 +199,36 @@ func (r *rig) start(mutate func(*sandbox.Spec)) sandbox.Sandbox {
 	})
 	return sb
 }
+
+// overProc shows the supervisor, which is this test process, a file of
+// /proc/sys with the content given, for the rest of the test. The file is
+// mounted over it in this process's private mount namespace: nothing of the
+// host's setting changes, no other process sees it, and the sandboxes, which
+// mount a procfs of their own, do not either. The backend reads these files
+// by their path to know what the host allows, so this is how a test gives it
+// a host it does not have: one that pipes crashes to a handler, or whose
+// inotify limit is the stock one.
+func overProc(t *testing.T, target, content string) {
+	t.Helper()
+	src := filepath.Join(t.TempDir(), "value")
+	if err := os.WriteFile(src, []byte(content+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mount(src, target, "", unix.MS_BIND, ""); err != nil {
+		t.Fatalf("show %q as the content of %s: %v", content, target, err)
+	}
+	// Cleanups run last in, first out: the mount is gone before the
+	// directory of its source is removed, and before the comparison of the
+	// host that newRig registered first.
+	t.Cleanup(func() {
+		if err := unix.Unmount(target, 0); err != nil {
+			t.Errorf("unmount %s: %v", target, err)
+		}
+	})
+}
+
+// corePatternFile is the setting of the host that the profile off depends on.
+const corePatternFile = "/proc/sys/kernel/core_pattern"
 
 // bufs collects the output of a command.
 type bufs struct{ out, err strings.Builder }
