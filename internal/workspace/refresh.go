@@ -92,7 +92,7 @@ func refreshOnce(ctx context.Context, rf *os.File, lim limits, m *matcher, opt O
 		return nil, err
 	}
 	rd := &reader{root: rf, lim: lim, hook: opt.afterOpen, between: opt.betweenPasses}
-	sp := &spool{limit: lim.spool}
+	sp := &spool{limit: lim.spool, max: lim.bytes + int64(lim.entries)*tarEntryOverhead}
 	defer sp.close()
 	tw := tar.NewWriter(sp)
 	old := cache.nodes
@@ -124,6 +124,11 @@ func refreshOnce(ctx context.Context, rf *os.File, lim limits, m *matcher, opt O
 		case kindFile:
 			if o != nil && o.kind == kindFile && n.sameTuple(o) && o.trusted() {
 				n.sum, n.hashedAt = o.sum, o.hashedAt
+				// Not read, but part of the project: it counts against
+				// the byte limit as it did at the walk.
+				if err := rd.admit(n.rel, n.size); err != nil {
+					return nil, err
+				}
 				break
 			}
 			ok, sendIt, err := rd.refreshFile(ctx, tw, &n, o, start, &stats)
@@ -187,6 +192,12 @@ func (r *reader) refreshFile(ctx context.Context, tw *tar.Writer, n, o *node, st
 	n.size, n.mtime, n.ctime, n.ino, n.dev = sf.st.Size, sf.st.Mtim.Nano(), sf.st.Ctim.Nano(), sf.st.Ino, uint64(sf.st.Dev)
 	n.mode = sf.st.Mode & 0o777
 	n.hashedAt = start
+	if err := r.admit(n.rel, n.size); err != nil {
+		if sf.f != nil {
+			sf.f.Close()
+		}
+		return false, false, err
+	}
 	if sf.f == nil {
 		n.sum = sf.sum
 		if !differs(o, n) {
@@ -271,9 +282,28 @@ type spool struct {
 	mem   bytes.Buffer
 	f     *os.File
 	limit int
+	// max bounds everything the spool takes, memory and file together; zero
+	// means no bound. Files are admitted against the byte limit before they
+	// are written, so this is the second line: the spool can never hold more
+	// than the limit plus the headers of the entries of the project.
+	max     int64
+	written int64
 }
 
+// tarEntryOverhead is the most the headers and padding of one archive entry
+// take: a header block, a PAX header for a path of 4096 bytes, and the padding
+// of the content.
+const tarEntryOverhead = 8 << 10
+
 func (s *spool) Write(p []byte) (int, error) {
+	if s.max > 0 && s.written+int64(len(p)) > s.max {
+		return 0, &LimitError{What: "bytes of delta", Max: s.max, Reached: s.written + int64(len(p))}
+	}
+	s.written += int64(len(p))
+	return s.write(p)
+}
+
+func (s *spool) write(p []byte) (int, error) {
 	if s.f == nil && s.mem.Len()+len(p) > s.limit {
 		f, err := tempFile()
 		if err != nil {

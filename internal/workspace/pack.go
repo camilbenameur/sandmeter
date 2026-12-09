@@ -194,7 +194,6 @@ func Pack(ctx context.Context, dir string, opt Options, w io.Writer) (*Packed, e
 	rd := &reader{root: rf, lim: lim, hook: opt.afterOpen, between: opt.betweenPasses}
 	tw := tar.NewWriter(w)
 	kept := make([]node, 0, len(nodes))
-	var packed int64
 	for i := range nodes {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -208,10 +207,6 @@ func Pack(ctx context.Context, dir string, opt Options, w io.Writer) (*Packed, e
 			}
 			if !ok {
 				continue
-			}
-			packed += n.size
-			if packed > lim.bytes {
-				return nil, &LimitError{What: "bytes", Max: lim.bytes, Reached: packed, Path: n.rel}
 			}
 		default:
 			if err := tw.WriteHeader(tarHeader(&n, 0)); err != nil {
@@ -549,6 +544,23 @@ type reader struct {
 	hook    func(rel string, attempt int)
 	between func(rel string)
 	scratch []byte
+	// used is the number of bytes of file content this pass has admitted so
+	// far, against lim.bytes.
+	used int64
+}
+
+// admit counts size bytes of the file rel against the byte limit of the
+// project, before a single byte of it is written. The walk checked the sizes
+// it saw; a file that grew, or appeared, between the walk and the open is
+// measured again here, from the descriptor it is read from, so that a process
+// writing in the project cannot make the client spool or send more than the
+// limit.
+func (r *reader) admit(rel string, size int64) error {
+	if size > r.lim.bytes-r.used {
+		return &LimitError{What: "bytes", Max: r.lim.bytes, Reached: r.used + size, Path: rel}
+	}
+	r.used += size
+	return nil
 }
 
 // errReplaced is the error of a path that is no longer a regular file.
@@ -706,6 +718,12 @@ func (r *reader) packFile(ctx context.Context, tw *tar.Writer, n *node, start ti
 	n.size, n.mtime, n.ctime, n.ino, n.dev = sf.st.Size, sf.st.Mtim.Nano(), sf.st.Ctim.Nano(), sf.st.Ino, uint64(sf.st.Dev)
 	n.mode = sf.st.Mode & 0o777
 	n.hashedAt = start
+	if sf.f != nil {
+		defer sf.f.Close()
+	}
+	if err := r.admit(n.rel, n.size); err != nil {
+		return false, err
+	}
 	if sf.f == nil {
 		n.sum = sf.sum
 		if err := tw.WriteHeader(tarHeader(n, n.size)); err != nil {
@@ -716,7 +734,6 @@ func (r *reader) packFile(ctx context.Context, tw *tar.Writer, n *node, start ti
 		}
 		return true, nil
 	}
-	defer sf.f.Close()
 	if err := tw.WriteHeader(tarHeader(n, n.size)); err != nil {
 		return false, fmt.Errorf("write the archive: %w", err)
 	}
