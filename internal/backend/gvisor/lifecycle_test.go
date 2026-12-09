@@ -70,7 +70,7 @@ func TestExecReportsTheExitStatusAndTheOutput(t *testing.T) {
 	if res.Enforcement.SeccompSHA256 != "" || res.Enforcement.SyscallProfile != "default" {
 		t.Errorf("enforcement %+v: want the profile named and no digest", res.Enforcement)
 	}
-	if res.Enforcement.MountOptions == "" || res.Enforcement.MemoryMax == "" || res.Enforcement.PIDsMax != "max" {
+	if res.Enforcement.MountOptions == "" || res.Enforcement.MemoryMax == "" || res.Enforcement.PIDsMax != fmt.Sprint(hostTaskGuard) {
 		t.Errorf("enforcement %+v: want what was read back", res.Enforcement)
 	}
 	if res.CleanupErr != nil {
@@ -148,8 +148,8 @@ func TestAStatusWithoutRunscsWitnessIsNeverTheCommandsExitCode(t *testing.T) {
 		if res.Status != sandbox.StatusSetupFailed || res.ExitCode != 0 {
 			t.Errorf("exit %d: status %s code %d, want setup-failed and no code", status, res.Status, res.ExitCode)
 		}
-		if !strings.Contains(res.Error, "flag provided but not defined") || !strings.Contains(res.Error, fmt.Sprintf("status %d", status)) {
-			t.Errorf("exit %d: error %q, want the status and the end of runsc's output", status, res.Error)
+		if !strings.Contains(res.Error, fmt.Sprintf("status %d", status)) || strings.Contains(res.Error, "flag provided") {
+			t.Errorf("exit %d: error %q, want the status and none of the shared output", status, res.Error)
 		}
 	}
 }

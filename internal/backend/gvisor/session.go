@@ -32,8 +32,11 @@ type session struct {
 	seccomp json.RawMessage
 
 	group cgSession
-	tree  layerTree
-	floor floorGuard
+	// hostLimits are the limits the session group was made with: the
+	// Spec's, and the host guard in place of a task limit.
+	hostLimits sandbox.Limits
+	tree       layerTree
+	floor      floorGuard
 	// work is the directory of the session's own files: the state of runsc
 	// and a bundle per command.
 	work string
@@ -48,12 +51,15 @@ type session struct {
 	done chan struct{}
 	seq  int
 
-	// relMu serialises the release steps of two calls of Stop. The fields
-	// below are what is still to release, so that a Stop that failed halfway
-	// tries only what is left.
+	// relMu serialises the release steps of two calls of Stop and of a
+	// command that finds something left by an earlier one. The fields below
+	// are what is still to release, so that a Stop that failed halfway tries
+	// only what is left. They are lists, and what a command leaves is
+	// appended: nothing that is still held is ever replaced, or its group
+	// and its mount would be lost.
 	relMu       sync.Mutex
-	leftLeaf    cgLeaf
-	leftMount   mountedRoot
+	leftLeaves  []cgLeaf
+	leftMounts  []mountedRoot
 	treeClosed  bool
 	groupGone   bool
 	floorClosed bool
@@ -183,22 +189,7 @@ func (s *session) release(ctx context.Context) error {
 		slog.Error("gvisor: release", "session", s.spec.ID.String(), "step", what, "err", err)
 		errs = append(errs, fmt.Errorf("%s: %w", what, err))
 	}
-	if l := s.leftLeaf; l != nil {
-		if err := l.Kill(ctx); err != nil {
-			note("end the processes of the command's group", err)
-		} else if err := l.Remove(ctx); err != nil {
-			note("remove the command's group", err)
-		} else {
-			s.leftLeaf = nil
-		}
-	}
-	if m := s.leftMount; m != nil {
-		if err := m.Unmount(ctx); err != nil {
-			note("unmount the root filesystem", err)
-		} else {
-			s.leftMount = nil
-		}
-	}
+	s.releaseLeft(ctx, note)
 	if s.tree != nil && !s.treeClosed {
 		if err := s.tree.Close(ctx); err != nil {
 			note("close the layers", err)
@@ -221,6 +212,64 @@ func (s *session) release(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// releaseLeft releases the groups and the mounts that earlier commands left
+// behind, the groups first: a group that still holds processes must be killed
+// before the overlay they use is unmounted. What cannot be released stays on
+// the lists, and each failure goes to note. The caller holds relMu.
+func (s *session) releaseLeft(ctx context.Context, note func(what string, err error)) {
+	var leaves []cgLeaf
+	for _, l := range s.leftLeaves {
+		if err := l.Kill(ctx); err != nil {
+			note("end the processes of the command's group", err)
+		} else if err := l.Remove(ctx); err != nil {
+			note("remove the command's group", err)
+		} else {
+			continue
+		}
+		leaves = append(leaves, l)
+	}
+	s.leftLeaves = leaves
+	var mounts []mountedRoot
+	for _, m := range s.leftMounts {
+		if err := m.Unmount(ctx); err != nil {
+			note("unmount the root filesystem", err)
+			mounts = append(mounts, m)
+		}
+	}
+	s.leftMounts = mounts
+}
+
+// clearLeft releases what earlier commands left behind, before a new command
+// makes its own group and mounts the root again (the layers refuse a second
+// mount while one is held). It returns the joined errors when something is
+// still held: the command is then not started.
+func (s *session) clearLeft(ctx context.Context) error {
+	s.relMu.Lock()
+	defer s.relMu.Unlock()
+	if len(s.leftLeaves) == 0 && len(s.leftMounts) == 0 {
+		return nil
+	}
+	var errs []error
+	s.releaseLeft(ctx, func(what string, err error) {
+		slog.Error("gvisor: release what an earlier command left", "session", s.spec.ID.String(), "step", what, "err", err)
+		errs = append(errs, fmt.Errorf("%s: %w", what, err))
+	})
+	return errors.Join(errs...)
+}
+
+// leave records the group and the mount of a command whose teardown could not
+// release them, for the next command or Stop to try again.
+func (s *session) leave(leaf cgLeaf, m mountedRoot) {
+	s.relMu.Lock()
+	defer s.relMu.Unlock()
+	if leaf != nil {
+		s.leftLeaves = append(s.leftLeaves, leaf)
+	}
+	if m != nil {
+		s.leftMounts = append(s.leftMounts, m)
+	}
 }
 
 // Snapshot implements sandbox.Sandbox.

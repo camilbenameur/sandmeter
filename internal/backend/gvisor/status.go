@@ -96,8 +96,14 @@ type endFacts struct {
 	// writes when it ends with the status of the sandbox.
 	Witness bool
 	// Stderr is the end of runsc's error output, which is also the
-	// command's: it may hold what the workload wrote.
+	// command's: it may hold what the workload wrote. It is for the
+	// service's log and never goes into a result: its text is the sandbox's
+	// to steer.
 	Stderr string
+	// Redact, when set, rewrites the host paths out of the messages of
+	// runsc that go into a result. They are read by whoever drives the
+	// command, who is not the operator.
+	Redact func(string) string
 	// OOMKills is the count of the leaf's memory.events, nil when unknown.
 	OOMKills *int64
 }
@@ -141,21 +147,43 @@ func classify(f endFacts) verdict {
 		}
 		return v
 	case len(f.Log) > 0:
-		return verdict{Status: sandbox.StatusSetupFailed, Error: text("runsc failed: " + strings.Join(f.Log, "; "))}
+		return verdict{Status: sandbox.StatusSetupFailed, Error: text(f.redact("runsc failed: " + strings.Join(f.Log, "; ")))}
 	case f.Wait.Err != nil:
 		return verdict{Status: sandbox.StatusSetupFailed, Error: text("wait for runsc: " + f.Wait.Err.Error())}
 	case f.Wait.Signaled:
 		return verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillSupervisorLost, Signal: f.Wait.Signal}
 	case !f.Witness:
-		msg := fmt.Sprintf("runsc ended with the status %d and did not report that the sandbox ended, so the status is not the command's", f.Wait.Exit)
-		if f.Stderr != "" {
-			// This is the shared output of runsc and of the workload; it is
-			// kept apart from runsc's own lines and bounded.
-			msg += "; the end of its output: " + strconv.Quote(f.Stderr)
-		}
+		// The shared output of runsc and of the workload is not part of the
+		// text: the workload can steer it (by ending the Sentry before it
+		// writes its own line), and runsc's lines name host paths. The
+		// service's log has it.
+		msg := fmt.Sprintf("runsc ended with the status %d and did not report that the sandbox ended, so the status is not the command's; what runsc printed is in the service's log", f.Wait.Exit)
 		return verdict{Status: sandbox.StatusSetupFailed, Error: text(msg)}
 	}
 	return verdict{Status: sandbox.StatusExited, ExitCode: f.Wait.Exit}
+}
+
+// redact applies the redaction of the facts, when there is one.
+func (f endFacts) redact(s string) string {
+	if f.Redact == nil {
+		return s
+	}
+	return f.Redact(s)
+}
+
+// redactor returns a function that replaces the host directories of a
+// session in a message by a name that says what they were: the files of the
+// root, the session directory and the state directory. The longest comes
+// first, as the replacer compares in the order given.
+func redactor(root, sessionDir, stateDir string) func(string) string {
+	var pairs []string
+	for _, p := range []struct{ path, name string }{{root, "<root>"}, {sessionDir, "<session>"}, {stateDir, "<state>"}} {
+		if p.path != "" && p.path != "/" {
+			pairs = append(pairs, p.path, p.name)
+		}
+	}
+	r := strings.NewReplacer(pairs...)
+	return r.Replace
 }
 
 // readLog returns the messages of the error lines in the JSON log runsc
@@ -271,7 +299,11 @@ func verifyApplied(l sandbox.Limits, a cgroup.Applied, pageSize int64) error {
 	if !a.SwapUnavailable && a.MemorySwapMax != "0" {
 		bad = append(bad, fmt.Sprintf("memory.swap.max is %s, asked 0", strconv.Quote(a.MemorySwapMax)))
 	}
-	if a.PIDsMax != "max" {
+	if v, limited := l.PIDs.Get(); limited {
+		if a.PIDsMax != strconv.FormatInt(v, 10) {
+			bad = append(bad, fmt.Sprintf("pids.max is %s, asked %d", strconv.Quote(a.PIDsMax), v))
+		}
+	} else if a.PIDsMax != "max" {
 		bad = append(bad, fmt.Sprintf("pids.max is %s, asked none", strconv.Quote(a.PIDsMax)))
 	}
 	if len(bad) > 0 {

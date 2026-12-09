@@ -145,8 +145,6 @@ func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason)
 		timer    *time.Timer
 		tail     = iox.NewHeadTail(0, outputTail)
 	)
-	cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
-	defer ccancel()
 	note := func(what string, err error) {
 		slog.Error("gvisor: tear down a command", "session", s.spec.ID.String(), "step", what, "err", err)
 		cleanup = append(cleanup, fmt.Errorf("%s: %w", what, err))
@@ -169,6 +167,20 @@ func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason)
 		if timer != nil {
 			timer.Stop()
 		}
+		// The window of the release starts now, not when the command did: a
+		// command that ran as long as the window would otherwise be taken
+		// down with a context that has already ended, and every step would
+		// give up at once.
+		cctx, ccancel := s.b.releaseContext(ctx)
+		defer ccancel()
+		// What goes into a result is read by whoever drives the command, not
+		// by the operator: the host directories of the session are named
+		// for what they are and not by their path.
+		rootPath := ""
+		if mounted != nil {
+			rootPath = mounted.Root()
+		}
+		redact := redactor(rootPath, s.spec.Dir, s.b.cfg.StateDir)
 		leafBusy := false
 		if started {
 			if _, err := s.helper(cctx, "delete", "--force", cid); err != nil {
@@ -191,7 +203,7 @@ func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason)
 			res.Counters = c
 		}
 		if started {
-			facts := endFacts{Wait: wait, OOMKills: res.Counters.OOMKills}
+			facts := endFacts{Wait: wait, OOMKills: res.Counters.OOMKills, Redact: redact}
 			if killing {
 				facts.Cause, _ = causeOf(runCtx)
 			}
@@ -208,21 +220,25 @@ func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason)
 			if k := tail.Kept(); k.Total > 0 {
 				facts.Stderr = string(k.Head) + string(k.Tail)
 			}
+			if facts.Stderr != "" && facts.Cause == "" {
+				slog.Info("gvisor: the end of runsc's output", "session", s.spec.ID.String(), "output", facts.Stderr)
+			}
 			v := classify(facts)
 			res.Status, res.ExitCode, res.Signal, res.KillReason, res.Error = v.Status, v.ExitCode, v.Signal, v.Reason, v.Error
 		}
 		if runtimeP != nil {
 			res.Enforcement.Runtime = runtimeP()
 		}
+		var leftMount mountedRoot
 		switch {
 		case mounted != nil && leafBusy:
 			// Something may still use the overlay: it is not unmounted from
-			// under it. Stop tries again.
-			s.leftMount = mounted
+			// under it. The next command or Stop tries again.
+			leftMount = mounted
 		case mounted != nil:
 			if err := mounted.Unmount(cctx); err != nil {
 				note("unmount the root filesystem", err)
-				s.leftMount = mounted
+				leftMount = mounted
 			}
 		}
 		if bundle != "" {
@@ -230,14 +246,17 @@ func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason)
 				note("remove the bundle", err)
 			}
 		}
+		var leftLeaf cgLeaf
 		if leaf != nil {
 			if leafBusy {
-				s.leftLeaf = leaf
+				leftLeaf = leaf
 			} else if err := leaf.Remove(cctx); err != nil {
 				note("remove the command's group", err)
-				s.leftLeaf = leaf
+				leftLeaf = leaf
 			}
 		}
+		s.leave(leftLeaf, leftMount)
+		res.Error = redact(res.Error)
 		s.storageUsed(&res)
 		res.CleanupErr = errors.Join(cleanup...)
 	}()
@@ -248,8 +267,16 @@ func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason)
 	if err := s.floor.Check(); err != nil {
 		return setupFailed("%v", err)
 	}
+	// What an earlier command could not release is released first, and the
+	// command is not started on top of it: its group would be forgotten, and
+	// the layers do not mount a second time.
+	rctx, rcancel := s.b.releaseContext(ctx)
+	err := s.clearLeft(rctx)
+	rcancel()
+	if err != nil {
+		return setupFailed("an earlier command could not be taken down, and this one is not started on top of it: %v", err)
+	}
 	seq := s.nextSeq()
-	var err error
 	if leaf, err = s.group.NewLeaf("c" + strconv.Itoa(seq)); err != nil {
 		return setupFailed("make the command's cgroup: %v", err)
 	}
@@ -261,7 +288,7 @@ func (s *session) run(ctx, runCtx context.Context, kill func(sandbox.KillReason)
 	if err != nil {
 		return setupFailed("read back the limits: %v", err)
 	}
-	if err := verifyApplied(s.spec.Limits, applied, int64(os.Getpagesize())); err != nil {
+	if err := verifyApplied(s.hostLimits, applied, int64(os.Getpagesize())); err != nil {
 		return setupFailed("%v", err)
 	}
 	if mounted, err = s.tree.Mount(runCtx); err != nil {

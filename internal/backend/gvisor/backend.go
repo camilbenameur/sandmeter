@@ -23,11 +23,24 @@ import (
 
 // Reasons the backend gives for what it does not offer.
 const (
-	reasonPIDs       = "the host limit counts the runtime's threads, not the sandbox's tasks"
+	reasonPIDs       = "the host limit counts the runtime's threads, not the sandbox's tasks; the session group carries a host guard (pids.max " + hostTaskGuardText + ") that protects the host's task table and is not the policy's limit"
 	reasonProxy      = "not offered on gVisor in this version"
 	reasonUserns     = "gVisor emulates user namespaces in its own kernel and this backend does not refuse them: only a syscall profile that filters the calls that create one would, and the profile off does not"
 	reasonNoProject  = "gVisor preview on this host: no project"
 	problemRuntimeID = "gvisor.runtime"
+)
+
+// hostTaskGuard is the pids.max of the session group. It is a guard for the
+// host and not a limit of the policy: under systrap every task of the sandbox
+// is a thread of the Sentry on the host, so a workload that is not held by a
+// memory limit could otherwise create tasks until the host's task table is
+// full, which stops every other session and service. The number is far above
+// what a command that is not an attack creates, so the policy's limit on
+// tasks stays refused for this backend (see reasonPIDs) and nothing reports
+// this value as the sandbox's limit.
+const (
+	hostTaskGuard     = 32768
+	hostTaskGuardText = "32768"
 )
 
 // backend is the gVisor backend.
@@ -245,7 +258,7 @@ func (b *backend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox
 
 	s := &session{b: b, spec: spec, mapping: m, seccomp: raw}
 	undo := func(cause error) (sandbox.Sandbox, error) {
-		stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+		stop, cancel := b.releaseContext(ctx)
 		defer cancel()
 		if err := s.release(stop); err != nil {
 			cause = errors.Join(cause, err)
@@ -257,10 +270,12 @@ func (b *backend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox
 	if err != nil {
 		return nil, fmt.Errorf("gvisor: the cgroup parent %s: %w", b.cfg.CgroupParent, err)
 	}
-	// The session group carries no task limit: the host counts the runtime's
-	// threads (see reasonPIDs), so Spec.Limits.PIDs is NoLimit here, and the
-	// reserve is 0. pids.max is "max".
-	if s.group, err = parent.NewSession(spec.ID, spec.Limits, 0); err != nil {
+	// The session group carries no task limit of the policy: the host counts
+	// the runtime's threads (see reasonPIDs), so Spec.Limits.PIDs is NoLimit
+	// here. What the group gets is the host guard, with a reserve of 0.
+	s.hostLimits = spec.Limits
+	s.hostLimits.PIDs = sandbox.AtMost(hostTaskGuard)
+	if s.group, err = parent.NewSession(spec.ID, s.hostLimits, 0); err != nil {
 		return nil, fmt.Errorf("gvisor: %w", err)
 	}
 	var upper layers.Upper = layers.Disk{}

@@ -4,6 +4,7 @@ package gvisor
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,7 +41,7 @@ func TestClassifyTable(t *testing.T) {
 		"status 128, a clean log and no witness": {endFacts{Wait: waitOutcome{Exit: 128}}, verdict{Status: sandbox.StatusSetupFailed}, "status 128"},
 		"status 2 and no witness":                {endFacts{Wait: waitOutcome{Exit: 2}}, verdict{Status: sandbox.StatusSetupFailed}, "status 2"},
 		"status 0 and no witness":                {endFacts{Wait: waitOutcome{}}, verdict{Status: sandbox.StatusSetupFailed}, "did not report"},
-		"no witness, with the output":            {endFacts{Wait: waitOutcome{Exit: 128}, Stderr: "unknown flag: --overlay2"}, verdict{Status: sandbox.StatusSetupFailed}, `"unknown flag: --overlay2"`},
+		"no witness, with the output":            {endFacts{Wait: waitOutcome{Exit: 128}, Stderr: "unknown flag: --overlay2"}, verdict{Status: sandbox.StatusSetupFailed}, "did not report"},
 		"a wait that failed":                     {endFacts{Wait: waitOutcome{Err: errors.New("wait: no child")}}, verdict{Status: sandbox.StatusSetupFailed}, "no child"},
 		"a runsc killed":                         {endFacts{Wait: waitOutcome{Signaled: true, Signal: int(syscall.SIGSEGV)}}, verdict{Status: sandbox.StatusKilled, Reason: sandbox.KillSupervisorLost, Signal: int(syscall.SIGSEGV)}, ""},
 	} {
@@ -48,6 +49,9 @@ func TestClassifyTable(t *testing.T) {
 		errText := got.Error
 		if tc.in != "" && !strings.Contains(errText, tc.in) {
 			t.Errorf("%s: error %q lacks %q", name, errText, tc.in)
+		}
+		if tc.facts.Stderr != "" && strings.Contains(errText, tc.facts.Stderr) {
+			t.Errorf("%s: error %q holds the shared output, which the workload can steer", name, errText)
 		}
 		got.Error = ""
 		if got != tc.want {
@@ -127,6 +131,18 @@ func TestVerifyApplied(t *testing.T) {
 	none := sandbox.Limits{CPUMillis: sandbox.NoLimit(), MemoryBytes: sandbox.NoLimit(), PIDs: sandbox.NoLimit()}
 	if err := verifyApplied(none, cgroup.Applied{CPUMax: "max 100000", MemoryMax: "max", SwapUnavailable: true, PIDsMax: "max"}, 4096); err != nil {
 		t.Fatalf("no limits and no swap file: %v", err)
+	}
+	// A host guard on the task count is what the session group holds, and
+	// that is what is checked.
+	guarded := limits
+	guarded.PIDs = sandbox.AtMost(hostTaskGuard)
+	withGuard := good
+	withGuard.PIDsMax = fmt.Sprint(hostTaskGuard)
+	if err := verifyApplied(guarded, withGuard, 4096); err != nil {
+		t.Errorf("the host guard: %v", err)
+	}
+	if err := verifyApplied(guarded, good, 4096); err == nil {
+		t.Error("no task limit where the guard was asked: accepted")
 	}
 	for name, change := range map[string]func(*cgroup.Applied){
 		"no memory limit":       func(a *cgroup.Applied) { a.MemoryMax = "max" },

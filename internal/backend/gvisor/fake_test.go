@@ -126,24 +126,39 @@ func (f trustedFS) EvalSymlinks(path string) (string, error) {
 
 // fakeLeaf is a group that holds no process.
 type fakeLeaf struct {
-	mu       sync.Mutex
-	kills    int
-	removed  int
-	killErr  error
-	counters sandbox.Counters
-	procs    []int
+	mu      sync.Mutex
+	kills   int
+	removed int
+	killErr error
+	// removeErrs are the answers of the first calls of Remove, in order: a
+	// call after the list is used up succeeds.
+	removeErrs []error
+	removeTry  int
+	// ctxErr is the state of the context of the last Kill and Remove: a
+	// release that was given a context that had ended shows here.
+	killCtxErr, removeCtxErr error
+	counters                 sandbox.Counters
+	procs                    []int
 }
 
 func (l *fakeLeaf) Open() (*os.File, error) { return nil, nil }
-func (l *fakeLeaf) Kill(context.Context) error {
+func (l *fakeLeaf) Kill(ctx context.Context) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.kills++
+	l.killCtxErr = ctx.Err()
 	return l.killErr
 }
-func (l *fakeLeaf) Remove(context.Context) error {
+func (l *fakeLeaf) Remove(ctx context.Context) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.removeTry++
+	l.removeCtxErr = ctx.Err()
+	if l.removeTry <= len(l.removeErrs) {
+		if err := l.removeErrs[l.removeTry-1]; err != nil {
+			return err
+		}
+	}
 	l.removed++
 	return nil
 }
@@ -196,6 +211,9 @@ func (g *fakeGroup) ReadBack() (cgroup.Applied, error) {
 	if _, limited := g.limits.CPUMillis.Get(); limited {
 		a.CPUMax = "100000 100000"
 	}
+	if v, limited := g.limits.PIDs.Get(); limited {
+		a.PIDsMax = fmt.Sprint(v)
+	}
 	return a, nil
 }
 
@@ -220,12 +238,15 @@ type fakeMounted struct {
 	root       string
 	unmounts   int
 	unmountErr error
+	// ctxErr is the state of the context of the last Unmount.
+	ctxErr error
 }
 
 func (m *fakeMounted) Root() string    { return m.root }
 func (m *fakeMounted) Options() string { return "rw,nosuid,nodev" }
-func (m *fakeMounted) Unmount(context.Context) error {
+func (m *fakeMounted) Unmount(ctx context.Context) error {
 	m.unmounts++
+	m.ctxErr = ctx.Err()
 	return m.unmountErr
 }
 

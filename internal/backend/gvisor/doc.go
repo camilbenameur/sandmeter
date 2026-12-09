@@ -30,7 +30,16 @@
 // memory limit bounds the Sentry's own use too (its minimum is 128 MiB for
 // that reason). The task limit is not offered: the host counts the runtime's
 // threads, which are not the sandbox's tasks, so a policy with limits.pids is
-// refused before anything runs, and the session group carries no task limit.
+// refused before anything runs. The session group does carry a host guard in
+// pids.max (32768): under the systrap platform every task of the sandbox is a
+// thread of the Sentry on the host, so a workload that no memory limit holds
+// (limits.memory may be unlimited) could otherwise create tasks until the
+// host's task table is full and every other session and service stops. The
+// guard is far above what a command that is not an attack creates, is not the
+// policy's limit, and is not offered as one. A workload can still use up that
+// many host threads, and the memory they take is the Sentry's, which only a
+// memory limit bounds: an unlimited memory ceiling leaves the host exposed to
+// that, and the operator who grants it accepts it.
 // Network flows are not recorded: there is no network to record.
 //
 // The refusal of nested user namespaces, which every session needs on the
@@ -59,8 +68,12 @@
 // wait sequence is not used: "runsc wait" asks the sandbox process, over its
 // control socket, for the status of a container, and a separate process that
 // arrives after a short command has already finished finds no sandbox to ask.
-// "runsc run" is the invocation that waits for the sandbox directly, and the
-// one that has been run on the supported kernels with the configuration below.
+// "runsc run" is the invocation that waits for the sandbox directly. The
+// configuration below (the OCI seccomp object, the error and debug logs, a
+// configuration file that only root reads) is built from runsc's source and
+// not yet run: the runs that recorded what the kernels do used runsc without
+// those flags. The first run of the root tests on a host is what shows
+// whether runsc accepts them.
 //
 // The status that "runsc run" ends with is the command's exit status, and
 // runsc's own failures end with 128 as well (and a panic with 2), values a
@@ -74,13 +87,16 @@
 // anything; the proof is the line "Exiting with status" that runsc writes to
 // its debug log (--debug-log, for the one process whose end is read) on the
 // one path that ends with the sandbox's status. A status without that line,
-// 128 and 2 and 0 included, is a set-up failure that carries the end of
-// runsc's output.
+// 128 and 2 and 0 included, is a set-up failure. runsc writes the line at its
+// default log level (info; read from its source), so the package sets none.
 //
-// That output is the command's standard error as well, so a set-up failure
-// that has no error line of runsc's may carry something the workload wrote,
-// and runsc's messages name host paths of the state directory. They are
-// bounded and are never more than a record's text allows.
+// That output is the command's standard error as well, so it may hold what
+// the workload wrote (a workload that ends the Sentry before it writes its
+// line steers it): it goes to the service's log and never into a result.
+// runsc's own messages name host paths, and the result has the session's
+// directories (the root, the session directory, the state directory) replaced
+// by "<root>", "<session>" and "<state>". The text is bounded and is never
+// more than a record's text allows.
 //
 // Whether a command can be started at all is decided before runsc runs: the
 // program is looked up in the mounted root with openat2(RESOLVE_IN_ROOT), by
@@ -140,5 +156,8 @@
 // the vulnerabilities of the Sentry and the gofer that this backend knows of,
 // and that honours the error number of the OCI seccomp object, without which
 // every refused call would answer EPERM and a program could not tell an absent
-// call from a forbidden one.
+// call from a forbidden one. The source of the upstream tags shows that the
+// release of 5 October 2026 answers EPERM to every refused call and the
+// release of 12 October 2026 honours the number. The minimum is the second;
+// the project has run only the release of 19 October 2026.
 package gvisor

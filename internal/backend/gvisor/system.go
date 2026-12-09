@@ -93,6 +93,22 @@ type system struct {
 	// killInterval is the pause of the kill loop, and floorInterval the
 	// pause between two readings of the free space.
 	killInterval, floorInterval time.Duration
+	// releaseWindow is how long the release of one command, or of the
+	// session, may take once it has begun. Zero means releaseTimeout.
+	releaseWindow time.Duration
+}
+
+// releaseContext returns a context for a release that starts now: it
+// outlives the caller's cancellation (the release must run when the caller
+// gave up) and ends after the release window. It is made when the release
+// starts, never earlier: a command that ran longer than the window must
+// still be taken down with the whole window.
+func (b *backend) releaseContext(parent context.Context) (context.Context, context.CancelFunc) {
+	d := b.sys.releaseWindow
+	if d <= 0 {
+		d = releaseTimeout
+	}
+	return context.WithTimeout(context.WithoutCancel(parent), d)
 }
 
 // hostSystem returns the system of a real host.
