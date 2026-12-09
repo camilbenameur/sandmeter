@@ -77,7 +77,7 @@ func TestSupersedeFindsRealWhiteoutsAndOpaqueMarks(t *testing.T) {
 		t.Skipf("this filesystem keeps no trusted attribute: %v", err)
 	}
 
-	res, err := Supersede(context.Background(), []Layer{{Name: "upper", Dir: upper}}, []string{"deleted.txt", "wh/a/b.txt", "opq/sub/file.txt"})
+	res, err := Supersede(context.Background(), []Layer{{Name: "upper", Dir: upper}}, files("deleted.txt", "wh/a/b.txt", "opq/sub/file.txt"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -76,16 +76,42 @@ type supersedeHooks struct {
 	hashLimit int64
 }
 
-// Supersede lets the host win. paths are the project paths the host changed
-// (Applied.Changed and Applied.Deleted); for each of them and in each layer,
-// whatever the sandbox wrote at that path is removed: a file, a symbolic link,
-// a whiteout (the sandbox deleted what the host now has), or a directory with
-// everything below it. A directory counts as one item, of type "dir".
+// Change is a path the host changed, as ApplyDelta reports it.
+type Change struct {
+	// Path is the project path, clean, relative and slash separated.
+	Path string
+	// Type is what the host has at Path now: changeset.TypeFile,
+	// changeset.TypeDir or changeset.TypeSymlink.
+	Type string
+	// Mode is the permission bits of the host's entry. Only a directory's
+	// is used.
+	Mode uint32
+}
+
+// Supersede lets the host win. changed are the paths the host wrote or
+// replaced and deleted the paths it removed (Applied.Changes and
+// Applied.Deleted); for each of them and in each layer, whatever the sandbox
+// holds at that path is dealt with:
 //
-// What would still hide the host's version is removed too: on an ancestor of
-// the path, a whiteout or a non-directory is removed, and an opaque mark is
-// cleared (the directory and what it holds stay). A hiding "workspace" itself
-// is reported at the path ".".
+//   - at a path the host now has as a file or a symbolic link, or at a path
+//     the host removed, whatever the sandbox wrote there is removed: a file, a
+//     symbolic link, a whiteout, or a directory with everything below it. A
+//     directory counts as one item, of type "dir";
+//   - at a path the host now has as a directory, a directory of the sandbox is
+//     kept, with what it holds: the sandbox's files below it are not the
+//     host's to drop, and each of the host's own entries below it is a path
+//     of its own. Its opaque mark is cleared, so that the host's entries show
+//     through, and its mode is set to the host's, because a directory the
+//     sandbox only copied up carries the mode it had then. Anything else of
+//     the sandbox at that path (a file, a whiteout) is removed.
+//
+// What would still hide the host's version of a changed path is removed
+// too: on an ancestor of the path, a whiteout or a non-directory is removed,
+// and an opaque mark is cleared (the directory and what it holds stay). A
+// hiding "workspace" itself is reported at the path ".". A path the host
+// removed has no version to hide, so nothing above it is touched: the
+// sandbox's deletion of a directory stays when the host deletes one file in
+// it.
 //
 // The engine guarantees that no overlay of the session is mounted and that no
 // sandbox process is alive, and that it passes every layer (the upper and
@@ -97,11 +123,11 @@ type supersedeHooks struct {
 // attribute" and a mark would go unseen.
 //
 // On an error the result holds what was dropped before it.
-func Supersede(ctx context.Context, layers []Layer, paths []string) (*SupersedeResult, error) {
-	return supersede(ctx, layers, paths, supersedeHooks{})
+func Supersede(ctx context.Context, layers []Layer, changed []Change, deleted []string) (*SupersedeResult, error) {
+	return supersede(ctx, layers, changed, deleted, supersedeHooks{})
 }
 
-func supersede(ctx context.Context, layers []Layer, paths []string, hk supersedeHooks) (*SupersedeResult, error) {
+func supersede(ctx context.Context, layers []Layer, changed []Change, deleted []string, hk supersedeHooks) (*SupersedeResult, error) {
 	if hk.attrs == nil {
 		hk.attrs = kernelAttrs{}
 	}
@@ -121,21 +147,35 @@ func supersede(ctx context.Context, layers []Layer, paths []string, hk supersede
 		}
 		seen[l.Name] = true
 	}
-	sorted := make([]string, 0, len(paths))
-	for _, p := range paths {
+	sortedChanged := make([]Change, 0, len(changed))
+	for _, c := range changed {
+		if err := changeset.CheckPath(c.Path); err != nil {
+			return nil, fmt.Errorf("supersede: the path %s: %w", quoted(c.Path), err)
+		}
+		switch c.Type {
+		case changeset.TypeFile, changeset.TypeDir, changeset.TypeSymlink:
+		default:
+			return nil, fmt.Errorf("supersede: the path %s has the type %s, which a project does not hold", quoted(c.Path), quoted(c.Type))
+		}
+		sortedChanged = append(sortedChanged, c)
+	}
+	sort.SliceStable(sortedChanged, func(i, j int) bool { return sortedChanged[i].Path < sortedChanged[j].Path })
+	sortedChanged = compactChanges(sortedChanged)
+	sortedDeleted := make([]string, 0, len(deleted))
+	for _, p := range deleted {
 		if err := changeset.CheckPath(p); err != nil {
 			return nil, fmt.Errorf("supersede: the path %s: %w", quoted(p), err)
 		}
-		sorted = append(sorted, p)
+		sortedDeleted = append(sortedDeleted, p)
 	}
-	sort.Strings(sorted)
-	sorted = compact(sorted)
+	sort.Strings(sortedDeleted)
+	sortedDeleted = compact(sortedDeleted)
 
 	s := &superseder{ctx: ctx, hk: hk, res: &SupersedeResult{Items: []receipt.SupersededV2{}}}
 	var err error
-	if len(sorted) > 0 {
+	if len(sortedChanged) > 0 || len(sortedDeleted) > 0 {
 		for _, l := range layers {
-			if err = s.layer(l, sorted); err != nil {
+			if err = s.layer(l, sortedChanged, sortedDeleted); err != nil {
 				err = fmt.Errorf("supersede: layer %s: %w", quoted(l.Name), err)
 				break
 			}
@@ -143,6 +183,17 @@ func supersede(ctx context.Context, layers []Layer, paths []string, hk supersede
 	}
 	s.finish()
 	return s.res, err
+}
+
+// compactChanges drops a path listed twice, keeping the first.
+func compactChanges(sorted []Change) []Change {
+	out := sorted[:0]
+	for i, c := range sorted {
+		if i == 0 || sorted[i-1].Path != c.Path {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func compact(sorted []string) []string {
@@ -188,7 +239,7 @@ func (s *superseder) add(path, typ, sum string) {
 	}
 }
 
-func (s *superseder) layer(l Layer, paths []string) error {
+func (s *superseder) layer(l Layer, changed []Change, deleted []string) error {
 	s.name = l.Name
 	lf, err := os.Open(l.Dir)
 	if err != nil {
@@ -215,29 +266,38 @@ func (s *superseder) layer(l Layer, paths []string) error {
 	if err := s.clearOpaque(ws, "."); err != nil {
 		return err
 	}
-	for _, p := range paths {
+	for _, c := range changed {
 		if err := s.ctx.Err(); err != nil {
 			return err
 		}
-		if err := s.one(ws, p); err != nil {
+		if err := s.one(ws, c); err != nil {
+			return fmt.Errorf("%s: %w", quoted(c.Path), err)
+		}
+	}
+	for _, p := range deleted {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.oneDeleted(ws, p); err != nil {
 			return fmt.Errorf("%s: %w", quoted(p), err)
 		}
 	}
 	return nil
 }
 
-// one drops what a layer holds at rel, below the open project directory ws.
-func (s *superseder) one(ws *os.File, rel string) error {
-	comps := strings.Split(rel, "/")
+// one drops what a layer holds at the changed path c.Path, below the open
+// project directory ws, and what hides the host's version above it.
+func (s *superseder) one(ws *os.File, c Change) error {
+	comps := strings.Split(c.Path, "/")
 	dir := ws
 	defer func() {
 		if dir != ws {
 			dir.Close()
 		}
 	}()
-	for i, c := range comps {
+	for i, name := range comps {
 		var st unix.Stat_t
-		err := unix.Fstatat(int(dir.Fd()), c, &st, unix.AT_SYMLINK_NOFOLLOW)
+		err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW)
 		if errors.Is(err, unix.ENOENT) {
 			return nil
 		}
@@ -247,22 +307,100 @@ func (s *superseder) one(ws *os.File, rel string) error {
 		prefix := strings.Join(comps[:i+1], "/")
 		last := i == len(comps)-1
 		isDir := st.Mode&unix.S_IFMT == unix.S_IFDIR
+		if last && isDir && c.Type == changeset.TypeDir {
+			// The host has a directory here and so has the sandbox: both
+			// stay, and the host's entries below it are paths of their own.
+			return s.keepDir(dir, name, prefix, c.Mode)
+		}
 		if last || !isDir {
 			// The path itself, or something that is not a directory where a
 			// directory has to be: either way it goes, and nothing is below.
-			return s.dropHere(dir, c, prefix, &st)
+			return s.dropHere(dir, name, prefix, &st)
 		}
-		fd, err := unix.Openat(int(dir.Fd()), c, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		child, err := openDirAt(dir, name)
 		if err != nil {
 			return err
 		}
-		child := os.NewFile(uintptr(fd), c)
 		if dir != ws {
 			dir.Close()
 		}
 		dir = child
 		if err := s.clearOpaque(dir, prefix); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// oneDeleted drops what a layer holds at the path rel, which the host
+// removed. The host has no version of it, so nothing above it can hide
+// anything: the walk to it touches no ancestor, and ends at the first one
+// that is not a directory, because nothing the sandbox holds is below it.
+func (s *superseder) oneDeleted(ws *os.File, rel string) error {
+	comps := strings.Split(rel, "/")
+	dir := ws
+	defer func() {
+		if dir != ws {
+			dir.Close()
+		}
+	}()
+	for i, name := range comps {
+		var st unix.Stat_t
+		err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if i == len(comps)-1 {
+			return s.dropHere(dir, name, rel, &st)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			return nil
+		}
+		child, err := openDirAt(dir, name)
+		if err != nil {
+			return err
+		}
+		if dir != ws {
+			dir.Close()
+		}
+		dir = child
+	}
+	return nil
+}
+
+// openDirAt opens the directory name of d without following a link.
+func openDirAt(d *os.File, name string) (*os.File, error) {
+	fd, err := unix.Openat(int(d.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+// keepDir keeps the sandbox's directory name of d, where the host has a
+// directory too: it clears its opaque mark and gives it the host's mode.
+// The mode is not an item of the account: a directory the sandbox only copied
+// up holds the mode it had at the time, which is out of date, and not
+// something the sandbox wrote.
+func (s *superseder) keepDir(d *os.File, name, path string, mode uint32) error {
+	child, err := openDirAt(d, name)
+	if err != nil {
+		return err
+	}
+	defer child.Close()
+	if err := s.clearOpaque(child, path); err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(child.Fd()), &st); err != nil {
+		return err
+	}
+	if want := mode & 0o777; st.Mode&0o7777 != want {
+		if err := unix.Fchmod(int(child.Fd()), want); err != nil {
+			return fmt.Errorf("give the directory the host's mode: %w", err)
 		}
 	}
 	return nil

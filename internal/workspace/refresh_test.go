@@ -208,8 +208,11 @@ func TestRefreshSendsTheMinimalDelta(t *testing.T) {
 		if keys(d.entries) != "bin" || d.entries["bin"].Typeflag != tar.TypeDir {
 			t.Fatalf("delta: %s", keys(d.entries))
 		}
-		if len(ap.Changed) != 0 {
-			t.Errorf("a directory that stayed a directory is listed as changed: %v", ap.Changed)
+		// It is listed, with its type and its mode, so that the sandbox's
+		// copy of it is given the host's mode; Supersede keeps what the
+		// sandbox wrote in it.
+		if len(ap.Changes) != 1 || ap.Changes[0] != (Change{Path: "bin", Type: changeset.TypeDir, Mode: 0o750}) || strings.Join(ap.Changed, " ") != "bin" {
+			t.Errorf("changes %+v, changed %v", ap.Changes, ap.Changed)
 		}
 	})
 	t.Run("symlink retarget", func(t *testing.T) {

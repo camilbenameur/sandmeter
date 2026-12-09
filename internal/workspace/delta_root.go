@@ -30,16 +30,21 @@ type Applied struct {
 	ManifestSHA256 string
 	// Entries and Bytes are the totals of the manifest.
 	Entries, Bytes int64
-	// Changed lists, ascending, the paths the delta wrote: files whose
-	// content or mode changed, links, paths that changed type, and new
-	// directories. A directory that stayed a directory and changed its mode
-	// is not listed: what the sandbox wrote inside it is not the host's to
-	// drop. Deleted lists the paths the delta removed, ascending; a removed
-	// directory stands for everything below it.
+	// Changes lists, ascending, the paths the delta wrote, with what the
+	// host has at each now: files whose content or mode changed, links,
+	// paths that changed type, new directories, and directories that stayed
+	// directories and changed their mode. Changed is the same paths without
+	// the types. Deleted lists the paths the delta removed, ascending; a
+	// removed directory stands for everything below it.
 	//
-	// Both lists are what Supersede takes: they are the paths on which the
-	// host's version has to win over what the sandbox wrote.
-	Changed, Deleted []string
+	// Changes and Deleted are what Supersede takes: they are the paths on
+	// which the host's version has to win over what the sandbox wrote. A
+	// directory that stayed a directory is in Changes so that its mode is
+	// given to the sandbox's copy of it, and Supersede keeps what the sandbox
+	// wrote inside it.
+	Changes []Change
+	Changed []string
+	Deleted []string
 }
 
 // ApplyDelta brings the layer layerDir/workspace, which holds the project
@@ -142,10 +147,14 @@ func ApplyDelta(ctx context.Context, r io.Reader, layerDir string, manifest chan
 	if deleted == nil {
 		deleted = []string{}
 	}
-	if changed == nil {
-		changed = []string{}
+	paths := make([]string, len(changed))
+	for i, c := range changed {
+		paths[i] = c.Path
 	}
-	return &Applied{Manifest: merged, ManifestSHA256: hash, Entries: n, Bytes: b, Changed: changed, Deleted: deleted}, nil
+	if changed == nil {
+		changed = []Change{}
+	}
+	return &Applied{Manifest: merged, ManifestSHA256: hash, Entries: n, Bytes: b, Changes: changed, Changed: paths, Deleted: deleted}, nil
 }
 
 // removeAt removes the path rel of the open directory ws, with everything
@@ -165,15 +174,15 @@ func removeAt(ctx context.Context, ws *os.File, rel string) error {
 }
 
 // mergeManifest returns the manifest that results from removing the deleted
-// paths from old and writing the reported entries, and the paths of the
-// entries that changed what the layer held.
+// paths from old and writing the reported entries, and the entries that
+// changed what the layer held.
 //
 // reports are in ascending order of paths, each once, and every directory
 // above one of them is a directory of the new project (the collector refuses
 // anything else). A report of something that is not a directory at the path
 // of a directory takes its whole subtree with it, as the extractor removed
 // it.
-func mergeManifest(old changeset.Import, deleted []string, reports []changeset.ImportEntry) (changeset.Import, []string) {
+func mergeManifest(old changeset.Import, deleted []string, reports []changeset.ImportEntry) (changeset.Import, []Change) {
 	es := old.Entries
 	gone := make([]bool, len(es))
 	index := func(p string) int {
@@ -198,7 +207,7 @@ func mergeManifest(old changeset.Import, deleted []string, reports []changeset.I
 		}
 		subtree(d)
 	}
-	var changed []string
+	var changed []Change
 	for _, e := range reports {
 		i := index(e.Path)
 		existed := i >= 0 && !gone[i]
@@ -208,11 +217,11 @@ func mergeManifest(old changeset.Import, deleted []string, reports []changeset.I
 			}
 			gone[i] = true
 		}
-		switch {
-		case existed && es[i] == e:
-		case existed && es[i].Type == changeset.TypeDir && e.Type == changeset.TypeDir:
-		default:
-			changed = append(changed, e.Path)
+		// An entry that is what the layer held is no change. A directory
+		// that stayed one and changed its mode is: the sandbox's copy of
+		// it carries the old mode.
+		if !(existed && es[i] == e) {
+			changed = append(changed, Change{Path: e.Path, Type: e.Type, Mode: e.Mode})
 		}
 	}
 	out := make([]changeset.ImportEntry, 0, len(es)+len(reports))
