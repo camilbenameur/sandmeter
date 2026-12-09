@@ -111,7 +111,7 @@ func ApplyDelta(ctx context.Context, r io.Reader, layerDir string, manifest chan
 			return fail(fmt.Errorf("apply the delta: remove %s: %w", quoted(p), err))
 		}
 	}
-	col := &collector{id: opt.IDBase, hook: opt.onEntry}
+	col := opt.newCollector()
 	// The archive holds at most one entry per entry of the new manifest, and
 	// at most its bytes: the header is held to the budget above, and what
 	// the archive holds is held to the header.

@@ -81,6 +81,9 @@ type Options struct {
 	// stageLimit is the largest file read into memory, and the smallest
 	// that is streamed. Zero means defaultStageLimit. For tests.
 	stageLimit int64
+	// maxManifest is the largest encoded manifest. Zero means
+	// changeset.MaxManifestBytes. For tests.
+	maxManifest int64
 	// afterOpen is called after a regular file was opened and measured, and
 	// before its content is read, with the attempt number. For tests.
 	afterOpen func(rel string, attempt int)
@@ -93,13 +96,14 @@ type Options struct {
 const defaultStageLimit = 4 << 20
 
 type limits struct {
-	entries int
-	bytes   int64
-	stage   int64
+	entries  int
+	bytes    int64
+	stage    int64
+	manifest int64
 }
 
 func (o Options) limits() limits {
-	l := limits{entries: o.MaxEntries, bytes: o.MaxBytes, stage: o.stageLimit}
+	l := limits{entries: o.MaxEntries, bytes: o.MaxBytes, stage: o.stageLimit, manifest: o.maxManifest}
 	if l.entries <= 0 || l.entries > DefaultMaxEntries {
 		l.entries = DefaultMaxEntries
 	}
@@ -108,6 +112,9 @@ func (o Options) limits() limits {
 	}
 	if l.stage <= 0 {
 		l.stage = defaultStageLimit
+	}
+	if l.manifest <= 0 || l.manifest > changeset.MaxManifestBytes {
+		l.manifest = changeset.MaxManifestBytes
 	}
 	return l
 }
@@ -271,6 +278,9 @@ type scanner struct {
 	nodes   []node
 	count   int
 	visited int
+	// encoded is the size the manifest of the entries counted so far will
+	// have once it is encoded.
+	encoded int64
 }
 
 // readBatch is how many names of a directory are read at a time.
@@ -286,7 +296,7 @@ const readBatch = 1024
 // each entry is read with fstatat on the directory descriptor and
 // AT_SYMLINK_NOFOLLOW. At most one directory is open at a time.
 func scan(ctx context.Context, root *os.File, lim limits, m *matcher) ([]node, Stats, error) {
-	s := &scanner{ctx: ctx, root: root, lim: lim, m: m}
+	s := &scanner{ctx: ctx, root: root, lim: lim, m: m, encoded: manifestOverhead}
 	stack := []node{{kind: kindDir}}
 	for len(stack) > 0 {
 		d := stack[len(stack)-1]
@@ -319,6 +329,7 @@ func (s *scanner) list(d node) ([]node, error) {
 		// A directory that cannot be entered is left out whole: a manifest
 		// has no entry that stands for something missing.
 		s.count--
+		s.encoded -= d.encodedSize()
 		s.skipPath(d.rel, err)
 		return nil, nil
 	}
@@ -441,13 +452,13 @@ func (s *scanner) entry(f *os.File, fd int, dir, name string) (*node, error) {
 	switch kind {
 	case unix.S_IFDIR:
 		n.kind, n.size = kindDir, 0
-		if err := s.charge(rel); err != nil {
+		if err := s.charge(&n); err != nil {
 			return nil, err
 		}
 		return &n, nil
 	case unix.S_IFREG:
 		n.kind = kindFile
-		if err := s.charge(rel); err != nil {
+		if err := s.charge(&n); err != nil {
 			return nil, err
 		}
 		if err := s.chargeBytes(n.size, rel); err != nil {
@@ -470,7 +481,7 @@ func (s *scanner) entry(f *os.File, fd int, dir, name string) (*node, error) {
 			return nil, nil
 		}
 		n.kind, n.target, n.size, n.mode = kindSymlink, target, 0, 0o777
-		if err := s.charge(rel); err != nil {
+		if err := s.charge(&n); err != nil {
 			return nil, err
 		}
 		s.nodes = append(s.nodes, n)
@@ -484,10 +495,28 @@ func (s *scanner) entry(f *os.File, fd int, dir, name string) (*node, error) {
 	return nil, nil
 }
 
-// charge counts one entry against the limit.
-func (s *scanner) charge(rel string) error {
+// manifestOverhead is the number of bytes of the canonical manifest besides
+// its entries and the commas between them. The estimate of the size of a
+// manifest is then exact for a manifest of at least one entry.
+const manifestOverhead int64 = int64(len(`{"format":"`+changeset.ImportFormat+`","entries":[]}`)) - 1
+
+// manifestSlack is the room left under the limit, for the day the manifest
+// grows a field.
+const manifestSlack = 1024
+
+// charge counts one entry against the limits of the number of entries and of
+// the size of the encoded manifest. The size counted is the size the entry
+// will have in the canonical bytes the manifest is hashed over, which is
+// bounded by changeset.MaxManifestBytes however few entries there are: a
+// project of long names reaches that bound long before the entry limit, and
+// would otherwise be sent whole and refused at the end.
+func (s *scanner) charge(n *node) error {
 	if s.count >= s.lim.entries {
-		return &LimitError{What: "entries", Max: int64(s.lim.entries), Reached: int64(s.count) + 1, Path: rel}
+		return &LimitError{What: "entries", Max: int64(s.lim.entries), Reached: int64(s.count) + 1, Path: n.rel}
+	}
+	s.encoded += n.encodedSize()
+	if s.encoded+manifestSlack > s.lim.manifest {
+		return &LimitError{What: "bytes of manifest (the encoded list of the entries)", Max: s.lim.manifest, Reached: s.encoded + manifestSlack, Path: n.rel}
 	}
 	s.count++
 	return nil

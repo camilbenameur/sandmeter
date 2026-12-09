@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"time"
@@ -80,6 +81,19 @@ func (n *node) entry() changeset.ImportEntry {
 		e.Target = n.target
 	}
 	return e
+}
+
+// encodedSize returns the number of bytes the entry of n takes in the
+// canonical bytes of a manifest, comma included. The hash of a file is not
+// known yet when a walk asks, but it always takes 64 characters, so the size
+// is exact.
+func (n *node) encodedSize() int64 {
+	b, err := json.Marshal(n.entry())
+	if err != nil {
+		// A name that cannot be encoded is not in a manifest anyway.
+		return int64(len(n.rel) + len(n.target) + 256)
+	}
+	return int64(len(b)) + 1
 }
 
 // sameTuple reports whether two nodes have the same stat tuple.

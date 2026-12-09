@@ -3,6 +3,7 @@ package workspace
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -40,6 +41,9 @@ type ImportOptions struct {
 	// space.
 	Reserve func(bytes int64, inodes int) error
 
+	// maxManifest is the largest encoded manifest. Zero means
+	// changeset.MaxManifestBytes. For tests.
+	maxManifest int64
 	// onEntry sees every entry the extractor reports. For tests.
 	onEntry func(untar.Entry)
 	// noSync leaves out the syncfs at the end: a test on a throwaway tree
@@ -56,6 +60,14 @@ func (o ImportOptions) budget() (entries int, bytes int64) {
 		bytes = DefaultMaxBytes
 	}
 	return entries, bytes
+}
+
+func (o ImportOptions) newCollector() *collector {
+	limit := o.maxManifest
+	if limit <= 0 || limit > changeset.MaxManifestBytes {
+		limit = changeset.MaxManifestBytes
+	}
+	return &collector{id: o.IDBase, hook: o.onEntry, size: manifestOverhead, limit: limit - manifestSlack}
 }
 
 func (o ImportOptions) check() error {
@@ -135,7 +147,7 @@ func Import(ctx context.Context, r io.Reader, layerDir string, opt ImportOptions
 
 func importInto(ctx context.Context, r io.Reader, dst string, opt ImportOptions) (*Imported, error) {
 	entries, maxBytes := opt.budget()
-	col := &collector{id: opt.IDBase, hook: opt.onEntry}
+	col := opt.newCollector()
 	stats, err := untar.Extract(ctx, newVetted(r), dst, projectOptions(opt, false, entries, maxBytes, col))
 	if err != nil {
 		return nil, fmt.Errorf("import the project: %w", err)
@@ -191,6 +203,11 @@ type collector struct {
 	hook    func(untar.Entry)
 	entries []changeset.ImportEntry
 	last    string
+	// size is the size the manifest of the entries so far takes once
+	// encoded, and limit the largest it may take. The hash of a manifest is
+	// refused above changeset.MaxManifestBytes; a stream that would get
+	// there is stopped as it is read and not once it was written whole.
+	size, limit int64
 }
 
 func (c *collector) onEntry(e untar.Entry) error {
@@ -232,6 +249,14 @@ func (c *collector) onEntry(e untar.Entry) error {
 		ie.Target = e.Target
 	default:
 		return badStream("%s is neither a file, a directory nor a symbolic link", quoted(e.Path))
+	}
+	enc, err := json.Marshal(ie)
+	if err != nil {
+		return badStream("%s cannot be encoded in a manifest: %v", quoted(e.Path), err)
+	}
+	c.size += int64(len(enc)) + 1
+	if c.size > c.limit {
+		return fmt.Errorf("%w: the manifest of the project would take more than %d bytes once encoded (%d entries so far, at %s): leave out what the sandbox does not need", ErrLimit, c.limit+manifestSlack, len(c.entries), quoted(e.Path))
 	}
 	c.last = e.Path
 	c.entries = append(c.entries, ie)
