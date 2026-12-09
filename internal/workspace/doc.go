@@ -41,8 +41,13 @@
 // leaves the project, an entry below a link or a file, more entries or bytes
 // than the budget, a header chain that never describes an entry). The stream
 // is read through a reader that checks the context and stops at a bound, so
-// that a session abort frees a worker that a client keeps reading. Nothing that a
-// sandbox wrote is trusted either: every walk of a sandbox's tree is by
+// that a session abort frees a worker that a client keeps reading. A client
+// that stalls is another matter: a read that is already blocked ends with the
+// context only when the reader can set a read deadline, as a net.Conn can,
+// and the guard then sets one in the past; any other reader is the caller's to
+// close or to give a deadline. The errors of the root side do not carry the
+// paths of the layers they were given, so their text may be shown to the
+// client. Nothing that a sandbox wrote is trusted either: every walk of a sandbox's tree is by
 // directory descriptor, follows no link, and holds a bounded number of
 // descriptors, so that a tree 300 levels deep cannot exhaust the service.
 // Root never reads or writes the user's own tree: the client hands it bytes.

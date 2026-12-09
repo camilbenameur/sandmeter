@@ -149,7 +149,9 @@ type Change struct {
 // without the capability returns ErrNotPrivileged and touches nothing. A call
 // with deleted paths only reads no mark and needs no privilege of its own.
 //
-// On an error the result holds what was dropped before it.
+// On an error the result holds what was dropped before it. The errors do not
+// carry the paths of the layer directories, so that their text may be shown
+// to the client.
 func Supersede(ctx context.Context, layers []Layer, changed []Change, deleted []string) (*SupersedeResult, error) {
 	return supersede(ctx, layers, changed, deleted, supersedeHooks{})
 }
@@ -217,7 +219,7 @@ func supersede(ctx context.Context, layers []Layer, changed []Change, deleted []
 	if len(sortedChanged) > 0 || len(sortedDeleted) > 0 {
 		for _, l := range layers {
 			if err = s.layer(l, sortedChanged, sortedDeleted); err != nil {
-				err = fmt.Errorf("supersede: layer %s: %w", quoted(l.Name), err)
+				err = fmt.Errorf("supersede: layer %s: %w", quoted(l.Name), withoutPath(err, l.Dir))
 				break
 			}
 		}

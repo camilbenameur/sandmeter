@@ -77,9 +77,29 @@ type Applied struct {
 // happens when the entry is reached; what was written before it stays, and
 // the error then wraps ErrLayerInconsistent like any failure after a change.
 //
+// An entry that replaces a directory by a file or a link is removed by the
+// extractor, which holds one descriptor for each level of the directory it
+// removes (a project is at most 256 levels deep): the process needs that many
+// free descriptors, beyond the ones it uses, and an error from running out is
+// an error after a change.
+//
 // An error before the first change leaves the layer as it was. An error after
-// it wraps ErrLayerInconsistent.
+// it wraps ErrLayerInconsistent. The errors do not carry the path of
+// layerDir, so that their text may be shown to the client; errors.Is and
+// errors.As still see through them.
+//
+// r is read until the stream ends, and the context is checked before every
+// read. A read that is already blocked is woken by the end of the context
+// only when r has a SetReadDeadline method (a net.Conn does): ApplyDelta then
+// sets a deadline in the past on it. A reader without one, whose peer can
+// stall, must be given a deadline or be closed by the caller when the context
+// ends.
 func ApplyDelta(ctx context.Context, r io.Reader, layerDir string, manifest changeset.Import, opt ImportOptions) (*Applied, error) {
+	ap, err := applyDelta(ctx, r, layerDir, manifest, opt)
+	return ap, withoutPath(err, layerDir)
+}
+
+func applyDelta(ctx context.Context, r io.Reader, layerDir string, manifest changeset.Import, opt ImportOptions) (*Applied, error) {
 	if err := opt.check(); err != nil {
 		return nil, err
 	}
@@ -89,9 +109,14 @@ func ApplyDelta(ctx context.Context, r io.Reader, layerDir string, manifest chan
 	// Invariant: nothing reads the client's stream without the context
 	// being checked and without a bound on what a header chain may take.
 	g := newGuarded(ctx, r)
+	defer g.release()
 	g.allow(4 + MaxDeltaHeaderBytes)
 	h, err := ReadDeltaHeader(g)
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			// A header cut short by the abort is the abort, not a bad delta.
+			return nil, cerr
+		}
 		return nil, err
 	}
 	for _, p := range h.Deleted {

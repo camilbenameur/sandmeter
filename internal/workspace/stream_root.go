@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/camilbenameur/sandmeter/internal/changeset"
@@ -84,15 +85,40 @@ const headerAllowance = 4*changeset.MaxPathBytes + 4<<10
 // whatever the budget says, and a session abort would not free the worker.
 // The limit is set before each header chain and before the header of a delta
 // is read, and a body is bounded by the size its header announces.
+//
+// Checking the context before a read does not free a worker that is already
+// blocked in one, which is what a client that sends a header and then stalls
+// causes. When the reader can set a read deadline (a net.Conn, a pipe), the
+// guard sets one in the past as soon as the context ends, which wakes the
+// blocked read; a reader that cannot is the caller's to close or to give a
+// deadline of its own.
 type guarded struct {
 	ctx   context.Context
 	r     io.Reader
 	read  int64
 	limit int64
+	stop  func() bool
 }
 
+// deadlineSetter is what a reader offers when it can be woken from a blocked
+// read, as a net.Conn does.
+type deadlineSetter interface{ SetReadDeadline(time.Time) error }
+
+// newGuarded returns the guard of r. The caller calls release when it is done
+// with the stream.
 func newGuarded(ctx context.Context, r io.Reader) *guarded {
-	return &guarded{ctx: ctx, r: r, limit: math.MaxInt64}
+	g := &guarded{ctx: ctx, r: r, limit: math.MaxInt64}
+	if d, ok := r.(deadlineSetter); ok {
+		g.stop = context.AfterFunc(ctx, func() { _ = d.SetReadDeadline(time.Unix(1, 0)) })
+	}
+	return g
+}
+
+// release ends the watch of the context.
+func (g *guarded) release() {
+	if g.stop != nil {
+		g.stop()
+	}
 }
 
 // allow lets the next n bytes through, and no more, until it is called again.
@@ -112,6 +138,12 @@ func (g *guarded) Read(p []byte) (int, error) {
 	}
 	n, err := g.r.Read(p)
 	g.read += int64(n)
+	if err != nil && !errors.Is(err, io.EOF) {
+		if cerr := g.ctx.Err(); cerr != nil {
+			// A read woken by the deadline of the abort is the abort.
+			return n, cerr
+		}
+	}
 	return n, err
 }
 

@@ -121,7 +121,7 @@ func Export(ctx context.Context, in ExportInput, sink ExportSink) (*Exported, er
 
 	lf, err := os.Open(in.Upper)
 	if err != nil {
-		return nil, fmt.Errorf("export: open the upper directory: %w", err)
+		return nil, fmt.Errorf("export: open the upper directory: %w", withoutPath(err, in.Upper))
 	}
 	defer lf.Close()
 	ws, err := fsx.OpenBeneath(lf, Dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW)
@@ -131,7 +131,7 @@ func Export(ctx context.Context, in ExportInput, sink ExportSink) (*Exported, er
 	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR), errors.Is(err, unix.ELOOP):
 		ws = nil
 	default:
-		return nil, fmt.Errorf("export: open the project directory of the upper layer: %w", err)
+		return nil, fmt.Errorf("export: open the project directory of the upper layer: %w", withoutPath(err, in.Upper))
 	}
 
 	b := &exporter{ctx: ctx, in: in, ws: ws, explicit: map[string]changeset.ExportEntry{}, derived: map[string]changeset.ExportEntry{}}

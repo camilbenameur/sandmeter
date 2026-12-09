@@ -110,8 +110,21 @@ type Imported struct {
 //
 // The manifest is computed from what the extractor reports it wrote, not from
 // anything the client said. When Import fails, the partial tree is removed
-// with fsx.RemoveTree, and the error says why.
+// with fsx.RemoveTree, and the error says why. The error does not carry the
+// path of layerDir, so that its text may be shown to the client; errors.Is
+// and errors.As still see through it.
+//
+// r is read until the stream ends, and the context is checked before every
+// read. A read that is already blocked is woken by the end of the context
+// only when r has a SetReadDeadline method (a net.Conn does): Import then sets
+// a deadline in the past on it. A reader without one, whose peer can stall,
+// must be given a deadline or be closed by the caller when the context ends.
 func Import(ctx context.Context, r io.Reader, layerDir string, opt ImportOptions) (*Imported, error) {
+	imp, err := importLayer(ctx, r, layerDir, opt)
+	return imp, withoutPath(err, layerDir)
+}
+
+func importLayer(ctx context.Context, r io.Reader, layerDir string, opt ImportOptions) (*Imported, error) {
 	if err := opt.check(); err != nil {
 		return nil, err
 	}
@@ -125,7 +138,7 @@ func Import(ctx context.Context, r io.Reader, layerDir string, opt ImportOptions
 		return nil, fmt.Errorf("read the layer directory: %w", err)
 	}
 	if len(names) > 0 {
-		return nil, fmt.Errorf("the layer directory %s is not empty: a layer holds nothing but %s/", layerDir, Dir)
+		return nil, fmt.Errorf("the layer directory is not empty: a layer holds nothing but %s/", Dir)
 	}
 	uid := -1
 	if os.Geteuid() == 0 {
@@ -148,7 +161,9 @@ func Import(ctx context.Context, r io.Reader, layerDir string, opt ImportOptions
 func importInto(ctx context.Context, r io.Reader, dst string, opt ImportOptions) (*Imported, error) {
 	entries, maxBytes := opt.budget()
 	col := opt.newCollector()
-	stats, err := untar.Extract(ctx, newVetted(newGuarded(ctx, r)), dst, projectOptions(opt, false, entries, maxBytes, col))
+	g := newGuarded(ctx, r)
+	defer g.release()
+	stats, err := untar.Extract(ctx, newVetted(g), dst, projectOptions(opt, false, entries, maxBytes, col))
 	if err != nil {
 		return nil, fmt.Errorf("import the project: %w", err)
 	}
