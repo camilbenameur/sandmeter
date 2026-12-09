@@ -70,6 +70,13 @@ type Applied struct {
 // changed under it. It then recomputes the manifest from what it wrote and
 // requires its hash and totals to equal the header's.
 //
+// The extractor follows a link that is already in the layer when it replaces
+// what lies below it, so the stream is checked against the manifest as it is
+// read: an entry below a path the layer holds as a link or a file, and that
+// the delta does not itself replace by a directory, is refused. The check
+// happens when the entry is reached; what was written before it stays, and
+// the error then wraps ErrLayerInconsistent like any failure after a change.
+//
 // An error before the first change leaves the layer as it was. An error after
 // it wraps ErrLayerInconsistent.
 func ApplyDelta(ctx context.Context, r io.Reader, layerDir string, manifest changeset.Import, opt ImportOptions) (*Applied, error) {

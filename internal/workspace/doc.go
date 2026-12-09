@@ -38,7 +38,10 @@
 // Nothing that crosses from the client to the root side is trusted: the
 // stream is hostile input, however it was made, and the extractor's caps and
 // refusals apply to it (a hard link, a device, a sparse entry, a name that
-// leaves the project, more entries or bytes than the budget). Nothing that a
+// leaves the project, an entry below a link or a file, more entries or bytes
+// than the budget, a header chain that never describes an entry). The stream
+// is read through a reader that checks the context and stops at a bound, so
+// that a session abort frees a worker that a client keeps reading. Nothing that a
 // sandbox wrote is trusted either: every walk of a sandbox's tree is by
 // directory descriptor, follows no link, and holds a bounded number of
 // descriptors, so that a tree 300 levels deep cannot exhaust the service.
