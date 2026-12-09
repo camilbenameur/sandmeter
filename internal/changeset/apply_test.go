@@ -826,3 +826,41 @@ func TestImportClosure(t *testing.T) {
 		}
 	}
 }
+
+// TestNamingADirectoryDoesNotAuthoriseALinkToASensitivePath: a link that is
+// sensitive only because of its target is let through by naming the link or
+// the path it leads to, exactly, and not by naming a directory above it: the
+// person who names docs has not been shown a link to .git/hooks.
+func TestNamingADirectoryDoesNotAuthoriseALinkToASensitivePath(t *testing.T) {
+	for _, c := range []struct {
+		named string
+		ok    bool
+	}{
+		{"docs", false},
+		{".git", false},
+		{"docs/x", true},
+		{".git/hooks", true},
+		{"docs/y", false},
+	} {
+		w := newWorld(t)
+		w.mkdir("docs")
+		v := w.verified(t, spec{entries: []ExportEntry{link("docs/x", "../.git/hooks")}})
+		plan, res := w.apply(t, v, PlanOptions{Named: []string{c.named}})
+		if c.ok {
+			wantItem(t, plan, "docs/x", ActionLink, "")
+			if len(res.Applied) != 1 {
+				t.Errorf("named %q: %+v", c.named, res)
+			}
+		} else {
+			wantItem(t, plan, "docs/x", ActionSkip, ReasonSensitive)
+			if _, err := os.Lstat(filepath.Join(w.project, "docs", "x")); !os.IsNotExist(err) {
+				t.Errorf("named %q: the link was created: %v", c.named, err)
+			}
+		}
+	}
+	// A link whose own path is sensitive keeps the rule of directories.
+	w := newWorld(t)
+	w.mkdir(".git/hooks")
+	plan, _ := w.apply(t, w.verified(t, spec{entries: []ExportEntry{link(".git/hooks/l", "x")}}), PlanOptions{Named: []string{".git"}})
+	wantItem(t, plan, ".git/hooks/l", ActionLink, "")
+}

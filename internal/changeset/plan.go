@@ -17,6 +17,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"strings"
 	"syscall"
 )
@@ -190,7 +191,11 @@ type PlanOptions struct {
 	// Named lists paths the person named explicitly. A path that is
 	// sensitive (tier refused) is applied only when it, or a directory above
 	// it, is named here. These are paths, never patterns, compared as they
-	// are written.
+	// are written. A symbolic link that is sensitive only because of its
+	// target text (docs/x leading to ../.git/hooks) is the exception: only
+	// its own path or the path it leads to, named exactly, lets it through,
+	// and a directory above it does not, since naming a directory does not
+	// show the person that it holds such a link.
 	Named []string
 	// Only, when not empty, selects the entries at or below these paths;
 	// everything else is skipped as not selected. The added directories
@@ -408,8 +413,20 @@ func (p *planner) selection() map[int]bool {
 // named reports whether the person named the path, or a directory above it.
 // A directory that the change set adds above a named path counts too: the
 // named path cannot be written without it.
+//
+// A link that is sensitive only because of its target (see tierOf) is named
+// by its own path or by the path it leads to, written exactly, and by nothing
+// above them: naming "docs" says that the person has seen the files of docs,
+// not that one of them is a link to ".git/hooks".
 func (p *planner) named(i int, e ExportEntry) bool {
+	byTarget := tierByTarget(e)
 	for _, n := range p.opts.Named {
+		if byTarget {
+			if n == e.Path || n == path.Join(path.Dir(e.Path), e.Target) {
+				return true
+			}
+			continue
+		}
 		if hasPrefixPath(e.Path, n) {
 			return true
 		}
@@ -427,14 +444,33 @@ func (p *planner) named(i int, e ExportEntry) bool {
 func tierOf(e ExportEntry) (Tier, string) {
 	t, rule := Classify(e.Path)
 	if e.Type == TypeSymlink && t != TierRefused {
-		// A target that only moves around ("..", ".") names nothing.
-		if name := targetAsPath(e.Target); name != "" {
-			if tt, trule := Classify(name); tt == TierRefused {
-				return tt, "link target: " + trule.Why
-			}
+		if tt, trule := targetTier(e); tt == TierRefused {
+			return tt, "link target: " + trule.Why
 		}
 	}
 	return t, rule.Why
+}
+
+// targetTier classifies the names a link target passes through. A target
+// that only moves around ("..", ".") names nothing.
+func targetTier(e ExportEntry) (Tier, Rule) {
+	if name := targetAsPath(e.Target); name != "" {
+		return Classify(name)
+	}
+	return TierOrdinary, Rule{}
+}
+
+// tierByTarget reports whether a link is sensitive only because of its
+// target.
+func tierByTarget(e ExportEntry) bool {
+	if e.Type != TypeSymlink {
+		return false
+	}
+	if t, _ := Classify(e.Path); t == TierRefused {
+		return false
+	}
+	t, _ := targetTier(e)
+	return t == TierRefused
 }
 
 // targetAsPath drops the components of a link target that only move around
