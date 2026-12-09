@@ -75,6 +75,12 @@ type ApplyOptions struct {
 	// destination of each file body, to let a test make a write fail.
 	umask func() fs.FileMode
 	dest  func(io.Writer) io.Writer
+	// link replaces Root.Link, to let a test play a filesystem that has no
+	// hard links, and beforeRename is called on that path just before the
+	// rename of a new file, to let a test play a program that creates the
+	// name at the worst moment.
+	link         func(dir *os.Root, oldname, newname string) error
+	beforeRename func(dir *os.Root, name string)
 }
 
 // Outcome is what happened to one entry.
@@ -212,8 +218,11 @@ type applier struct {
 	between  func(dir *os.Root, name string)
 	umask    fs.FileMode
 	dest     func(io.Writer) io.Writer
-	res      Result
-	links    []Item // the links that were created
+	// link and beforeRename are the test seams of ApplyOptions.
+	link         func(dir *os.Root, oldname, newname string) error
+	beforeRename func(dir *os.Root, name string)
+	res          Result
+	links        []Item // the links that were created
 }
 
 // Apply writes the plan into the project directory and says what it did.
@@ -235,7 +244,7 @@ func Apply(ctx context.Context, plan *Plan, opts ApplyOptions) (Result, error) {
 		return Result{}, fmt.Errorf("apply: open the project: %w", err)
 	}
 	defer root.Close()
-	a := &applier{ctx: ctx, root: root, plan: plan, noSync: opts.noSync, tempName: opts.tempName, between: opts.between, dest: opts.dest}
+	a := &applier{ctx: ctx, root: root, plan: plan, noSync: opts.noSync, tempName: opts.tempName, between: opts.between, dest: opts.dest, link: opts.link, beforeRename: opts.beforeRename}
 	if a.tempName == nil {
 		a.tempName = tempName
 	}
@@ -475,10 +484,15 @@ func (a *applier) writeFile(it Item, body io.Reader) error {
 		a.failed(it, err)
 		return nil
 	}
+	var claimed os.FileInfo
 	if e.Op == OpAdd {
 		// Invariant: an addition never replaces. Link fails if the name is
 		// taken, atomically; the temporary name is then dropped.
-		err := dir.Link(tmp, name)
+		link := a.link
+		if link == nil {
+			link = func(dir *os.Root, oldname, newname string) error { return dir.Link(oldname, newname) }
+		}
+		err := link(dir, tmp, name)
 		switch {
 		case err == nil:
 			dir.Remove(tmp)
@@ -489,11 +503,23 @@ func (a *applier) writeFile(it Item, body io.Reader) error {
 			a.conflict(it, ReasonExists, "")
 			return nil
 		}
-		// A filesystem without hard links: check, then rename.
-		if _, lerr := dir.Lstat(name); lerr == nil {
+		// A filesystem without hard links (some network and removable
+		// filesystems, or a kernel that restricts them). Rename replaces
+		// silently, so the name is claimed first with O_EXCL, which fails
+		// if anything is there, and the file is renamed onto the claim: a
+		// file that a program of the developer creates at that name in the
+		// meantime is seen as taken, not overwritten.
+		claim, cerr := dir.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+		switch {
+		case errors.Is(cerr, fs.ErrExist):
 			a.conflict(it, ReasonExists, "")
 			return nil
+		case cerr != nil:
+			a.failed(it, cerr)
+			return nil
 		}
+		claimed, _ = claim.Stat()
+		claim.Close()
 	} else if why := recheck(dir, name, it.base); why != "" {
 		// Invariant: a modification replaces only what the import held: this
 		// is checked again immediately before the rename, not trusted from
@@ -501,7 +527,16 @@ func (a *applier) writeFile(it Item, body io.Reader) error {
 		a.conflict(it, ReasonChanged, why)
 		return nil
 	}
+	if a.beforeRename != nil {
+		a.beforeRename(dir, name)
+	}
 	if err := dir.Rename(tmp, name); err != nil {
+		if claimed != nil {
+			// Take back the empty claim, but only if it is still ours.
+			if fi, lerr := dir.Lstat(name); lerr == nil && os.SameFile(claimed, fi) {
+				dir.Remove(name)
+			}
+		}
 		a.failed(it, err)
 		return nil
 	}

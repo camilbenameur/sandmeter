@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"math"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/camilbenameur/sandmeter/receipt"
@@ -886,4 +888,78 @@ func TestReadBodyHasACeiling(t *testing.T) {
 			t.Errorf("max %d: %d bytes, %v", max, len(b), err)
 		}
 	}
+}
+
+// noHardLinks plays a filesystem that refuses hard links (FUSE, SMB, vfat, or
+// a kernel that restricts them).
+func noHardLinks(*os.Root, string, string) error { return syscall.EPERM }
+
+// TestAdditionWithoutHardLinksNeverReplaces: on a filesystem without hard
+// links the name is claimed before the rename, so a file that a program
+// creates at that name at the worst moment, just before the rename, is not
+// overwritten: the name is already taken, and the creation fails.
+func TestAdditionWithoutHardLinksNeverReplaces(t *testing.T) {
+	w := newWorld(t)
+	v := w.verified(t, spec{entries: []ExportEntry{fileEntry("f", "sandbox", OpAdd)}, bodies: map[string][]byte{"f": []byte("sandbox")}})
+	plan, err := v.Plan(w.project, PlanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	res, err := Apply(t.Context(), plan, ApplyOptions{
+		geteuid: func() int { return 1 },
+		link:    noHardLinks,
+		beforeRename: func(dir *os.Root, name string) {
+			called = true
+			f, err := dir.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if err == nil {
+				f.Write([]byte("the host's, written at the worst moment"))
+				f.Close()
+				t.Errorf("a file was created at a name that the apply had to hold")
+			} else if !errors.Is(err, fs.ErrExist) {
+				t.Errorf("creating the name: %v", err)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("the fallback was not taken: the test checks nothing")
+	}
+	if len(res.Applied) != 1 || w.read("f") != "sandbox" {
+		t.Errorf("result: %+v, content %q", res, w.read("f"))
+	}
+	leftovers, _ := filepath.Glob(filepath.Join(w.project, ".sandmeter-apply-*"))
+	if len(leftovers) != 0 {
+		t.Errorf("temporary files left: %v", leftovers)
+	}
+}
+
+// TestAdditionWithoutHardLinksSeesATakenName: a name that is taken before the
+// apply, by a file or by a link, is a conflict and is left as it is.
+func TestAdditionWithoutHardLinksSeesATakenName(t *testing.T) {
+	w := newWorld(t)
+	v := w.verified(t, spec{entries: []ExportEntry{fileEntry("f", "sandbox", OpAdd), fileEntry("g", "sandbox", OpAdd)}, bodies: map[string][]byte{"f": []byte("sandbox"), "g": []byte("sandbox")}})
+	plan, err := v.Plan(w.project, PlanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.write("f", "the host's")
+	w.symlink(w.canary, "g")
+	res, err := Apply(t.Context(), plan, ApplyOptions{geteuid: func() int { return 1 }, link: noHardLinks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Conflicts) != 2 || len(res.Applied) != 0 || w.read("f") != "the host's" {
+		t.Errorf("result: %+v", res)
+	}
+	if got, err := os.Readlink(filepath.Join(w.project, "g")); err != nil || got != w.canary {
+		t.Errorf("the link at g: %q, %v", got, err)
+	}
+	leftovers, _ := filepath.Glob(filepath.Join(w.project, ".sandmeter-apply-*"))
+	if len(leftovers) != 0 {
+		t.Errorf("temporary files left: %v", leftovers)
+	}
+	w.checkSafe()
 }
