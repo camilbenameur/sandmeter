@@ -91,8 +91,8 @@ func refreshOnce(ctx context.Context, rf *os.File, lim limits, m *matcher, opt O
 	if err != nil {
 		return nil, err
 	}
-	rd := &reader{root: rf, lim: lim, hook: opt.afterOpen}
-	sp := &spool{limit: spoolMemory}
+	rd := &reader{root: rf, lim: lim, hook: opt.afterOpen, between: opt.betweenPasses}
+	sp := &spool{limit: lim.spool}
 	defer sp.close()
 	tw := tar.NewWriter(sp)
 	old := cache.nodes
@@ -211,6 +211,9 @@ func (r *reader) refreshFile(ctx context.Context, tw *tar.Writer, n, o *node, st
 	if !differs(o, n) {
 		return true, false, nil
 	}
+	if r.between != nil {
+		r.between(n.rel)
+	}
 	f, st, err := r.open(n.rel)
 	if err != nil {
 		return false, false, fmt.Errorf("%w: %v", ErrChanged, err)
@@ -259,9 +262,9 @@ func deletedPaths(old, now []node) []string {
 	return out
 }
 
-// spoolMemory is how much of a delta is held in memory before it goes to an
-// unnamed file.
-const spoolMemory = 16 << 20
+// defaultSpoolMemory is how much of a delta is held in memory before it goes
+// to an unnamed file.
+const defaultSpoolMemory = 16 << 20
 
 // spool holds the archive of a delta until it can be sent.
 type spool struct {

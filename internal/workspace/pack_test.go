@@ -411,9 +411,18 @@ func TestPackFileChangedWhileRead(t *testing.T) {
 	t.Run("twice fails with the name", func(t *testing.T) {
 		dir := t.TempDir()
 		write(t, dir, "growing", "start", 0o644)
-		_, err := Pack(context.Background(), dir, Options{afterOpen: grow(dir)}, io.Discard)
+		opens := 0
+		g := grow(dir)
+		_, err := Pack(context.Background(), dir, Options{afterOpen: func(rel string, attempt int) {
+			opens++
+			g(rel, attempt)
+		}}, io.Discard)
 		if !errors.Is(err, ErrChanged) || !strings.Contains(err.Error(), "growing") {
 			t.Fatalf("got %v", err)
+		}
+		// Read once, read again once, and then the pack gives up.
+		if opens != 2 {
+			t.Errorf("the file was opened %d times, want 2", opens)
 		}
 	})
 	t.Run("a streamed file fails at once with the name", func(t *testing.T) {

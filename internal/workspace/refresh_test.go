@@ -58,15 +58,23 @@ func (s *session) refresh() *delta {
 	if err != nil {
 		s.t.Fatalf("Refresh: %v", err)
 	}
-	d := &delta{res: res, raw: buf.Bytes(), entries: map[string]*tar.Header{}, bodies: map[string]string{}}
+	d := s.parse(res, buf.Bytes())
+	s.cache = res.Cache
+	return d
+}
+
+// parse reads the stream a refresh wrote.
+func (s *session) parse(res *RefreshResult, raw []byte) *delta {
+	s.t.Helper()
+	d := &delta{res: res, raw: raw, entries: map[string]*tar.Header{}, bodies: map[string]string{}}
 	if res.Empty {
-		if buf.Len() != 0 {
-			s.t.Fatalf("an empty delta wrote %d bytes", buf.Len())
+		if len(raw) != 0 {
+			s.t.Fatalf("an empty delta wrote %d bytes", len(raw))
 		}
-		s.cache = res.Cache
 		return d
 	}
 	r := bytes.NewReader(d.raw)
+	var err error
 	d.header, err = ReadDeltaHeader(r)
 	if err != nil {
 		s.t.Fatal(err)
@@ -88,7 +96,6 @@ func (s *session) refresh() *delta {
 		d.entries[strings.TrimSuffix(h.Name, "/")] = h
 		d.bodies[strings.TrimSuffix(h.Name, "/")] = string(b)
 	}
-	s.cache = res.Cache
 	return d
 }
 
@@ -390,8 +397,10 @@ func TestRefreshFileChangingWhileReadIsRetriedOnce(t *testing.T) {
 	// A file that never holds still ends the refresh without having written
 	// anything.
 	write(t, s.dir, "src/main.go", "package main // v3\n", 0o644)
+	opens := 0
 	s.opt.afterOpen = func(rel string, attempt int) {
 		if rel == "src/main.go" {
+			opens++
 			f, _ := os.OpenFile(filepath.Join(s.dir, rel), os.O_APPEND|os.O_WRONLY, 0)
 			f.WriteString("x")
 			f.Close()
@@ -401,6 +410,11 @@ func TestRefreshFileChangingWhileReadIsRetriedOnce(t *testing.T) {
 	_, err := Refresh(context.Background(), s.dir, s.opt, s.cache, &buf)
 	if !errors.Is(err, ErrChanged) || !strings.Contains(err.Error(), "src/main.go") {
 		t.Fatalf("got %v", err)
+	}
+	// Two reads of the file for each of the two walks of the refresh, and
+	// no more.
+	if opens != 4 {
+		t.Errorf("the file was opened %d times, want 4", opens)
 	}
 	if buf.Len() != 0 {
 		t.Errorf("a failed refresh wrote %d bytes", buf.Len())

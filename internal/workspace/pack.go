@@ -81,6 +81,13 @@ type Options struct {
 	// stageLimit is the largest file read into memory, and the smallest
 	// that is streamed. Zero means defaultStageLimit. For tests.
 	stageLimit int64
+	// spoolMemory is how much of a delta is held in memory before it goes to
+	// a file. Zero means the default. For tests.
+	spoolMemory int
+	// betweenPasses is called by Refresh for a file too large to stage,
+	// after its hash was taken and before it is read again to be sent. For
+	// tests.
+	betweenPasses func(rel string)
 	// maxManifest is the largest encoded manifest. Zero means
 	// changeset.MaxManifestBytes. For tests.
 	maxManifest int64
@@ -100,10 +107,11 @@ type limits struct {
 	bytes    int64
 	stage    int64
 	manifest int64
+	spool    int
 }
 
 func (o Options) limits() limits {
-	l := limits{entries: o.MaxEntries, bytes: o.MaxBytes, stage: o.stageLimit, manifest: o.maxManifest}
+	l := limits{entries: o.MaxEntries, bytes: o.MaxBytes, stage: o.stageLimit, manifest: o.maxManifest, spool: o.spoolMemory}
 	if l.entries <= 0 || l.entries > DefaultMaxEntries {
 		l.entries = DefaultMaxEntries
 	}
@@ -112,6 +120,9 @@ func (o Options) limits() limits {
 	}
 	if l.stage <= 0 {
 		l.stage = defaultStageLimit
+	}
+	if l.spool <= 0 {
+		l.spool = defaultSpoolMemory
 	}
 	if l.manifest <= 0 || l.manifest > changeset.MaxManifestBytes {
 		l.manifest = changeset.MaxManifestBytes
@@ -180,7 +191,7 @@ func Pack(ctx context.Context, dir string, opt Options, w io.Writer) (*Packed, e
 	if err != nil {
 		return nil, err
 	}
-	rd := &reader{root: rf, lim: lim, hook: opt.afterOpen}
+	rd := &reader{root: rf, lim: lim, hook: opt.afterOpen, between: opt.betweenPasses}
 	tw := tar.NewWriter(w)
 	kept := make([]node, 0, len(nodes))
 	var packed int64
@@ -536,6 +547,7 @@ type reader struct {
 	root    *os.File
 	lim     limits
 	hook    func(rel string, attempt int)
+	between func(rel string)
 	scratch []byte
 }
 
