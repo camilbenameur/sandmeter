@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path"
@@ -863,4 +864,26 @@ func TestNamingADirectoryDoesNotAuthoriseALinkToASensitivePath(t *testing.T) {
 	w.mkdir(".git/hooks")
 	plan, _ := w.apply(t, w.verified(t, spec{entries: []ExportEntry{link(".git/hooks/l", "x")}}), PlanOptions{Named: []string{".git"}})
 	wantItem(t, plan, ".git/hooks/l", ActionLink, "")
+}
+
+// TestReadBodyHasACeiling: the limit a caller passes is clamped, so that a
+// huge number cannot make ReadBody hold a huge body. A body above the
+// ceiling is refused whatever the caller asked for; one at the ceiling is
+// returned.
+func TestReadBodyHasACeiling(t *testing.T) {
+	w := newWorld(t)
+	over := strings.Repeat("x", MaxBodyLimit+1)
+	at := strings.Repeat("y", MaxBodyLimit)
+	v := w.verified(t, spec{
+		entries: []ExportEntry{fileEntry("over.txt", over, OpAdd), fileEntry("at.txt", at, OpAdd)},
+		bodies:  map[string][]byte{"over.txt": []byte(over), "at.txt": []byte(at)},
+	})
+	for _, max := range []int64{1 << 40, math.MaxInt64, MaxBodyLimit + 1} {
+		if _, err := v.ReadBody("over.txt", max); !errors.Is(err, ErrTooLarge) {
+			t.Errorf("max %d: %v, want ErrTooLarge", max, err)
+		}
+		if b, err := v.ReadBody("at.txt", max); err != nil || len(b) != MaxBodyLimit {
+			t.Errorf("max %d: %d bytes, %v", max, len(b), err)
+		}
+	}
 }

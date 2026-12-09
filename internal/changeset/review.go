@@ -213,14 +213,25 @@ var (
 // DefaultBodyLimit is the size ReadBody allows when it is given none.
 const DefaultBodyLimit = 64 << 10
 
+// MaxBodyLimit is the most ReadBody ever reads, whatever it is asked for. The
+// caller of ReadBody may be driven by a program that was told what to ask
+// for, and the body is held in memory.
+const MaxBodyLimit = 1 << 20
+
 // ReadBody returns the body of the regular file at path, only when it is at
-// most max bytes (DefaultBodyLimit if max is not positive) and is valid UTF-8
-// without a NUL byte. The bytes were chosen by a program in a sandbox: a
+// most max bytes (DefaultBodyLimit if max is not positive, and never more than
+// MaxBodyLimit: a body above that is refused with ErrTooLarge whatever max
+// says) and is valid UTF-8 without a NUL byte. The bytes were chosen by a program in a sandbox: a
 // caller that passes them on says so. The body is hashed as it is read and
 // must match the manifest.
 func (v *Verified) ReadBody(path string, max int64) ([]byte, error) {
 	if max <= 0 {
 		max = DefaultBodyLimit
+	}
+	// Invariant: the memory held for one body is bounded by this package, not
+	// by the caller's number.
+	if max > MaxBodyLimit {
+		max = MaxBodyLimit
 	}
 	idx := -1
 	for i, e := range v.Export.Entries {
