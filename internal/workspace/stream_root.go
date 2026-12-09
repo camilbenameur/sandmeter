@@ -3,9 +3,11 @@ package workspace
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -39,6 +41,7 @@ var ErrBadStream = errors.New("invalid project stream")
 // parent, and none lies below a symbolic link. Only regular files,
 // directories and symbolic links pass.
 type vetted struct {
+	g       *guarded
 	tr      *tar.Reader
 	tw      *tar.Writer
 	out     bytes.Buffer
@@ -51,10 +54,58 @@ type vetted struct {
 	entries int
 }
 
-func newVetted(r io.Reader) *vetted {
-	v := &vetted{tr: tar.NewReader(r), links: map[string]struct{}{}}
+func newVetted(g *guarded) *vetted {
+	v := &vetted{g: g, tr: tar.NewReader(g), links: map[string]struct{}{}}
 	v.tw = tar.NewWriter(&v.out)
 	return v
+}
+
+// headerAllowance is the most a reader may take from a stream to find the
+// next entry: the header, the extended header with a name and a link target
+// of the longest sizes a manifest allows, and the padding of the body before
+// it. A header chain of any other size is not one a client writes.
+const headerAllowance = 4*changeset.MaxPathBytes + 4<<10
+
+// guarded is the reader every stream of a client goes through before it
+// reaches a tar reader: it checks the context on every read, and it never
+// reads past a limit.
+//
+// The tar reader loops over consecutive extended headers (PAX and GNU long
+// names) without returning an entry, and nothing the extractor counts, which
+// is entries and bytes written, moves while it does. A client that sends such
+// headers without end would keep a worker reading, at the speed of its link,
+// whatever the budget says, and a session abort would not free the worker.
+// The limit is set before each header chain and before the header of a delta
+// is read, and a body is bounded by the size its header announces.
+type guarded struct {
+	ctx   context.Context
+	r     io.Reader
+	read  int64
+	limit int64
+}
+
+func newGuarded(ctx context.Context, r io.Reader) *guarded {
+	return &guarded{ctx: ctx, r: r, limit: math.MaxInt64}
+}
+
+// allow lets the next n bytes through, and no more, until it is called again.
+func (g *guarded) allow(n int64) { g.limit = g.read + n }
+
+// Read implements io.Reader.
+func (g *guarded) Read(p []byte) (int, error) {
+	if err := g.ctx.Err(); err != nil {
+		return 0, err
+	}
+	room := g.limit - g.read
+	if room <= 0 {
+		return 0, fmt.Errorf("%w: the stream went on for more than an entry or a header can take without describing an entry; %w", ErrBadStream, ErrLimit)
+	}
+	if int64(len(p)) > room {
+		p = p[:room]
+	}
+	n, err := g.r.Read(p)
+	g.read += int64(n)
+	return n, err
 }
 
 // Read implements io.Reader.
@@ -77,6 +128,9 @@ const bodyChunk = 64 << 10
 
 func (v *vetted) step() {
 	if v.inBody {
+		// A body is as long as its header said, and the header was checked
+		// against the budget by the extractor before the body is asked for.
+		v.g.allow(math.MaxInt64 - v.g.read)
 		_, err := io.CopyN(v.tw, v.tr, bodyChunk)
 		switch {
 		case errors.Is(err, io.EOF):
@@ -86,6 +140,7 @@ func (v *vetted) step() {
 		}
 		return
 	}
+	v.g.allow(headerAllowance)
 	hdr, err := v.tr.Next()
 	if errors.Is(err, io.EOF) {
 		if err := v.tw.Close(); err != nil {

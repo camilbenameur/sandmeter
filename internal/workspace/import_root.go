@@ -148,7 +148,7 @@ func Import(ctx context.Context, r io.Reader, layerDir string, opt ImportOptions
 func importInto(ctx context.Context, r io.Reader, dst string, opt ImportOptions) (*Imported, error) {
 	entries, maxBytes := opt.budget()
 	col := opt.newCollector()
-	stats, err := untar.Extract(ctx, newVetted(r), dst, projectOptions(opt, false, entries, maxBytes, col))
+	stats, err := untar.Extract(ctx, newVetted(newGuarded(ctx, r)), dst, projectOptions(opt, false, entries, maxBytes, col))
 	if err != nil {
 		return nil, fmt.Errorf("import the project: %w", err)
 	}
