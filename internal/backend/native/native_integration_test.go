@@ -127,6 +127,101 @@ func inLauncherState(t *testing.T, f func()) int {
 	return o.ring
 }
 
+// limitOf returns the soft and hard value of a line of a limits file.
+func limitOf(text, name string) (soft, hard string, ok bool) {
+	for _, line := range strings.Split(text, "\n") {
+		rest, found := strings.CutPrefix(line, name)
+		if !found {
+			continue
+		}
+		if f := strings.Fields(rest); len(f) >= 2 {
+			return f[0], f[1], true
+		}
+	}
+	return "", "", false
+}
+
+// checkHardening compares what a command finds of the host unit's limits with
+// the table: its own limits are the table's, capped by what this process, the
+// supervisor, has as hard limits; it is not nice below 0, not in a real-time
+// class and not protected from the OOM killer.
+func checkHardening(t *testing.T, rep report) {
+	t.Helper()
+	text := func(v uint64) string {
+		if v == ^uint64(0) {
+			return "unlimited"
+		}
+		return strconv.FormatUint(v, 10)
+	}
+	hard := func(res int) uint64 {
+		var l unix.Rlimit
+		if err := unix.Getrlimit(res, &l); err != nil {
+			t.Fatalf("getrlimit %d: %v", res, err)
+		}
+		return l.Max
+	}
+	for _, tc := range []struct {
+		name       string
+		soft, hard string
+	}{
+		{"Max core file size", "1", "1"},
+		{"Max open files", text(min(4096, hard(unix.RLIMIT_NOFILE))), text(min(4096, hard(unix.RLIMIT_NOFILE)))},
+		{"Max locked memory", text(min(8<<20, hard(unix.RLIMIT_MEMLOCK))), text(min(8<<20, hard(unix.RLIMIT_MEMLOCK)))},
+		{"Max msgqueue size", text(min(819200, hard(unix.RLIMIT_MSGQUEUE))), text(min(819200, hard(unix.RLIMIT_MSGQUEUE)))},
+		{"Max pending signals", text(min(65536, hard(unix.RLIMIT_SIGPENDING))), text(min(65536, hard(unix.RLIMIT_SIGPENDING)))},
+		{"Max processes", text(hard(unix.RLIMIT_NPROC)), text(hard(unix.RLIMIT_NPROC))},
+		{"Max nice priority", "0", "0"},
+		{"Max realtime priority", "0", "0"},
+	} {
+		soft, h, ok := limitOf(rep.Limits, tc.name)
+		if !ok || soft != tc.soft || h != tc.hard {
+			t.Errorf("%s reads %q and %q (present %v), want %q and %q", tc.name, soft, h, ok, tc.soft, tc.hard)
+		}
+	}
+	if oom, err := strconv.Atoi(rep.OOMScoreAdj); err != nil || oom < 500 {
+		t.Errorf("oom_score_adj is %q, want 500 or more: the sandbox must not be spared by the OOM killer", rep.OOMScoreAdj)
+	}
+	if rep.Nice == noValue || rep.Nice < 0 {
+		t.Errorf("nice value %d, want 0 or more", rep.Nice)
+	}
+	if rep.Sched == noValue {
+		t.Error("the scheduling policy was not read")
+	} else if p := rep.Sched &^ 0x40000000; p != 0 && p != 3 && p != 5 {
+		t.Errorf("scheduling policy %d, want the normal class (0, 3 or 5)", rep.Sched)
+	}
+}
+
+// The command finds none of the launcher's session keyring. It is read
+// without a filter, because the filter of the other profiles refuses the call
+// and the helper then reads nothing, whatever the init did.
+func TestTheKeyringOfTheLauncherDoesNotReachTheCommand(t *testing.T) {
+	r := newRig(t)
+	overProc(t, corePatternFile, "core")
+	sb := r.start(func(s *sandbox.Spec) { s.SyscallProfile = policy.ProfileOff })
+	var (
+		res     sandbox.Result
+		execErr error
+		out     = &bufs{}
+	)
+	launcher := inLauncherState(t, func() {
+		res, execErr = sb.Exec(context.Background(), []string{helperName, "report"}, out.opts(sandbox.ExecOptions{}))
+	})
+	if execErr != nil {
+		t.Fatalf("Exec: %v", execErr)
+	}
+	wantExited(t, res, 0)
+	rep := readReport(t, out)
+	if rep.KeyringErr != "" || rep.Keyring <= 0 {
+		t.Fatalf("the helper could not read its session keyring (%d, %q): without a filter the call is allowed, and the test proves nothing", rep.Keyring, rep.KeyringErr)
+	}
+	if launcher <= 0 {
+		t.Fatalf("the launcher's keyring is %d", launcher)
+	}
+	if rep.Keyring == launcher {
+		t.Errorf("the command shares the session keyring %d of its launcher", rep.Keyring)
+	}
+}
+
 func TestWhatTheCommandFindsIsWhatWasAsked(t *testing.T) {
 	// A descriptor the launcher left open and inheritable, on a directory of
 	// the host: the command must not find it.
@@ -141,7 +236,7 @@ func TestWhatTheCommandFindsIsWhatWasAsked(t *testing.T) {
 		execErr error
 		out     = &bufs{}
 	)
-	parentKeyring := inLauncherState(t, func() {
+	inLauncherState(t, func() {
 		res, execErr = sb.Exec(context.Background(), []string{helperName, "report"}, out.opts(sandbox.ExecOptions{}))
 	})
 	if execErr != nil {
@@ -195,9 +290,14 @@ func TestWhatTheCommandFindsIsWhatWasAsked(t *testing.T) {
 			t.Errorf("descriptor %s of the command is open on %q: the launcher's descriptors reach the command", fd, target)
 		}
 	}
-	if rep.Keyring == parentKeyring {
-		t.Errorf("the command shares the session keyring %d of its launcher", rep.Keyring)
+	// The session keyring is not asserted here: the filter of this profile
+	// refuses keyctl, so the helper cannot read it, and a check that reads -1
+	// whatever the init did proves nothing. TestTheKeyringOfTheLauncherDoesNot
+	// ReachTheCommand looks without a filter.
+	if rep.KeyringErr == "" {
+		t.Logf("keyctl answered under the default profile: the filter no longer refuses it, so the assertion of the keyring can move here")
 	}
+	checkHardening(t, rep)
 	if len(rep.Ifaces) != 1 || rep.Ifaces[0] != "lo" {
 		t.Errorf("network interfaces %v, want only lo", rep.Ifaces)
 	}
@@ -346,11 +446,15 @@ func TestTheInitIgnoresSignals(t *testing.T) {
 
 func TestAForkBombStopsAtTheLimit(t *testing.T) {
 	r := newRig(t)
-	sb := r.start(func(s *sandbox.Spec) { s.Limits.PIDs = sandbox.AtMost(32) })
-	res, out := helper(t, sb, sandbox.ExecOptions{}, "forkbomb")
+	sb := r.start(func(s *sandbox.Spec) { s.Limits.PIDs = sandbox.AtMost(bombPIDs) })
+	res, out := helper(t, sb, sandbox.ExecOptions{Env: []string{"GOMAXPROCS=1"}}, "forkbomb")
 	wantExited(t, res, 0)
+	// The count is not exact: the helper's own threads and the reserve for
+	// the init's share the leaf. What is asserted is that the storm was
+	// stopped by the limit, which the counter of the leaf says, and that it
+	// made some processes before and fewer than the loop would have.
 	n, err := strconv.Atoi(strings.TrimSpace(out.out.String()))
-	if err != nil || n < 1 || n > 64 {
+	if err != nil || n < 1 || n >= 4096 {
 		t.Fatalf("the helper made %q processes", out.out.String())
 	}
 	if p := res.Counters.PIDsMaxHits; p == nil || *p == 0 {
@@ -362,6 +466,9 @@ func TestNestedUserNamespacesAreRefused(t *testing.T) {
 	r := newRig(t)
 	for _, profile := range []string{policy.ProfileDefault, policy.ProfileCompat, policy.ProfileOff} {
 		t.Run(profile, func(t *testing.T) {
+			// The profile off is only accepted on a host whose core handler
+			// is not piped; this test is about the user namespace limit.
+			overProc(t, corePatternFile, "core")
 			sb := r.start(func(s *sandbox.Spec) { s.SyscallProfile = profile })
 			res, out := helper(t, sb, sandbox.ExecOptions{}, "userns")
 			wantExited(t, res, 0)

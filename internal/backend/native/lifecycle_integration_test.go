@@ -100,6 +100,9 @@ func TestTheCommandIsNotProcessOneAndItsLeftoversAreGone(t *testing.T) {
 	})
 
 	t.Run("the init does not give its secrets", func(t *testing.T) {
+		// The profile off is only accepted on a host whose core handler is
+		// not piped: this test is about process 1, not about that host.
+		overProc(t, corePatternFile, "core")
 		for _, profile := range []string{policy.ProfileDefault, policy.ProfileOff} {
 			sb := r.start(func(s *sandbox.Spec) { s.SyscallProfile = profile })
 			res, out := helper(t, sb, sandbox.ExecOptions{}, "init-secrets")
@@ -113,10 +116,17 @@ func TestTheCommandIsNotProcessOneAndItsLeftoversAreGone(t *testing.T) {
 	})
 }
 
+// bombPIDs is the limit on tasks of the fork bomb tests: more than the Go
+// helper's own runtime threads can use up by themselves (on a host with many
+// processors the runtime starts one thread for each when it is busy), and
+// small enough for the storm of forks to reach it at once. The helper is also
+// given one processor, which keeps its own threads few.
+const bombPIDs = 64
+
 func TestAForkBombThatNeverStopsCannotTakeTheInitDown(t *testing.T) {
 	r := newRig(t)
-	sb := r.start(func(s *sandbox.Spec) { s.Limits.PIDs = sandbox.AtMost(32) })
-	res, _ := helper(t, sb, sandbox.ExecOptions{Timeout: 3 * time.Second}, "forkbomb-forever")
+	sb := r.start(func(s *sandbox.Spec) { s.Limits.PIDs = sandbox.AtMost(bombPIDs) })
+	res, _ := helper(t, sb, sandbox.ExecOptions{Timeout: 3 * time.Second, Env: []string{"GOMAXPROCS=1"}}, "forkbomb-forever")
 	if res.Status != sandbox.StatusKilled || res.KillReason != sandbox.KillWallTimeout {
 		t.Fatalf("result %s reason %q exit %d error %q, want killed by the wall clock: an init that fell to the bomb ends with status 125 and no word", res.Status, res.KillReason, res.ExitCode, res.Error)
 	}

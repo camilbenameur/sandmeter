@@ -3,6 +3,7 @@
 package native_test
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,14 +32,22 @@ type report struct {
 	Nofile   [2]uint64
 	Core     [2]uint64
 	// Fds maps each open descriptor to its target.
-	Fds       map[string]string
-	Env       []string
-	Keyring   int
-	Cwd       string
-	Mounts    string
-	Ifaces    []string
-	Hostname2 string
+	Fds        map[string]string
+	Env        []string
+	Keyring    int
+	KeyringErr string
+	Cwd        string
+	Mounts     string
+	Ifaces     []string
+	Hostname2  string
+	// Limits is /proc/self/limits, OOMScoreAdj /proc/self/oom_score_adj, Nice
+	// the nice value and Sched the scheduling policy.
+	Limits, OOMScoreAdj string
+	Nice, Sched         int
 }
+
+// noValue marks a number of the report that was not read.
+const noValue = -1000
 
 // oomHold keeps what the oom mode allocates reachable.
 var oomHold [][]byte
@@ -168,6 +177,24 @@ func runHelper(mode string) int {
 			_ = syscall.Kill(1, syscall.Signal(sig))
 		}
 		fmt.Println("done")
+		return 0
+	case "sigqueue-init":
+		// A fault signal to process 1 that the runtime cannot tell from a
+		// real fault: queued with rt_sigqueueinfo, so that its code is not
+		// the one of kill(2). The struct is siginfo_t: signal, errno and
+		// code, then the rest zero; the code SI_QUEUE is -1.
+		var info [128]byte
+		binary.NativeEndian.PutUint32(info[0:], uint32(unix.SIGSEGV))
+		binary.NativeEndian.PutUint32(info[8:], 0xffffffff)
+		_, _, errno := unix.RawSyscall(unix.SYS_RT_SIGQUEUEINFO, 1, uintptr(unix.SIGSEGV), uintptr(unsafe.Pointer(&info[0])))
+		if errno != 0 {
+			fmt.Println("refused", errnoName(errno))
+			return 0
+		}
+		fmt.Println("sent")
+		// Waits for the end of the sandbox, which is the init's: a command
+		// that ends first would hide what became of the init.
+		time.Sleep(time.Hour)
 		return 0
 	case "forkbomb":
 		return forkBomb()
@@ -330,8 +357,30 @@ func doReport() int {
 		}
 	}
 	r.Env = os.Environ()
-	r.Keyring, _ = unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, false)
+	// -1 when keyctl fails, which the filter of the profiles default and
+	// compat makes it do: only a sandbox without a filter can look.
+	var kerr error
+	r.Keyring, kerr = unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, false)
+	if kerr != nil {
+		r.KeyringErr = errnoName(kerr)
+	}
 	r.Cwd, _ = os.Getwd()
+	if b, err := os.ReadFile("/proc/self/limits"); err == nil {
+		r.Limits = string(b)
+	}
+	if b, err := os.ReadFile("/proc/self/oom_score_adj"); err == nil {
+		r.OOMScoreAdj = strings.TrimSpace(string(b))
+	}
+	// Not read unless the calls answer: a test then fails on the marks, and
+	// never passes on a zero that nothing wrote.
+	r.Nice, r.Sched = noValue, noValue
+	// getpriority returns 20 - nice, so that it is never negative.
+	if raw, _, errno := unix.RawSyscall(unix.SYS_GETPRIORITY, unix.PRIO_PROCESS, 0, 0); errno == 0 {
+		r.Nice = 20 - int(raw)
+	}
+	if p, _, errno := unix.RawSyscall(unix.SYS_SCHED_GETSCHEDULER, 0, 0, 0); errno == 0 {
+		r.Sched = int(p)
+	}
 	if b, err := os.ReadFile("/proc/self/mountinfo"); err == nil {
 		r.Mounts = string(b)
 	}
