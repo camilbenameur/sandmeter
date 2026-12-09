@@ -704,43 +704,62 @@ func quoteTarget(t string) string { return QuoteName(t) }
 // them exist: a link that looked dangling when it was made may lead through
 // another one that was created after it.
 //
+// Invariant: a link that is found to lead outside the project is either
+// removed and reported, or reported as failed when it could not be removed
+// (the directory above it cannot be entered, or is not writable). In both
+// cases it leaves the applied list, so that the result is never complete
+// while such a link is in the project.
+//
 // A link that replaced another one is not put back: the old link is gone
 // when the new one is removed, and the outcome says so.
 func (a *applier) sweepLinks() error {
-	removed := map[string]bool{}
+	dropped := map[string]bool{}
 	for _, it := range a.links {
 		rel := it.Entry.Path
 		if !escapes(a.root, rel) {
 			continue
 		}
-		dir, name, closeAll, err := a.enter(rel)
-		if err != nil {
+		dropped[rel] = true
+		if why := a.removeEscaping(it); why != nil {
+			a.failed(it, fmt.Errorf("the link leads outside the project and is still there: %w", why))
 			continue
 		}
-		if fi, err := dir.Lstat(name); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
-			if err := dir.Remove(name); err == nil {
-				detail := "target " + quoteTarget(it.Entry.Target)
-				if it.Entry.Op == OpModify {
-					detail = "replaced link removed: the link that was there before is gone too; " + detail
-				}
-				removed[rel] = true
-				a.res.Removed = append(a.res.Removed, a.outcome(it, ReasonLinkEscapes, detail))
-			}
+		detail := "target " + quoteTarget(it.Entry.Target)
+		if it.Entry.Op == OpModify {
+			detail = "replaced link removed: the link that was there before is gone too; " + detail
 		}
-		closeAll()
+		a.res.Removed = append(a.res.Removed, a.outcome(it, ReasonLinkEscapes, detail))
 	}
-	if len(removed) == 0 {
+	if len(dropped) == 0 {
 		return nil
 	}
 	// One pass over the applied list, however many links were removed.
 	kept := a.res.Applied[:0]
 	for _, o := range a.res.Applied {
-		if !removed[o.Path] {
+		if !dropped[o.Path] {
 			kept = append(kept, o)
 		}
 	}
 	a.res.Applied = kept
 	return nil
+}
+
+// removeEscaping removes the link of an item that leads outside the project.
+// It returns the reason when the link could not be removed.
+func (a *applier) removeEscaping(it Item) error {
+	dir, name, closeAll, err := a.enter(it.Entry.Path)
+	if err != nil {
+		return err
+	}
+	defer closeAll()
+	fi, err := dir.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&fs.ModeSymlink == 0 {
+		return errors.New("it is no longer a link")
+	}
+	return dir.Remove(name)
 }
 
 // removeDirs removes the directories the sandbox deleted, deepest first.

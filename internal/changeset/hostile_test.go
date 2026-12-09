@@ -395,3 +395,65 @@ func TestSweepOfAReplacedLinkSaysSo(t *testing.T) {
 		t.Errorf("removed: %+v", res.Removed)
 	}
 }
+
+// TestSweepReportsALinkThatCannotBeRemoved: a link that leads outside the
+// project through two links, and that cannot be removed because the
+// directory above it is no longer writable, is reported as failed and is not
+// counted as applied. The result is not complete, and no part of it claims
+// that the project is as the sandbox left it.
+func TestSweepReportsALinkThatCannotBeRemoved(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("a directory mode does not stop root")
+	}
+	w := newWorld(t)
+	w.mkdir("d")
+	w.symlink("../..", "sub/h")
+	v := w.verified(t, spec{
+		imp:     []ImportEntry{{Path: "d", Type: TypeDir, Mode: 0o755}},
+		entries: []ExportEntry{link("d/a1", "x1/h/outside-secret"), link("d/x1", "../sub")},
+	})
+	plan, err := v.Plan(w.project, PlanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantItem(t, plan, "d/a1", ActionLink, "")
+	wantItem(t, plan, "d/x1", ActionLink, "")
+	dpath := filepath.Join(w.project, "d")
+	t.Cleanup(func() { os.Chmod(dpath, 0o755) })
+	// The two links are made by the first two entries into d; the third
+	// entry is the sweep, which finds a1 leading out.
+	entered := 0
+	res, err := Apply(t.Context(), plan, ApplyOptions{
+		geteuid: func() int { return 1000 },
+		between: func(dir *os.Root, name string) {
+			if name != "d" {
+				return
+			}
+			if entered++; entered == 3 {
+				if err := os.Chmod(dpath, 0o500); err != nil {
+					t.Error(err)
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entered < 3 {
+		t.Fatalf("the sweep did not enter d (%d entries): the test checks nothing", entered)
+	}
+	if len(res.Failed) != 1 || res.Failed[0].Path != "d/a1" || !strings.Contains(res.Failed[0].Detail, "still there") {
+		t.Errorf("failed: %+v", res.Failed)
+	}
+	for _, o := range res.Applied {
+		if o.Path == "d/a1" {
+			t.Errorf("d/a1 is listed as applied: %+v", res.Applied)
+		}
+	}
+	if res.Complete() {
+		t.Errorf("the result is complete although a link that leads outside is in the project: %+v", res)
+	}
+	if got, err := os.ReadFile(filepath.Join(w.project, "d", "a1")); err != nil || string(got) != string(w.canaryB) {
+		t.Fatalf("the test did not leave the escaping link in place: %q, %v", got, err)
+	}
+}
