@@ -119,7 +119,7 @@ func ApplyDelta(ctx context.Context, r io.Reader, layerDir string, manifest chan
 	// The archive holds at most one entry per entry of the new manifest, and
 	// at most its bytes: the header is held to the budget above, and what
 	// the archive holds is held to the header.
-	stats, err := extractDelta(ctx, g, filepath.Join(layerDir, Dir), opt, max(h.Entries, 1), max(h.Bytes, 1), col)
+	stats, err := extractDelta(ctx, g, filepath.Join(layerDir, Dir), manifest, opt, max(h.Entries, 1), max(h.Bytes, 1), col)
 	if stats.Entries > 0 {
 		mutated = true
 	}
@@ -233,6 +233,11 @@ func mergeManifest(old changeset.Import, deleted []string, reports []changeset.I
 
 // extractDelta extracts the archive of a delta over the layer in replace mode,
 // with the caps the header announced.
-func extractDelta(ctx context.Context, g *guarded, dst string, opt ImportOptions, entries, bytes int64, col *collector) (untar.Stats, error) {
-	return untar.Extract(ctx, newVetted(g), dst, projectOptions(opt, true, int(entries), bytes, col))
+func extractDelta(ctx context.Context, g *guarded, dst string, manifest changeset.Import, opt ImportOptions, entries, bytes int64, col *collector) (untar.Stats, error) {
+	v := newVetted(g)
+	v.layer = func(p string) (string, bool) {
+		e, ok := manifest.Lookup(p)
+		return e.Type, ok
+	}
+	return untar.Extract(ctx, v, dst, projectOptions(opt, true, int(entries), bytes, col))
 }

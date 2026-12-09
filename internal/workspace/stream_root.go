@@ -41,21 +41,28 @@ var ErrBadStream = errors.New("invalid project stream")
 // parent, and none lies below a symbolic link. Only regular files,
 // directories and symbolic links pass.
 type vetted struct {
-	g       *guarded
-	tr      *tar.Reader
-	tw      *tar.Writer
-	out     bytes.Buffer
-	inBody  bool
-	done    bool
-	err     error
-	last    string
-	have    bool
-	links   map[string]struct{}
+	g      *guarded
+	tr     *tar.Reader
+	tw     *tar.Writer
+	out    bytes.Buffer
+	inBody bool
+	done   bool
+	err    error
+	last   string
+	have   bool
+	// leaves are the names of the stream that are not directories, and dirs
+	// the directories that are known to hold entries: the ones of the stream
+	// and the ones of the layer a delta applies to, once checked.
+	leaves  map[string]string
+	dirs    map[string]struct{}
 	entries int
+	// layer, when it is set, gives the type of what the layer holds at a
+	// path (a delta applies to a layer that holds a project).
+	layer func(path string) (typ string, ok bool)
 }
 
 func newVetted(g *guarded) *vetted {
-	v := &vetted{g: g, tr: tar.NewReader(g), links: map[string]struct{}{}}
+	v := &vetted{g: g, tr: tar.NewReader(g), leaves: map[string]string{}, dirs: map[string]struct{}{}}
 	v.tw = tar.NewWriter(&v.out)
 	return v
 }
@@ -205,10 +212,8 @@ func (v *vetted) check(h *tar.Header) (*tar.Header, error) {
 		return nil, badStream("the name %s is not after %s: names must be listed once, in the order of their bytes", quoted(name), quoted(v.last))
 	}
 	v.have, v.last = true, name
-	for a := parentOf(name); a != ""; a = parentOf(a) {
-		if _, ok := v.links[a]; ok {
-			return nil, badStream("%s lies below the symbolic link %s", quoted(name), quoted(a))
-		}
+	if err := v.checkAncestors(name); err != nil {
+		return nil, err
 	}
 	if h.Uid < 0 || h.Gid < 0 {
 		return nil, badStream("%s has a negative owner", quoted(name))
@@ -231,12 +236,47 @@ func (v *vetted) check(h *tar.Header) (*tar.Header, error) {
 			return nil, badStream("the target of %s is not text a manifest can carry", quoted(name))
 		}
 		out.Linkname = target
-		v.links[name] = struct{}{}
+		v.leaves[name] = "symbolic link"
 	default:
 		if h.Size < 0 {
 			return nil, badStream("%s has a negative size", quoted(name))
 		}
 		out.Size = h.Size
+		v.leaves[name] = "file"
+	}
+	if h.Typeflag == tar.TypeDir {
+		v.dirs[name] = struct{}{}
 	}
 	return out, nil
+}
+
+// checkAncestors refuses a name that lies below something that is not a
+// directory: an entry of the stream, or, for a delta, what the layer holds.
+//
+// Invariant: an entry is written at the path it names and nowhere else. The
+// extractor follows a link that is already in the layer when it replaces what
+// is below it (the walk stays inside the layer, but it does not stay on the
+// path), so a delta that names a/x with a -> sub in the layer would write
+// sub/x. No client of this package sends that, because its walk found a to
+// be a link and sent no entry below it.
+func (v *vetted) checkAncestors(name string) error {
+	var chain []string
+	for a := parentOf(name); a != ""; a = parentOf(a) {
+		if what, ok := v.leaves[a]; ok {
+			return badStream("%s lies below the %s %s", quoted(name), what, quoted(a))
+		}
+		if _, ok := v.dirs[a]; ok {
+			break // checked with the entry that made it known
+		}
+		if v.layer != nil {
+			if typ, ok := v.layer(a); ok && typ != changeset.TypeDir {
+				return badStream("%s lies below %s, which the project holds as a %s and the delta does not replace", quoted(name), quoted(a), typ)
+			}
+		}
+		chain = append(chain, a)
+	}
+	for _, a := range chain {
+		v.dirs[a] = struct{}{}
+	}
+	return nil
 }
