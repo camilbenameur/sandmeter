@@ -963,3 +963,55 @@ func TestAdditionWithoutHardLinksSeesATakenName(t *testing.T) {
 	}
 	w.checkSafe()
 }
+
+// TestSummarizeImportedLearnsNothingOfPathsThatWereNotImported: the sandbox
+// names .env, which the import left out, and a directory the project has and
+// the import did not hold. Summarize answers for them, since it is for the
+// person at the terminal; SummarizeImported, for a tool that an agent drives,
+// does not look at them at all, and still judges what was imported.
+func TestSummarizeImportedLearnsNothingOfPathsThatWereNotImported(t *testing.T) {
+	w := newWorld(t)
+	w.write("kept.txt", "old")
+	w.write(".env", "TOKEN=1\n")
+	w.mkdir("private")
+	e := fileEntry("kept.txt", "new", OpModify)
+	e.BaseSHA256 = sum([]byte("old"))
+	v := w.verified(t, spec{
+		imp:     []ImportEntry{importFile("kept.txt", "old")},
+		entries: []ExportEntry{e, fileEntry(".env", "TOKEN=1\n", OpAdd), fileEntry("private/x", "x", OpAdd), fileEntry("fresh", "x", OpAdd)},
+		bodies:  map[string][]byte{"kept.txt": []byte("new"), ".env": []byte("TOKEN=1\n"), "private/x": []byte("x"), "fresh": []byte("x")},
+	})
+	full, err := v.Summarize(w.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limited, err := v.SummarizeImported(w.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := func(list []Summary, path string) Summary {
+		for _, s := range list {
+			if s.Path == path {
+				return s
+			}
+		}
+		t.Fatalf("no entry %s", path)
+		return Summary{}
+	}
+	if s := state(full, ".env"); s.State != StateApplied {
+		t.Fatalf("the plain form does not show the oracle the test is about: %+v", s)
+	}
+	for _, p := range []string{".env", "private/x", "fresh"} {
+		if s := state(limited, p); s.State != StateUnknown || s.Reason != "" {
+			t.Errorf("%s: %+v", p, s)
+		}
+	}
+	if s := state(limited, "kept.txt"); s.State != StateApplicable {
+		t.Errorf("an imported path is still judged: %+v", s)
+	}
+	for i := range full {
+		if limited[i].Path != full[i].Path || limited[i].SHA256 != full[i].SHA256 || limited[i].Size != full[i].Size {
+			t.Errorf("the listing differs apart from the state: %+v and %+v", limited[i], full[i])
+		}
+	}
+}

@@ -162,7 +162,35 @@ type Summary struct {
 // against the project as it is now. Sensitive paths are listed with their
 // tier and judged like any other: the tier is a column of its own. With an
 // empty project directory every state is StateUnknown.
+//
+// The states are read from the project, and for every path the sandbox names
+// they say whether the host has it and whether its content is the sandbox's.
+// A program that may pass them on to an agent must not use this form: the
+// sandbox can name a path that the import left out (an environment file, a
+// key) and read the answer. It must use SummarizeImported.
 func (v *Verified) Summarize(project string) ([]Summary, error) {
+	return v.summarize(project, false)
+}
+
+// SummarizeImported is Summarize for a reader that is not the person at the
+// terminal, such as a tool that an agent drives. The project is looked at
+// only for the paths that the import manifest names, which the sandbox was
+// given and so already knows. Every other entry is listed with StateUnknown
+// and no reason: nothing is learned about what the project holds at a path
+// that was not imported, whether the path exists, what kind of thing it is,
+// or whether its content is equal to a given one.
+func (v *Verified) SummarizeImported(project string) ([]Summary, error) {
+	return v.summarize(project, true)
+}
+
+func (v *Verified) summarize(project string, importedOnly bool) ([]Summary, error) {
+	var imported map[string]bool
+	if importedOnly {
+		imported = make(map[string]bool, len(v.Import.Entries))
+		for _, e := range v.Import.Entries {
+			imported[e.Path] = true
+		}
+	}
 	var items []Item
 	if project != "" {
 		plan, err := v.plan(project, PlanOptions{}, true)
@@ -179,7 +207,9 @@ func (v *Verified) Summarize(project string) ([]Summary, error) {
 			tier, why = tierOf(e)
 		}
 		s := Summary{Path: e.Path, Name: DisplayName(e), Op: e.Op, Type: e.Type, Size: e.Size, SHA256: e.SHA256, Mode: e.Mode, Tier: tier, Why: why, State: StateUnknown, Target: e.Target}
-		if items != nil {
+		// Invariant: with importedOnly, nothing the project holds at a path
+		// the import did not name reaches the summary.
+		if items != nil && (!importedOnly || !e.PathEscaped && imported[e.Path]) {
 			it := items[i]
 			s.Reason = it.Reason
 			switch it.Action {
