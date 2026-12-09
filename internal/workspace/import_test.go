@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/camilbenameur/sandmeter/internal/changeset"
 	"github.com/camilbenameur/sandmeter/internal/untar"
 )
@@ -428,6 +430,11 @@ func FuzzImport(f *testing.F) {
 		sibling := filepath.Join(parent, "sibling")
 		os.Mkdir(layer, 0o755)
 		os.Mkdir(sibling, 0o755)
+		// A project may hold a directory or a file with no permission bit
+		// for its owner, and the import keeps it so. The harness reads the
+		// tree as the same user, and the temporary directory is removed as
+		// that user: both need the owner bits, and this puts them back.
+		t.Cleanup(func() { makeWalkable(layer) })
 		imp, err := Import(context.Background(), bytes.NewReader(data), layer, ImportOptions{noSync: true, IDBase: idBase, MaxEntries: 2000, MaxBytes: 1 << 20})
 		if ents, _ := os.ReadDir(sibling); len(ents) != 0 {
 			t.Fatalf("something reached the sibling directory: %v", ents)
@@ -441,18 +448,56 @@ func FuzzImport(f *testing.F) {
 			}
 			return
 		}
+		makeWalkable(layer)
+		walkMode(t, filepath.Join(layer, Dir))
 		got := layerTree(t, layer)
 		for p, v := range got {
 			if strings.HasPrefix(v, "other ") {
 				t.Fatalf("%s is neither a file, a directory nor a link: %s", p, v)
 			}
 		}
-		walkMode(t, filepath.Join(layer, Dir))
-		equalTrees(t, manifestSnapshot(imp.Manifest), got)
+		equalTrees(t, manifestSnapshot(walkableManifest(imp.Manifest)), got)
 		if h, herr := imp.Manifest.Hash(); herr != nil || h != imp.ManifestSHA256 {
 			t.Fatalf("manifest hash %s %v", h, herr)
 		}
 	})
+}
+
+// makeWalkable gives the owner read access to every file below root and
+// search access to every directory, and changes nothing else: a mode with no
+// owner bit is something an import keeps and a test cannot read.
+func makeWalkable(root string) {
+	var st unix.Stat_t
+	if unix.Lstat(root, &st) != nil {
+		return
+	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		unix.Chmod(root, st.Mode&0o7777|0o700)
+		ents, err := os.ReadDir(root)
+		if err != nil {
+			return
+		}
+		for _, e := range ents {
+			makeWalkable(filepath.Join(root, e.Name()))
+		}
+	case unix.S_IFREG:
+		unix.Chmod(root, st.Mode&0o7777|0o400)
+	}
+}
+
+// walkableManifest returns m with the modes makeWalkable gives the tree.
+func walkableManifest(m changeset.Import) changeset.Import {
+	out := changeset.Import{Format: m.Format, Entries: append([]changeset.ImportEntry(nil), m.Entries...)}
+	for i := range out.Entries {
+		switch out.Entries[i].Type {
+		case changeset.TypeDir:
+			out.Entries[i].Mode |= 0o700
+		case changeset.TypeFile:
+			out.Entries[i].Mode |= 0o400
+		}
+	}
+	return out
 }
 
 // walkMode fails when something below root has a mode above 0777 or is a
