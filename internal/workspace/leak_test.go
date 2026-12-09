@@ -63,7 +63,7 @@ func TestEveryCallClosesItsDescriptors(t *testing.T) {
 		measure(t, "Supersede", func(i int) {
 			write(t, filepath.Join(upper, Dir), "d/f", "x", 0o644)
 			write(t, filepath.Join(upper, Dir), "t/a/b/c", "x", 0o644)
-			if _, err := Supersede(ctx, []Layer{{"upper", upper}}, files("d/f", "d/g/h"), []string{"t"}); err != nil {
+			if _, err := unprivSupersede(ctx, []Layer{{"upper", upper}}, files("d/f", "d/g/h"), []string{"t"}); err != nil {
 				t.Fatal(err)
 			}
 		})

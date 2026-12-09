@@ -145,6 +145,11 @@ func TestApplyDeltaOwnsEverythingByTheSandboxRoot(t *testing.T) {
 func TestSupersedeFindsRealWhiteoutsAndOpaqueMarks(t *testing.T) {
 	testhost.Require(t, "root")
 	testhost.AssertClean(t)
+	// A root without CAP_SYS_ADMIN (a container with the capability dropped)
+	// reads no trusted attribute: the test would prove nothing, so it fails.
+	if err := requireSysAdmin(); err != nil {
+		t.Fatalf("this test must run with CAP_SYS_ADMIN: %v", err)
+	}
 
 	upper := t.TempDir()
 	ws := filepath.Join(upper, Dir)

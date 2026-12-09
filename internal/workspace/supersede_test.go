@@ -68,6 +68,10 @@ func supersedeOK(t *testing.T, layers []Layer, paths []string, hk supersedeHooks
 
 func supersedeBoth(t *testing.T, layers []Layer, changed []Change, deleted []string, hk supersedeHooks) *SupersedeResult {
 	t.Helper()
+	if hk.attrs == nil {
+		// The kernel's table needs CAP_SYS_ADMIN, which a unit test lacks.
+		hk.attrs = &fakeAttrs{}
+	}
 	res, err := supersede(context.Background(), layers, changed, deleted, hk)
 	if err != nil {
 		t.Fatalf("Supersede: %v", err)
@@ -304,28 +308,28 @@ func TestSupersedeRefusals(t *testing.T) {
 	upper := t.TempDir()
 	ctx := context.Background()
 	for _, p := range []string{"", "/abs", "../x", "a/../b", "a//b", "a/"} {
-		if _, err := Supersede(ctx, []Layer{{"upper", upper}}, files(p), nil); err == nil {
+		if _, err := unprivSupersede(ctx, []Layer{{"upper", upper}}, files(p), nil); err == nil {
 			t.Errorf("accepted the path %q", p)
 		}
 	}
-	if _, err := Supersede(ctx, []Layer{{"u", upper}, {"u", upper}}, files("a"), nil); err == nil {
+	if _, err := unprivSupersede(ctx, []Layer{{"u", upper}, {"u", upper}}, files("a"), nil); err == nil {
 		t.Error("accepted a layer twice")
 	}
-	if _, err := Supersede(ctx, []Layer{{"", upper}}, files("a"), nil); err == nil {
+	if _, err := unprivSupersede(ctx, []Layer{{"", upper}}, files("a"), nil); err == nil {
 		t.Error("accepted a layer without a name")
 	}
-	if _, err := Supersede(ctx, []Layer{{"u", filepath.Join(upper, "missing")}}, files("a"), nil); err == nil {
+	if _, err := unprivSupersede(ctx, []Layer{{"u", filepath.Join(upper, "missing")}}, files("a"), nil); err == nil {
 		t.Error("accepted a layer directory that does not exist")
 	}
 	// A layer without the project directory has nothing to drop.
-	res, err := Supersede(ctx, []Layer{{"u", upper}}, files("a"), nil)
+	res, err := unprivSupersede(ctx, []Layer{{"u", upper}}, files("a"), nil)
 	if err != nil || res.Total != 0 || res.Items == nil {
 		t.Errorf("got %+v %v", res, err)
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
 	write(t, filepath.Join(upper, Dir), "a", "x", 0o644)
-	if _, err := Supersede(cctx, []Layer{{"u", upper}}, files("a"), nil); err == nil {
+	if _, err := unprivSupersede(cctx, []Layer{{"u", upper}}, files("a"), nil); err == nil {
 		t.Error("ignored a cancelled context")
 	}
 	if !exists(filepath.Join(upper, Dir, "a")) {
@@ -386,7 +390,7 @@ func TestSupersedeDeepSubtreeWithFewDescriptors(t *testing.T) {
 	}
 	defer unix.Setrlimit(unix.RLIMIT_NOFILE, &old)
 
-	res, err := Supersede(context.Background(), []Layer{{"upper", upper}}, files("deep"), nil)
+	res, err := unprivSupersede(context.Background(), []Layer{{"upper", upper}}, files("deep"), nil)
 	if err != nil {
 		t.Fatalf("with %d descriptors: %v", limit, err)
 	}

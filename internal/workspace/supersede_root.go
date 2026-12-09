@@ -74,6 +74,30 @@ type supersedeHooks struct {
 	attrs     xattrOps
 	keep      int
 	hashLimit int64
+	// privileged reports whether the process may read the trusted attribute.
+	// Nil means the kernel's attribute table is in use and the process is
+	// asked; a test that supplies its own attribute table need not be root.
+	privileged func() error
+}
+
+// ErrNotPrivileged is returned by Supersede when the process does not hold
+// CAP_SYS_ADMIN. Without it the kernel answers "no such attribute" for every
+// trusted attribute, so every opaque directory would go unseen and the host's
+// version would stay hidden while the account reported a clean supersede.
+var ErrNotPrivileged = errors.New("the process lacks CAP_SYS_ADMIN, which reading the overlay opaque mark needs")
+
+// requireSysAdmin returns ErrNotPrivileged unless the calling thread holds
+// CAP_SYS_ADMIN in its effective set.
+func requireSysAdmin() error {
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData
+	if err := unix.Capget(&hdr, &data[0]); err != nil {
+		return fmt.Errorf("read the capabilities of the process: %w", err)
+	}
+	if data[0].Effective&(1<<unix.CAP_SYS_ADMIN) == 0 {
+		return ErrNotPrivileged
+	}
+	return nil
 }
 
 // Change is a path the host changed, as ApplyDelta reports it.
@@ -109,9 +133,10 @@ type Change struct {
 // too: on an ancestor of the path, a whiteout or a non-directory is removed,
 // and an opaque mark is cleared (the directory and what it holds stay). A
 // hiding "workspace" itself is reported at the path ".". A path the host
-// removed has no version to hide, so nothing above it is touched: the
-// sandbox's deletion of a directory stays when the host deletes one file in
-// it.
+// removed has no version to hide, so nothing above it is touched, the
+// project directory included: the sandbox's deletion of a directory stays
+// when the host deletes one file in it, and a call with deleted paths only
+// leaves the project directory's whiteout or opaque mark alone.
 //
 // The engine guarantees that no overlay of the session is mounted and that no
 // sandbox process is alive, and that it passes every layer (the upper and
@@ -120,7 +145,9 @@ type Change struct {
 // subtree goes through fsx.RemoveTree, which holds a bounded number of
 // descriptors whatever the depth. The caller needs CAP_SYS_ADMIN to read and
 // clear the trusted attribute: without it the kernel answers "no such
-// attribute" and a mark would go unseen.
+// attribute" and a mark would go unseen, so a call with changed paths and
+// without the capability returns ErrNotPrivileged and touches nothing. A call
+// with deleted paths only reads no mark and needs no privilege of its own.
 //
 // On an error the result holds what was dropped before it.
 func Supersede(ctx context.Context, layers []Layer, changed []Change, deleted []string) (*SupersedeResult, error) {
@@ -130,6 +157,9 @@ func Supersede(ctx context.Context, layers []Layer, changed []Change, deleted []
 func supersede(ctx context.Context, layers []Layer, changed []Change, deleted []string, hk supersedeHooks) (*SupersedeResult, error) {
 	if hk.attrs == nil {
 		hk.attrs = kernelAttrs{}
+		if hk.privileged == nil {
+			hk.privileged = requireSysAdmin
+		}
 	}
 	if hk.keep <= 0 {
 		hk.keep = receipt.MaxSupersededEntries
@@ -171,6 +201,17 @@ func supersede(ctx context.Context, layers []Layer, changed []Change, deleted []
 	sort.Strings(sortedDeleted)
 	sortedDeleted = compact(sortedDeleted)
 
+	// Invariant: the opaque mark is read from the trusted namespace, where an
+	// unprivileged caller is told "no such attribute" for a mark that is
+	// there. Whenever a mark is going to be read (the host wrote something),
+	// the privilege is checked first, so that a missing capability is an
+	// error and never a supersede that silently left a directory hiding the
+	// host's version.
+	if hk.privileged != nil && len(sortedChanged) > 0 && len(layers) > 0 {
+		if err := hk.privileged(); err != nil {
+			return &SupersedeResult{Items: []receipt.SupersededV2{}}, fmt.Errorf("supersede: %w", err)
+		}
+	}
 	s := &superseder{ctx: ctx, hk: hk, res: &SupersedeResult{Items: []receipt.SupersededV2{}}}
 	var err error
 	if len(sortedChanged) > 0 || len(sortedDeleted) > 0 {
@@ -254,6 +295,12 @@ func (s *superseder) layer(l Layer, changed []Change, deleted []string) error {
 	case err != nil:
 		return err
 	case st.Mode&unix.S_IFMT != unix.S_IFDIR:
+		if len(changed) == 0 {
+			// A path the host removed has nothing to show, so the sandbox's
+			// replacement of the project directory stays when the host only
+			// deleted files.
+			return nil
+		}
 		// The sandbox replaced the project directory itself: everything the
 		// host has is hidden.
 		return s.dropHere(lf, Dir, ".", &st)
@@ -263,8 +310,14 @@ func (s *superseder) layer(l Layer, changed []Change, deleted []string) error {
 		return err
 	}
 	defer ws.Close()
-	if err := s.clearOpaque(ws, "."); err != nil {
-		return err
+	// Invariant: the project directory's opaque mark hides what the host
+	// wrote, never what it removed, so it is cleared only when the host wrote
+	// or replaced something. A sandbox that emptied the project directory
+	// keeps it empty when the host deletes one unrelated file.
+	if len(changed) > 0 {
+		if err := s.clearOpaque(ws, "."); err != nil {
+			return err
+		}
 	}
 	for _, c := range changed {
 		if err := s.ctx.Err(); err != nil {
