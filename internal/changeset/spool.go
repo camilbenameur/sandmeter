@@ -274,6 +274,11 @@ func (s *Spool) SaveImport(session ids.ID, canonical []byte) error {
 		return err
 	}
 	defer root.Close()
+	unlock, err := lockSpool(root, syscall.LOCK_SH)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	dir, err := s.openSession(root, session, true)
 	if err != nil {
 		return err
@@ -302,6 +307,14 @@ func (s *Spool) SaveExport(session ids.ID, seq uint64, envelope []byte, stream i
 		return err
 	}
 	defer root.Close()
+	// Invariant: while a set is being saved the directory of its session is
+	// not removed: the save holds the shared lock of the spool (see
+	// lockSpool), and a removal of the directory needs the exclusive one.
+	unlock, err := lockSpool(root, syscall.LOCK_SH)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	dir, err := s.openSession(root, session, true)
 	if err != nil {
 		return err
@@ -532,14 +545,76 @@ func (s *Spool) Discard(session ids.ID, seq uint64) error {
 			return fmt.Errorf("%w: remove %s: %v", ErrSpool, name, err)
 		}
 	}
-	left, err := listSession(dir, session)
+	// The directory goes only when nothing is being saved into the spool
+	// (the exclusive lock is free: a save that is under way holds the shared
+	// one, and its stream is a temporary file that no listing of sets shows)
+	// and no record or stream is left, complete or not.
+	unlock, err := lockSpool(root, syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if len(left) == 0 {
+	defer unlock()
+	left, err := hasSetFiles(dir)
+	if err != nil {
+		return err
+	}
+	if !left {
 		return removeSessionDir(root, dir, session)
 	}
 	return nil
+}
+
+// hasSetFiles reports whether the directory of a session holds a record or a
+// stream, whether or not the other half of the set is there.
+func hasSetFiles(dir *os.Root) (bool, error) {
+	d, err := dir.Open(".")
+	if err != nil {
+		return false, fmt.Errorf("%w: %v", ErrSpool, err)
+	}
+	names, err := d.Readdirnames(-1)
+	d.Close()
+	if err != nil {
+		return false, fmt.Errorf("%w: %v", ErrSpool, err)
+	}
+	for _, n := range names {
+		if _, _, ok := ParseSpoolFile(n); ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// lockSpool takes an advisory lock (flock) on the spool directory and returns
+// the function that releases it.
+//
+// Invariant: the directory of a session is removed only under the exclusive
+// lock, and every write into a session takes the shared one, so a removal
+// never runs while a save is under way: that would delete the import
+// manifest and the stream that is being written. Saves do not exclude each
+// other, and removal never waits: it asks with LOCK_NB and leaves the
+// directory when it is busy.
+func lockSpool(root *os.Root, how int) (func(), error) {
+	d, err := root.Open(".")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrSpool, err)
+	}
+	for {
+		err = syscall.Flock(int(d.Fd()), how)
+		if err != syscall.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		d.Close()
+		if err == syscall.EWOULDBLOCK {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: lock the spool: %v", ErrSpool, err)
+	}
+	return func() { d.Close() }, nil
 }
 
 // DiscardSession removes every set of a session and the session's directory.
@@ -549,6 +624,14 @@ func (s *Spool) DiscardSession(session ids.ID) error {
 		return err
 	}
 	defer root.Close()
+	unlock, err := lockSpool(root, syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return fmt.Errorf("%w: a change set is being saved into the spool: try again when it is done", ErrSpool)
+	}
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	dir, err := s.openSession(root, session, false)
 	if err != nil {
 		return err

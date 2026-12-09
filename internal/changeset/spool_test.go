@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/camilbenameur/sandmeter/internal/ids"
 	"github.com/camilbenameur/sandmeter/receipt"
@@ -238,5 +240,86 @@ func TestSetSaveFile(t *testing.T) {
 	r.Close()
 	if !bytes.Equal(got, b.stream) {
 		t.Error("the stream read back from the file differs")
+	}
+}
+
+// gate is a reader that says when it is first read and then waits to be
+// released, to hold a save in the middle of its stream.
+type gate struct {
+	r       io.Reader
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (g *gate) Read(p []byte) (int, error) {
+	g.once.Do(func() { close(g.started) })
+	<-g.release
+	return g.r.Read(p)
+}
+
+// TestDiscardKeepsTheSessionOfASaveUnderWay: discarding the only complete set
+// of a session while another one is being saved must not remove the
+// directory: it would take the import manifest and the stream that is being
+// written with it.
+func TestDiscardKeepsTheSessionOfASaveUnderWay(t *testing.T) {
+	w := newWorld(t)
+	b := w.build(t, sampleSpec(w))
+	sp := NewSpool(filepath.Join(t.TempDir(), "spool"))
+	saveSet(t, sp, w, b, 1)
+
+	g := &gate{r: bytes.NewReader(b.stream), started: make(chan struct{}), release: make(chan struct{})}
+	saved := make(chan error, 1)
+	go func() { saved <- sp.SaveExport(w.session, 2, b.env, g) }()
+	select {
+	case <-g.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the save did not start")
+	}
+	if err := sp.Discard(w.session, 1); err != nil {
+		t.Fatalf("discard: %v", err)
+	}
+	if err := sp.DiscardSession(w.session); !errors.Is(err, ErrSpool) {
+		t.Errorf("a session removed under a save: %v", err)
+	}
+	close(g.release)
+	if err := <-saved; err != nil {
+		t.Fatalf("the save that was under way: %v", err)
+	}
+	set, err := sp.Open(w.session, 2)
+	if err != nil {
+		t.Fatalf("the set that was saved cannot be opened: %v", err)
+	}
+	set.Close()
+	if _, err := sp.Open(w.session, 1); !errors.Is(err, ErrNotFound) {
+		t.Errorf("the discarded set: %v", err)
+	}
+	// With nothing under way, discarding the last set removes the session.
+	if err := sp.Discard(w.session, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(SpoolSessionDir(sp.Path(), w.session)); !os.IsNotExist(err) {
+		t.Errorf("the session directory is still there: %v", err)
+	}
+}
+
+// TestDiscardCountsAnOrphanStream: a stream whose record is not there yet is
+// not a set, but the session is not empty: its directory stays.
+func TestDiscardCountsAnOrphanStream(t *testing.T) {
+	w := newWorld(t)
+	b := w.build(t, sampleSpec(w))
+	sp := NewSpool(filepath.Join(t.TempDir(), "spool"))
+	saveSet(t, sp, w, b, 1)
+	sess := SpoolSessionDir(sp.Path(), w.session)
+	if err := os.WriteFile(filepath.Join(sess, SpoolStreamFile(2)), b.stream, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := sp.Discard(w.session, 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{SpoolImportFile, SpoolStreamFile(2)} {
+		if _, err := os.Lstat(filepath.Join(sess, n)); err != nil {
+			t.Errorf("%s was removed: %v", n, err)
+		}
 	}
 }
