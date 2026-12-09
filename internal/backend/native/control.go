@@ -83,10 +83,12 @@ type bootConfig struct {
 	// and reads each back through the descriptor it wrote through.
 	MaxInotifyInstances int64 `json:"max_inotify_instances"`
 	MaxInotifyWatches   int64 `json:"max_inotify_watches"`
-	// WallMS is the time left to the command when the supervisor sent this,
-	// in milliseconds, or 0 for no limit. The init keeps a clock of its own
-	// that runs a second longer than the supervisor's, a second line of
-	// defence for the case where the supervisor is stuck rather than gone.
+	// WallMS is the whole wall limit of the command, in milliseconds, or 0
+	// for no limit: not what is left of it. The init starts its clock when it
+	// releases the command (the supervisor starts its own at the same moment,
+	// when it sends the order), so set-up time is in neither. The init's clock
+	// runs a second longer than the supervisor's, a second line of defence for
+	// the case where the supervisor is stuck rather than gone.
 	WallMS int64 `json:"wall_ms,omitempty"`
 
 	// The command, as the second stage runs it.
