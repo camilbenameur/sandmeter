@@ -17,7 +17,8 @@ import (
 //   - A pattern with a slash is matched against the whole path, relative to
 //     the project directory and with "/" between components: "build/out"
 //     leaves out that one path and nothing of the same name elsewhere. A
-//     leading slash is allowed and means the same.
+//     leading slash anchors a single name the same way: "/build" leaves out
+//     the top-level build and not src/build.
 //   - A trailing slash restricts the pattern to directories: "node_modules/"
 //     leaves out directories of that name and not a file called
 //     node_modules.
@@ -51,6 +52,10 @@ func compileExcludes(patterns []string) (*matcher, error) {
 		p := raw
 		dirOnly := strings.HasSuffix(p, "/")
 		p = strings.TrimRight(p, "/")
+		// A pattern with a slash anywhere but the end is anchored to the
+		// project directory, a leading slash included: "/build" is the
+		// directory build at the top, and not every directory of that name.
+		whole := strings.Contains(p, "/")
 		p = strings.TrimLeft(p, "/")
 		if p == "" || p == "." || p == ".." || strings.ContainsRune(p, 0) {
 			return nil, fmt.Errorf("the exclude pattern %q matches nothing useful: write a name, a glob such as \"*.log\" or a path such as \"build/out\"", raw)
@@ -60,7 +65,7 @@ func compileExcludes(patterns []string) (*matcher, error) {
 		}
 		m.patterns = append(m.patterns, pattern{
 			glob:    p,
-			whole:   strings.Contains(p, "/"),
+			whole:   whole,
 			dirOnly: dirOnly,
 		})
 	}

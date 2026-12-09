@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -216,7 +217,7 @@ func (r *reader) refreshFile(ctx context.Context, tw *tar.Writer, n, o *node, st
 	}
 	defer f.Close()
 	if !sameStat(&sf.st, &st) {
-		return false, false, fmt.Errorf("%w: %s changed between the two reads of the refresh", ErrChanged, clip(n.rel))
+		return false, false, fmt.Errorf("%w: %s changed between the two reads of the refresh", ErrChanged, strconv.Quote(clip(n.rel)))
 	}
 	if err := tw.WriteHeader(tarHeader(n, n.size)); err != nil {
 		return false, false, fmt.Errorf("build the delta: %w", err)
@@ -226,7 +227,7 @@ func (r *reader) refreshFile(ctx context.Context, tw *tar.Writer, n, o *node, st
 		return false, false, err
 	}
 	if again != sum {
-		return false, false, fmt.Errorf("%w: %s changed between the two reads of the refresh", ErrChanged, clip(n.rel))
+		return false, false, fmt.Errorf("%w: %s changed between the two reads of the refresh", ErrChanged, strconv.Quote(clip(n.rel)))
 	}
 	return true, true, nil
 }

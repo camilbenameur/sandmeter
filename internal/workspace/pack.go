@@ -17,7 +17,6 @@ import (
 
 	"github.com/camilbenameur/sandmeter/internal/changeset"
 	"github.com/camilbenameur/sandmeter/internal/fsx"
-	"github.com/camilbenameur/sandmeter/receipt"
 )
 
 // ErrLimit is wrapped by the error of a pack or a refresh that went over one
@@ -372,10 +371,24 @@ func errText(err error) string {
 }
 
 // displayName returns a name as the user is shown it: as it is when it is
-// valid UTF-8, in its quoted form when it is not.
+// valid UTF-8 and every character in it prints, in its quoted ASCII form
+// otherwise. A project is not trusted, and its names go to a terminal in
+// Stats: a name that holds an escape sequence, a carriage return or a
+// character that reorders text must not reach the screen as it is.
 func displayName(rel string) string {
-	text, _ := receipt.EscapeName(rel)
-	return text
+	if utf8.ValidString(rel) {
+		plain := true
+		for _, r := range rel {
+			if !strconv.IsPrint(r) {
+				plain = false
+				break
+			}
+		}
+		if plain {
+			return rel
+		}
+	}
+	return strconv.QuoteToASCII(rel)
 }
 
 func join(dir, name string) string {
@@ -441,7 +454,7 @@ func (s *scanner) entry(f *os.File, fd int, dir, name string) (*node, error) {
 			return nil, err
 		}
 		if why := secretWhy(rel); why != "" {
-			s.stats.warn(Warning{Path: rel, Why: why})
+			s.stats.warn(Warning{Path: displayName(rel), Why: why})
 		}
 		s.nodes = append(s.nodes, n)
 	case unix.S_IFLNK:

@@ -530,6 +530,33 @@ func TestPackExcludes(t *testing.T) {
 	}
 }
 
+// A leading slash anchors a pattern to the project directory, as a slash
+// anywhere else does.
+func TestPackExcludeLeadingSlashIsAnchored(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "build/a.o", "x", 0o644)
+	write(t, dir, "src/build/b.o", "x", 0o644)
+	write(t, dir, "src/main.go", "x", 0o644)
+	write(t, dir, "top.log", "x", 0o644)
+	write(t, dir, "sub/top.log", "x", 0o644)
+	_, archive := mustPack(t, dir, Options{Exclude: []string{"/build", "/top.log"}})
+	got, _, _ := readArchive(t, archive)
+	have := map[string]bool{}
+	for _, n := range got {
+		have[n] = true
+	}
+	for _, bad := range []string{"build/", "build/a.o", "top.log"} {
+		if have[bad] {
+			t.Errorf("%s was not excluded: %v", bad, got)
+		}
+	}
+	for _, good := range []string{"src/build/", "src/build/b.o", "src/main.go", "sub/top.log"} {
+		if !have[good] {
+			t.Errorf("%s was excluded by a pattern anchored at the top: %v", good, got)
+		}
+	}
+}
+
 func TestPackRefusesAMalformedPattern(t *testing.T) {
 	for _, bad := range []string{"[", "", "/", "a[", ".."} {
 		_, err := Pack(context.Background(), t.TempDir(), Options{Exclude: []string{bad}}, io.Discard)

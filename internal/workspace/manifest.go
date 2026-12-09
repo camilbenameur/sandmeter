@@ -161,8 +161,10 @@ const (
 // Skip is one path that was left out of a pack, and why. Nothing is skipped
 // silently: the caller shows these to the user.
 type Skip struct {
-	// Path is the path relative to the project, slash separated. A name that
-	// is not valid UTF-8 is given in its quoted form.
+	// Path is the path relative to the project, slash separated, as it is
+	// shown to a person: a name that is not valid UTF-8, or that holds a
+	// character that does not print (an escape, a line break, a character
+	// that reorders text), is given in its quoted ASCII form.
 	Path string
 	// Reason is one of the Skip constants.
 	Reason string
@@ -172,7 +174,7 @@ type Skip struct {
 
 // Warning is a file that was packed and that looks like it holds a secret.
 type Warning struct {
-	// Path is the path relative to the project.
+	// Path is the path relative to the project, in the form of Skip.Path.
 	Path string
 	// Why says what such a file usually holds.
 	Why string
