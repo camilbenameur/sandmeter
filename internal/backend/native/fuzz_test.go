@@ -80,16 +80,18 @@ func FuzzReadFrame(f *testing.F) {
 // handle.
 func FuzzReadProc(f *testing.F) {
 	good := statusFile(5, 2, 1, caps.Mask(), true)
-	f.Add("0::"+testLeaf+"\n", "0 100000 65536\n", "0 100000 65536\n", good, good)
-	f.Add("1:cpu:/x\n", "", "", "", "")
-	f.Add("0::/a\n0::/b\n", "0 0 4294967295", "x", "PPid:\t5\nCapEff:\t4fb\n", "Seccomp:\tx\n")
-	f.Add("0::/\n", "  0   1   2  \n\n", "0 1 2", "CapAmb:\t"+strings.Repeat("f", 16)+"\nPPid:\t1\n", good)
-	f.Fuzz(func(t *testing.T, cgroup, uidMap, gidMap, status, taskStatus string) {
+	f.Add("0::"+testLeaf+"\n", "0 100000 65536\n", "0 100000 65536\n", good, good, limitsFile(nil), "500\n")
+	f.Add("1:cpu:/x\n", "", "", "", "", "", "")
+	f.Add("0::/a\n0::/b\n", "0 0 4294967295", "x", "PPid:\t5\nCapEff:\t4fb\n", "Seccomp:\tx\n", "Max core file size 1\n", "x")
+	f.Add("0::/\n", "  0   1   2  \n\n", "0 1 2", "CapAmb:\t"+strings.Repeat("f", 16)+"\nPPid:\t1\n", good, "Limit\nMax open files unlimited unlimited\n", "-1000")
+	f.Fuzz(func(t *testing.T, cgroup, uidMap, gidMap, status, taskStatus, limits, oom string) {
 		fsys := fstest.MapFS{
 			"cgroup":             {Data: []byte(cgroup)},
 			"uid_map":            {Data: []byte(uidMap)},
 			"gid_map":            {Data: []byte(gidMap)},
 			"status":             {Data: []byte(status)},
+			"limits":             {Data: []byte(limits)},
+			"oom_score_adj":      {Data: []byte(oom)},
 			"task/7/status":      {Data: []byte(taskStatus)},
 			"task/8/status":      {Data: []byte(status)},
 			"task/not-a-task/zz": {Data: []byte("x")},
@@ -99,6 +101,9 @@ func FuzzReadProc(f *testing.F) {
 			return
 		}
 		_ = p.check(expectation{Who: "x", Caps: caps.Mask(), Seccomp: 2, Parent: 5})
+		if lim, err := wantedLimits(noHardLimit); err == nil {
+			_ = p.check(expectation{Who: "x", Caps: caps.Mask(), Seccomp: 2, Parent: 5, Process: &processWant{Umask: 0o22, Limits: lim, OOMScoreAtLeast: 500, CleanSignals: true}})
+		}
 		_ = p.checkPlacement("x", testLeaf, 100000)
 		post := p.posture()
 		if post.Tasks == nil || *post.Tasks != len(p.Tasks) {

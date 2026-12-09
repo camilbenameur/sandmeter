@@ -78,11 +78,18 @@ func TestCheckDevice(t *testing.T) {
 }
 
 func TestNofileLimit(t *testing.T) {
+	var nofile processLimit
+	for _, l := range limitTable() {
+		if l.Resource == unix.RLIMIT_NOFILE {
+			nofile = l
+		}
+	}
 	for _, tc := range []struct{ hard, want uint64 }{
-		{1 << 20, 4096}, {4096, 4096}, {4097, 4096}, {1024, 1024}, {64, 64}, {0, 0},
+		{1 << 20, 4096}, {4096, 4096}, {4097, 4096}, {1024, 1024}, {64, 64}, {0, 0}, {unlimited, 4096},
 	} {
-		if got := nofileLimit(tc.hard); got != tc.want {
-			t.Errorf("hard %d: %d, want %d", tc.hard, got, tc.want)
+		soft, hard := limitFor(nofile, tc.hard)
+		if soft != tc.want || hard != tc.want {
+			t.Errorf("inherited hard limit %d: %d and %d, want %d for both", tc.hard, soft, hard, tc.want)
 		}
 	}
 }

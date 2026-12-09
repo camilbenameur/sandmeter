@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -64,6 +65,18 @@ func init() {
 // It never returns. It refuses to run without the handshake on its control
 // descriptor.
 func InitMain() {
+	// No goroutine dump if the runtime gives up: the init's standard error is
+	// the command's output, and a dump would hand the command the paths and
+	// the layout of the host's binary.
+	//
+	// Known limit: the runtime takes SIGSEGV, SIGBUS and SIGFPE for a real
+	// fault unless they were sent with kill or tgkill, and the syscall filter
+	// lets a command send them with rt_sigqueueinfo. A command can therefore
+	// make process 1 crash and so end its own sandbox. It cannot do more than
+	// that: the init exits, the kernel ends every process of the namespace,
+	// and the result is a command whose end the init never reported (reason
+	// init-lost). It chooses how it ends, not what it can reach.
+	debug.SetTraceback("none")
 	// Before anything else: every signal has a handler and none ends the
 	// program. A process of the sandbox can send process 1 only the signals
 	// it has a handler for, and the Go runtime installs a handler for most of
@@ -156,8 +169,9 @@ func runInit(f *os.File) int {
 
 // hardenProcess closes what the init inherited and sets its own limits: no
 // descriptor other than the control channel survives into the second stage,
-// the session keyring and the umask are the init's own, and the number of
-// open files and the size of a core dump are bounded.
+// the session keyring and the umask are the init's own, and every resource
+// limit, the nice value and the scheduling class are the table's, not the
+// host unit's (see hardening.go).
 func hardenProcess() error {
 	// Descriptors 0 to 2 are the command's streams and 3 is the control
 	// channel. Everything above is marked close-on-exec: the overlay on 4 is
@@ -171,21 +185,15 @@ func hardenProcess() error {
 	if err := joinFreshSessionKeyring(); err != nil {
 		return err
 	}
-	unix.Umask(0o22)
-	var lim unix.Rlimit
-	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &lim); err != nil {
-		return fmt.Errorf("read the limit of open files: %w", err)
+	unix.Umask(initUmask)
+	// The limits are the table's, never above what the supervisor was given
+	// (open files and core size among them: see limitTable), and the nice
+	// value and the scheduling class are the normal ones. The OOM score is
+	// set once the procfs of the sandbox is mounted.
+	if err := applyLimits(); err != nil {
+		return err
 	}
-	n := nofileLimit(lim.Max)
-	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: n, Max: n}); err != nil {
-		return fmt.Errorf("set the limit of open files: %w", err)
-	}
-	// 1 and not 0: a core pattern that pipes to a program is run for a limit
-	// of 0 on some kernels and not for 1.
-	if err := unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{Cur: 1, Max: 1}); err != nil {
-		return fmt.Errorf("limit core dumps: %w", err)
-	}
-	return nil
+	return hardenScheduling()
 }
 
 // overlayFD is the descriptor of the detached overlay that the supervisor
@@ -239,6 +247,9 @@ func buildSandboxRoot(cfg *bootConfig) (_ []sandbox.Setting, err error) {
 	settings, err := writeSettings(int(proc.Fd()), settingsFor(cfg))
 	if err != nil {
 		return nil, fmt.Errorf("kernel settings: %w", err)
+	}
+	if err := setOOMScore(int(proc.Fd())); err != nil {
+		return nil, err
 	}
 	if err := root.applyMasks(); err != nil {
 		return nil, err

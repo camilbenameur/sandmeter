@@ -25,6 +25,7 @@ type statusSets struct {
 func statusWith(ppid, seccomp, nnp int, sets statusSets, ambient bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Name:\tx\nUmask:\t0022\nState:\tS (sleeping)\nTgid:\t7\nPid:\t7\nPPid:\t%d\nUid:\t0\t0\t0\t0\n", ppid)
+	fmt.Fprintf(&b, "SigBlk:\t%016x\nSigIgn:\t%016x\n", 0, 0)
 	fmt.Fprintf(&b, "CapInh:\t%016x\nCapPrm:\t%016x\nCapEff:\t%016x\nCapBnd:\t%016x\n", sets.Inh, sets.Prm, sets.Eff, sets.Bnd)
 	if ambient {
 		fmt.Fprintf(&b, "CapAmb:\t%016x\n", sets.Amb)
@@ -47,6 +48,9 @@ func tree(cgroup string, ppid int, tasks map[string]string) fstest.MapFS {
 		"uid_map": {Data: []byte("         0     100000      65536\n")},
 		"gid_map": {Data: []byte("         0     100000      65536\n")},
 		"status":  {Data: []byte(statusFile(ppid, 2, 1, caps.Mask(), true))},
+		"limits":  {Data: []byte(limitsFile(nil))},
+		// The init sets 500: what a command starts with.
+		"oom_score_adj": {Data: []byte("500\n")},
 	}
 	for tid, status := range tasks {
 		fsys["task/"+tid+"/status"] = &fstest.MapFile{Data: []byte(status)}

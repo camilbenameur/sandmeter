@@ -38,7 +38,13 @@ type taskStatus struct {
 	// The capability sets as the kernel printed them, for the receipt.
 	rawInh, rawPrm, rawEff, rawBnd, rawAmb string
 
+	// Umask is the file creation mask of the process, and SigBlk and SigIgn
+	// the signals the task blocks and the process ignores.
+	Umask          uint64
+	SigBlk, SigIgn uint64
+
 	hasSeccomp, hasNNP, hasPPid, hasAmbient bool
+	hasUmask, hasSigBlk, hasSigIgn          bool
 }
 
 func (t taskStatus) hasCaps() bool {
@@ -54,8 +60,16 @@ type procRead struct {
 	UIDMap, GIDMap string
 	// PPid is the parent of the main task.
 	PPid int
+	// Main is the status of the main task, the one that executes the
+	// command: it is the thread whose signal mask a new program starts with.
+	Main taskStatus
 	// Tasks are the status of every task of the process.
 	Tasks []taskStatus
+	// Limits are the lines of the limits file, by name. They belong to the
+	// process, not to a task.
+	Limits map[string]limitPair
+	// OOMScoreAdj is the adjustment the OOM killer adds to the process.
+	OOMScoreAdj int
 }
 
 // readProc reads one process from its files.
@@ -97,6 +111,21 @@ func readProc(fsys fs.FS) (procRead, error) {
 		return p, errors.New("status: no PPid line")
 	}
 	p.PPid = main.PPid
+	p.Main = main
+	limits, err := read("limits")
+	if err != nil {
+		return p, err
+	}
+	if p.Limits, err = parseLimits(limits); err != nil {
+		return p, err
+	}
+	oom, err := read("oom_score_adj")
+	if err != nil {
+		return p, err
+	}
+	if p.OOMScoreAdj, err = strconv.Atoi(strings.TrimSpace(oom)); err != nil {
+		return p, fmt.Errorf("oom_score_adj is %q, not a number", strings.TrimSpace(oom))
+	}
 	entries, err := fs.ReadDir(fsys, "task")
 	if err != nil {
 		return p, fmt.Errorf("list the tasks: %w", err)
@@ -186,6 +215,17 @@ func parseStatus(text string) (taskStatus, error) {
 		case "CapAmb":
 			err = hex(&t.rawAmb, &t.Amb)
 			t.hasAmbient = err == nil
+		case "Umask":
+			t.Umask, err = strconv.ParseUint(val, 8, 32)
+			t.hasUmask = err == nil
+		case "SigBlk":
+			var raw string
+			err = hex(&raw, &t.SigBlk)
+			t.hasSigBlk = err == nil
+		case "SigIgn":
+			var raw string
+			err = hex(&raw, &t.SigIgn)
+			t.hasSigIgn = err == nil
 		}
 		if err != nil {
 			return t, fmt.Errorf("%s: %w", key, err)
@@ -242,6 +282,26 @@ type expectation struct {
 	// Parent is the parent the process must have, in the reader's pid
 	// namespace; 0 for no check.
 	Parent int
+	// Process, when set, says what the init sets on the whole process and
+	// not only on its tasks: see processWant.
+	Process *processWant
+}
+
+// processWant is what the first stage of the init sets on a process before
+// anything of the command runs, and that the kernel is asked to confirm: the
+// umask, every resource limit of the table, the OOM score adjustment and, for
+// the command, the signal state a new program starts with.
+type processWant struct {
+	Umask uint64
+	// Limits are the lines of the limits file, by name.
+	Limits map[string]limitPair
+	// OOMScoreAtLeast is the lowest adjustment the process may have.
+	OOMScoreAtLeast int
+	// CleanSignals says that no signal may be ignored by any task and none
+	// blocked by the main task, so that nothing of the launcher's signal state
+	// reaches the command. Other tasks of the second stage are Go threads, one
+	// of which may be new and not yet unblocked when it is read.
+	CleanSignals bool
 }
 
 // check compares the reading with the expectation and returns every
@@ -290,6 +350,9 @@ func (p procRead) check(want expectation) error {
 	if want.Parent != 0 && p.PPid != want.Parent {
 		bad = append(bad, fmt.Sprintf("%s has parent %d, want %d", want.Who, p.PPid, want.Parent))
 	}
+	if want.Process != nil {
+		bad = append(bad, p.checkProcess(want.Who, *want.Process)...)
+	}
 	if len(bad) == 0 {
 		return nil
 	}
@@ -315,4 +378,61 @@ func (p procRead) checkPlacement(who, leaf string, idBase uint32) error {
 		return nil
 	}
 	return errors.New(strings.Join(bad, "; "))
+}
+
+// checkProcess compares what belongs to the whole process with what the init
+// set, and returns each difference. A line the kernel always prints and that
+// is missing is a difference too.
+func (p procRead) checkProcess(who string, want processWant) []string {
+	var bad []string
+	switch {
+	case !p.Main.hasUmask:
+		bad = append(bad, who+" does not report its umask")
+	case p.Main.Umask != want.Umask:
+		bad = append(bad, fmt.Sprintf("%s has umask %04o, want %04o", who, p.Main.Umask, want.Umask))
+	}
+	names := make([]string, 0, len(want.Limits))
+	for name := range want.Limits {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		got, ok := p.Limits[name]
+		switch {
+		case !ok:
+			bad = append(bad, fmt.Sprintf("%s does not report the limit %q", who, name))
+		case got != want.Limits[name]:
+			bad = append(bad, fmt.Sprintf("%s has the limit %q at %s, want %s", who, name, formatLimit(got), formatLimit(want.Limits[name])))
+		}
+	}
+	if p.OOMScoreAdj < want.OOMScoreAtLeast {
+		bad = append(bad, fmt.Sprintf("%s has oom_score_adj %d, want at least %d", who, p.OOMScoreAdj, want.OOMScoreAtLeast))
+	}
+	if want.CleanSignals {
+		if !p.Main.hasSigBlk {
+			bad = append(bad, who+" does not report its blocked signals")
+		} else if p.Main.SigBlk != 0 {
+			bad = append(bad, fmt.Sprintf("%s blocks signals %016x, want none", who, p.Main.SigBlk))
+		}
+		for _, t := range p.Tasks {
+			switch {
+			case !t.hasSigIgn:
+				bad = append(bad, fmt.Sprintf("task %s of %s does not report its ignored signals", t.Tid, who))
+			case t.SigIgn != 0:
+				bad = append(bad, fmt.Sprintf("task %s of %s ignores signals %016x, want none", t.Tid, who, t.SigIgn))
+			}
+		}
+	}
+	return bad
+}
+
+// formatLimit writes a soft and a hard limit as the limits file does.
+func formatLimit(l limitPair) string {
+	v := func(x uint64) string {
+		if x == unlimited {
+			return "unlimited"
+		}
+		return strconv.FormatUint(x, 10)
+	}
+	return v(l.Soft) + "/" + v(l.Hard)
 }

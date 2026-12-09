@@ -621,11 +621,20 @@ func (r *runner) verifyArmed(initPID int, a *armedInfo, settings []sandbox.Setti
 	if err != nil {
 		return fmt.Errorf("read the command: %w", err)
 	}
+	// The limits the init set are the table's, capped by the hard limits it
+	// inherited from this process: the same ones, read here.
+	limits, err := wantedLimits(supervisorHardLimit)
+	if err != nil {
+		return err
+	}
+	initWant := processWant{Umask: initUmask, Limits: limits, OOMScoreAtLeast: oomScoreFloor}
+	workWant := initWant
+	workWant.CleanSignals = true
 	if err := errors.Join(
 		init.checkPlacement("the init", leafPath, spec.IDBase),
-		init.check(expectation{Who: "the init", Caps: caps.InitMask(), Seccomp: 0, Parent: os.Getpid()}),
+		init.check(expectation{Who: "the init", Caps: caps.InitMask(), Seccomp: 0, Parent: os.Getpid(), Process: &initWant}),
 		work.checkPlacement("the command", leafPath, spec.IDBase),
-		work.check(expectation{Who: "the command", Caps: caps.Mask(), Seccomp: seccompMode, Parent: initPID}),
+		work.check(expectation{Who: "the command", Caps: caps.Mask(), Seccomp: seccompMode, Parent: initPID, Process: &workWant}),
 	); err != nil {
 		return err
 	}
