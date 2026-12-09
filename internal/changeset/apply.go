@@ -42,6 +42,7 @@ import (
 	"os"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -283,10 +284,41 @@ func (a *applier) outcome(it Item, r Reason, detail string) Outcome {
 
 var umaskMu sync.Mutex
 
-// processUmask returns the umask of the process. The umask can only be read
-// by setting it, so it is set to the strictest value that matters while it is
-// read, never to a looser one, and put back at once.
+// processUmask returns the umask of the process.
+//
+// Linux 4.7 and later report it in /proc/self/status, which changes nothing.
+// Reading it any other way means setting it, which changes the state of the
+// whole process for a moment: a file that another thread creates in that
+// moment gets the wrong mode. So the report is used, and the set-and-restore
+// is the fallback for a kernel or a /proc that does not give it.
 func processUmask() fs.FileMode {
+	if b, err := os.ReadFile("/proc/self/status"); err == nil {
+		if m, ok := parseUmask(b); ok {
+			return m
+		}
+	}
+	return umaskBySetting()
+}
+
+// parseUmask finds the "Umask:" line of a /proc status file.
+func parseUmask(status []byte) (fs.FileMode, bool) {
+	for _, line := range strings.Split(string(status), "\n") {
+		v, ok := strings.CutPrefix(line, "Umask:")
+		if !ok {
+			continue
+		}
+		n, err := strconv.ParseUint(strings.TrimSpace(v), 8, 32)
+		if err != nil || n > 0o777 {
+			return 0, false
+		}
+		return fs.FileMode(n), true
+	}
+	return 0, false
+}
+
+// umaskBySetting reads the umask by setting it to the strictest value that
+// matters, never to a looser one, and putting it back at once.
+func umaskBySetting() fs.FileMode {
 	umaskMu.Lock()
 	defer umaskMu.Unlock()
 	old := syscall.Umask(0o077)

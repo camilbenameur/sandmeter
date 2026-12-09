@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -418,12 +419,70 @@ func TestAnAdditionGetsTheUmask(t *testing.T) {
 	}
 }
 
-// TestProcessUmask reads the umask of the process without changing it.
+// TestProcessUmask reads the umask of the process without changing it: files
+// that another goroutine creates while it is read get the mode the umask
+// gives, never the stricter one that a set-and-restore would show for a
+// moment.
 func TestProcessUmask(t *testing.T) {
-	a := processUmask()
-	b := processUmask()
-	if a != b || a&^0o777 != 0 {
-		t.Errorf("umask %o then %o", a, b)
+	old := syscall.Umask(0o027)
+	defer syscall.Umask(old)
+	if got := processUmask(); got != 0o027 {
+		t.Fatalf("umask %o, want 027", got)
+	}
+	if got := umaskBySetting(); got != 0o027 {
+		t.Fatalf("the fallback reads %o, want 027", got)
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				processUmask()
+			}
+		}
+	}()
+	dir := t.TempDir()
+	for i := 0; i < 3000; i++ {
+		p := filepath.Join(dir, strconv.Itoa(i))
+		if err := os.WriteFile(p, nil, 0o666); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o640 {
+			close(stop)
+			<-done
+			t.Fatalf("a file created while the umask was read has mode %v, want -rw-r-----", fi.Mode().Perm())
+		}
+	}
+	close(stop)
+	<-done
+}
+
+func TestParseUmask(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		want fs.FileMode
+		ok   bool
+	}{
+		{"Name:\tx\nUmask:\t0022\nState:\tS\n", 0o022, true},
+		{"Umask:\t077", 0o077, true},
+		{"Umask:\t0\n", 0, true},
+		{"Name:\tx\n", 0, false},
+		{"Umask:\tzz\n", 0, false},
+		{"Umask:\t01777\n", 0, false},
+		{"", 0, false},
+	} {
+		got, ok := parseUmask([]byte(c.in))
+		if got != c.want || ok != c.ok {
+			t.Errorf("%q: %o, %v; want %o, %v", c.in, got, ok, c.want, c.ok)
+		}
 	}
 }
 
