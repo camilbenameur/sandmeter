@@ -23,7 +23,12 @@ const (
 	// each rule. Releases before it would answer EPERM to every refused call,
 	// where the profiles answer ENOSYS to the calls they do not know: a
 	// program that falls back when a call is absent (a C library that tries
-	// clone3 first) would then fail instead.
+	// clone3 first) would then fail instead. The last was checked in the
+	// upstream tags: runsc/specutils/seccomp of release-20261005.0 maps
+	// every errno action to EPERM, and the same file of release-20261012.0
+	// takes the number of the rule or of the profile. Only release-20261019.0,
+	// the one the project's CI job installs, has been run: the floor is the
+	// release the source shows, not one that was observed.
 	DefaultMinRelease = "release-20261012.0"
 
 	// DefaultPlatform is the runsc platform used when Config.Platform names
