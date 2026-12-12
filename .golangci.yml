@@ -17,8 +17,18 @@ linters:
     - errorlint
     - gosec
     - nilerr
+    - revive
     - unconvert
   settings:
+    revive:
+      # Only the rules that hold what the review used to ask for by hand:
+      # every package explains its design, and every exported identifier
+      # says what it is for.
+      rules:
+        - name: package-comments
+        - name: exported
+          arguments:
+            - disable-stuttering-check
     errorlint:
       # Only the comparisons and the type assertions on errors are checked.
       # An error is formatted with %v, and not wrapped with %w, in many
@@ -77,6 +87,12 @@ linters:
     presets:
       - std-error-handling
     rules:
+      # The constants of an enumeration are documented as "Name: what it
+      # means", the form of the whole tree: what is enforced is that the
+      # comment exists, not the first word of its sentence.
+      - linters:
+          - revive
+        text: should be of the form
       # The fields of the structures of the kernel (Stat_t, Statfs_t) have
       # the types of the architecture: int32 on some, int64 on others. The
       # conversion that looks unnecessary on the machine of the linter is
