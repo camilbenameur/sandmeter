@@ -171,6 +171,28 @@ func TestWhatTheFetcherWritesOnItsStandardErrorIsQuoted(t *testing.T) {
 	}
 }
 
+// A fetcher that crashed writes the reason first and a long dump after it:
+// the text keeps both ends.
+func TestTheTextOfAFetcherThatCrashedKeepsItsFirstWords(t *testing.T) {
+	tl := &tail{max: 64}
+	tl.Write([]byte("fatal error: the reason\n"))
+	for range 50 {
+		tl.Write([]byte("goroutine 1 [running]: frame frame frame\n"))
+	}
+	tl.Write([]byte("the very end"))
+	got := tl.text()
+	for _, want := range []string{"fatal error: the reason", "[...]", "the very end"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("text = %q, want it to contain %q", got, want)
+		}
+	}
+	short := &tail{max: 64}
+	short.Write([]byte("brief"))
+	if got := short.text(); got != `: "brief"` {
+		t.Errorf("a short text is %q", got)
+	}
+}
+
 // slowExit is a fetcher that ends only when it is killed.
 type slowExit struct {
 	killed chan struct{}

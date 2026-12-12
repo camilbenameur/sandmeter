@@ -3,6 +3,7 @@ package testhost
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -113,8 +114,8 @@ func TestMainThroughTheExportedFunction(t *testing.T) {
 			cmd.Stderr = &stderr
 			got := 0
 			if err := cmd.Run(); err != nil {
-				ee, ok := err.(*exec.ExitError)
-				if !ok {
+				var ee *exec.ExitError
+				if !errors.As(err, &ee) {
 					t.Fatal(err)
 				}
 				got = ee.ExitCode()

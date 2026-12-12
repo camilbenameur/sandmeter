@@ -78,7 +78,6 @@ func serve(t *testing.T, layers [][]byte, stall chan struct{}) (ref string, stal
 	t.Helper()
 	var ls []mutate.Addendum
 	for _, b := range layers {
-		b := b
 		l, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil })
 		if err != nil {
 			t.Fatal(err)

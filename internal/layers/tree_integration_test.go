@@ -646,6 +646,12 @@ func TestRootDetachedRootIsHandedToAnotherNamespace(t *testing.T) {
 	rtRequire(t)
 	layers := rtLayers(t, 2)
 	tree := rtTree(t, Config{Image: layers})
+	// The directory that holds the tree is the state directory of the test:
+	// closed to everybody but root, as in the product. t.TempDir makes its
+	// numbered subdirectories open.
+	if err := os.Chmod(filepath.Dir(tree.dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	m := rtMount(t, tree)
 	root, err := m.OpenRoot()
 	if err != nil {
@@ -661,6 +667,13 @@ func TestRootDetachedRootIsHandedToAnotherNamespace(t *testing.T) {
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
 		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: int(idBase), Size: 1}},
 		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: int(idBase), Size: 1}},
+		// The parent is host root, which the maps leave out. Without a
+		// setuid the helper would keep the kuid of the host's root, "nobody"
+		// by name but the owner of the state directory all the same, and
+		// the kernel would let it in. The native backend does the same to
+		// become root of its namespace.
+		Credential:                 &syscall.Credential{Uid: 0, Gid: 0, Groups: []uint32{}},
+		GidMappingsEnableSetgroups: true,
 	}
 	out, err := cmd.CombinedOutput()
 	root.Close() // the helper holds it now, or never will

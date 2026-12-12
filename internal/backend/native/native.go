@@ -301,7 +301,7 @@ func (r *run) exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 	cleanups = append(cleanups, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		cg.Remove(ctx)
+		_ = cg.Remove(ctx)
 	})
 	cgDir, err := cg.Open()
 	if err != nil {
@@ -364,8 +364,8 @@ func (r *run) exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 	waited := false
 	cleanups = append(cleanups, func() {
 		if !waited {
-			cmd.Process.Kill()
-			cmd.Wait()
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
 		}
 	})
 
@@ -374,7 +374,7 @@ func (r *run) exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 	killAll := func() {
 		kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		cg.Kill(kctx)
+		_ = cg.Kill(kctx)
 	}
 	var timer *time.Timer
 	if spec.Limits.Wall > 0 {
@@ -433,7 +433,7 @@ func (r *run) exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 
 	// Kill anything that escaped the PID 1 lifetime rule (should be nothing).
 	kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	cg.Kill(kctx)
+	_ = cg.Kill(kctx)
 	cancel()
 
 	res.Stdout, res.StdoutTruncated = stdout.Bytes(), stdout.Truncated()

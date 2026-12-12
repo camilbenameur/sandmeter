@@ -112,7 +112,7 @@ func (s *Store) Pull(ctx context.Context, ref string) (Image, error) {
 	if err != nil {
 		f.Kill()
 		if werr := f.Wait(); werr != nil {
-			err = fmt.Errorf("%w (%v)", err, werr)
+			err = fmt.Errorf("%w (%w)", err, werr)
 		}
 		// The context is what ended the pull when it is done, whatever the
 		// stream said about it: a killed fetcher leaves a short stream, and
@@ -441,7 +441,7 @@ func (p *pull) checkSpace(v *verified, dirs []string) error {
 	if err != nil {
 		return err
 	}
-	free := int64(st.Bavail) * int64(st.Bsize)
+	free := int64(st.Bavail) * int64(st.Bsize) //nolint:unconvert // Bsize is not an int64 on every architecture
 	// free-floor, not need+floor: need can be as large as an int64.
 	if free-p.lim.MinFreeBytes < need {
 		return fmt.Errorf("not enough free space for %s in %s: the layers to download are %d bytes, %d bytes are free and %d must stay free; free some space, or move the store to a larger filesystem",
@@ -490,7 +490,7 @@ func (p *pull) checkFloor(layer string, pending int64) error {
 		return err
 	}
 	// free-pending cannot overflow: free is not negative and pending is.
-	if free := int64(st.Bavail) * int64(st.Bsize); free-pending < p.lim.MinFreeBytes {
+	if free := int64(st.Bavail) * int64(st.Bsize); free-pending < p.lim.MinFreeBytes { //nolint:unconvert // Bsize is not an int64 on every architecture
 		return fmt.Errorf("not enough free space in %s while layer %s of %s is extracted: %d bytes are free, the next file takes %d and %d must stay free; the layer is larger than the manifest says. Free some space, or move the store to a larger filesystem",
 			dir, layer, p.ref, free, pending, p.lim.MinFreeBytes)
 	}
@@ -562,7 +562,7 @@ func (p *pull) layer(ctx context.Context, i int, hexID, dir string, budget int64
 	if err != nil {
 		return LayerStats{}, false, fmt.Errorf("create the temporary layer: %w", err)
 	}
-	defer removeTree(tmp)
+	defer func() { _ = removeTree(tmp) }()
 	// The top of the layer is a directory of the sandbox like the ones that
 	// extraction creates for the archive: root of the sandbox, mode 0755,
 	// unless the archive has an entry for it, which has the last word.
@@ -891,7 +891,7 @@ func waitForExit(f Fetcher, grace time.Duration) error {
 		return err
 	case <-t.C:
 		f.Kill()
-		<-ended
+		<-ended //nolint:errcheck // the fetcher was killed: how it ended no longer matters
 		return fmt.Errorf("the image fetcher said it was done and did not exit within %v; it was killed", grace)
 	}
 }

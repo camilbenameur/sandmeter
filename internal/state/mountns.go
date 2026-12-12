@@ -162,7 +162,7 @@ func enterPrivateMountNS(h mountNSHost) error {
 // returns its exit status once it ended: 128 plus the signal number when a
 // signal ended it, as a shell reports it.
 func reexecInNewMountNS() (int, error) {
-	cmd := exec.Command("/proc/self/exe", os.Args[1:]...)
+	cmd := exec.Command("/proc/self/exe", os.Args[1:]...) //nolint:gosec // re-runs this very program with its own arguments
 	cmd.Args[0] = os.Args[0]
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Env = append(os.Environ(), guardEnv+"=1")

@@ -203,10 +203,10 @@ func readLine(r *bufio.Reader, max int) ([]byte, error) {
 		if err == nil {
 			return bytes.TrimSuffix(line, []byte("\n")), nil
 		}
-		if err == bufio.ErrBufferFull {
+		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
-		if err == io.EOF && len(line) > 0 {
+		if errors.Is(err, io.EOF) && len(line) > 0 {
 			return nil, io.ErrUnexpectedEOF
 		}
 		return nil, err

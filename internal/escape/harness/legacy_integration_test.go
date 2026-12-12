@@ -6,6 +6,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -66,6 +68,16 @@ func TestLegacySuiteOnNative(t *testing.T) {
 	work := t.TempDir()
 	openChain(t, work)
 	testhost.AssertClean(t, testhost.Scope{StateRoots: []string{state, work}})
+	// The native backend makes a directory of its own in the state
+	// directory and keeps it. It is removed here, and an error says it was
+	// not empty: a session left in it is what the comparison of the host is
+	// there to find. Registered after AssertClean, so that it runs first.
+	nativeState := filepath.Join(state, "native")
+	t.Cleanup(func() {
+		if err := os.Remove(nativeState); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("the native backend left something in its state directory: %v", err)
+		}
+	})
 
 	// A static probe for this machine, built the way the documents say.
 	root, err := filepath.Abs(filepath.Join("..", "..", ".."))

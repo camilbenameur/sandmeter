@@ -612,7 +612,7 @@ func (b *body) Read(p []byte) (int, error) {
 	if b.capped && b.read > b.limit {
 		return n, fmt.Errorf("the body is longer than the %d bytes allowed", b.limit)
 	}
-	if err != nil && err != io.EOF && b.timedOut.Load() {
+	if err != nil && !errors.Is(err, io.EOF) && b.timedOut.Load() {
 		err = fmt.Errorf("the registry sent nothing for %v: %w", b.idle, err)
 	}
 	return n, err

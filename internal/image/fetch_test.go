@@ -126,7 +126,7 @@ func TestFrames(t *testing.T) {
 			t.Fatalf("next = %q, %v; want %q", typ, err, want)
 		}
 	}
-	if _, _, err := r.next(); err != io.EOF {
+	if _, _, err := r.next(); !errors.Is(err, io.EOF) {
 		t.Errorf("at the end: %v", err)
 	}
 
@@ -173,7 +173,7 @@ func TestReadLineIsBounded(t *testing.T) {
 	if _, err := readLine(bufio.NewReaderSize(strings.NewReader("no newline"), 16), 100); err == nil {
 		t.Error("a line without its newline was read")
 	}
-	if _, err := readLine(bufio.NewReaderSize(strings.NewReader(""), 16), 100); err != io.EOF {
+	if _, err := readLine(bufio.NewReaderSize(strings.NewReader(""), 16), 100); !errors.Is(err, io.EOF) {
 		t.Errorf("an empty stream: %v", err)
 	}
 }

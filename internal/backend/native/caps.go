@@ -38,7 +38,7 @@ func KeptCapabilityNames() []string {
 func capLast() (uintptr, error) {
 	b, err := os.ReadFile("/proc/sys/kernel/cap_last_cap")
 	if err != nil {
-		return 0, fmt.Errorf("%w: %v", errNoCapLast, err)
+		return 0, fmt.Errorf("%w: %w", errNoCapLast, err)
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
 	if err != nil || n < 0 || n > 63 {

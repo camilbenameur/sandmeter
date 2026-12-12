@@ -2,6 +2,7 @@ package egress
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -98,11 +99,11 @@ func TestReadHead(t *testing.T) {
 				buf, n, err := readHead(r, tc.max)
 				switch {
 				case tc.tooBig:
-					if err != errHeadTooLarge || len(buf) > tc.max {
+					if !errors.Is(err, errHeadTooLarge) || len(buf) > tc.max {
 						t.Errorf("read %d bytes, error %v; want errHeadTooLarge within %d bytes", len(buf), err, tc.max)
 					}
 				case tc.eof:
-					if err != io.EOF || string(buf) != tc.in {
+					if !errors.Is(err, io.EOF) || string(buf) != tc.in {
 						t.Errorf("got %q, %v; want everything that was sent and io.EOF", buf, err)
 					}
 				default:

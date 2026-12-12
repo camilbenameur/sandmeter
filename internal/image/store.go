@@ -818,7 +818,7 @@ func lockFile(ctx context.Context, path string) (func(), error) {
 			if err == nil {
 				break
 			}
-			if err != unix.EWOULDBLOCK && err != unix.EINTR {
+			if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
 				f.Close()
 				return nil, fmt.Errorf("lock %s: %w", path, err)
 			}
@@ -980,7 +980,7 @@ func sweepTempFiles(dir string, cutoff, corruptCutoff time.Time) {
 			continue
 		}
 		name := e.Name()
-		limit := time.Time{}
+		var limit time.Time
 		switch {
 		case strings.HasPrefix(name, ".") && strings.Contains(name, ".tmp-"):
 			limit = cutoff

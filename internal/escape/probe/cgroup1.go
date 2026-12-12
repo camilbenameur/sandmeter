@@ -1,6 +1,7 @@
 package probe
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -79,7 +80,8 @@ func runCgroup1Agent(args []string) []check {
 			mounted = c
 			break
 		}
-		errno, _ := err.(unix.Errno)
+		var errno unix.Errno
+		_ = errors.As(err, &errno)
 		errs = append(errs, mountError{c, errno})
 	}
 	if mounted == "" {

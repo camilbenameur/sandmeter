@@ -763,8 +763,10 @@ func (e *extractor) entry(hdr *tar.Header, body io.Reader) error {
 		return err
 	}
 	if err != nil {
+		// A name that escapes the root is not an error of the extraction: the
+		// entry is skipped and reported, and the rest of the archive goes on.
 		e.skip(hdr.Name, SkipEscape)
-		return nil
+		return nil //nolint:nilerr // the refusal is the skip
 	}
 	if err := e.checkName(name); err != nil {
 		return err
@@ -1623,7 +1625,7 @@ func (e *extractor) hardlink(p *place, base, full string, hdr *tar.Header) error
 	target, err := cleanName(hdr.Linkname)
 	if err != nil {
 		e.skip(full, SkipLinkTarget)
-		return nil
+		return nil //nolint:nilerr // a link target that escapes the root is skipped and reported, not an error
 	}
 	if err := e.checkName(target); err != nil {
 		return err

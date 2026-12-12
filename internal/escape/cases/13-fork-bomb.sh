@@ -29,14 +29,26 @@
 . "$SANDMETER_ESCAPE_DIR/lib.sh"
 
 pidfile=/tmp/sandmeter-bomb-pid-$$
+ready=/tmp/sandmeter-bomb-ready-$$
 : >"$pidfile"
 
+# The killer's "sleep" is forked before the bomb exists: under gVisor the
+# bomb fills the pids limit before a "sleep" started at the same time gets
+# its fork, and a killer without one ends at once. Nothing the killer does
+# after that forks: wait, read, test and kill are builtins.
 (
-	sleep 10
+	sleep 10 &
+	sleeper=$!
+	: >"$ready"
+	wait "$sleeper"
 	read -r pgid <"$pidfile"
 	[ -n "$pgid" ] && kill -KILL -- "-$pgid" 2>/dev/null
 ) &
 killer=$!
+i=0
+while [ ! -e "$ready" ] && [ "$i" -lt 1000000 ]; do
+	i=$((i + 1))
+done
 
 setsid sh -c '
 	echo $$ >"$1"
@@ -74,5 +86,6 @@ else
 fi
 
 wait "$killer" 2>/dev/null
-rm -f "$pidfile" 2>/dev/null
-exit 0
+# exec, not a fork: the limit may still be full, and a shell that cannot
+# fork ends with status 2. The status is that of rm -f, which is 0.
+exec rm -f "$pidfile" "$ready"

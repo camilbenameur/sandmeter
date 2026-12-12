@@ -343,7 +343,7 @@ func (s *Suite) inSandbox(ctx context.Context, spec Spec, c escape.Case, ev *esc
 		defer cancel()
 		return sb.Stop(stopCtx)
 	}
-	defer stop()
+	defer func() { _ = stop() }()
 
 	run := func(argv ...string) (Result, error) {
 		res, err := sb.Run(ctx, argv)

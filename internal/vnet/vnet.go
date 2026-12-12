@@ -88,7 +88,7 @@ func Setup(ctx context.Context, stateDir string, ns netns.NsHandle, dests []netp
 	veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: vp.host, MTU: 1500}, PeerName: peer}
 	// A stale pair from a crashed run would make LinkAdd fail; remove it.
 	if old, err := netlink.LinkByName(vp.host); err == nil {
-		netlink.LinkDel(old)
+		_ = netlink.LinkDel(old)
 	}
 	if err := netlink.LinkAdd(veth); err != nil {
 		return vp, fmt.Errorf("add veth: %w", err)
@@ -154,11 +154,11 @@ func prefixToIPNet(p netip.Prefix) *net.IPNet {
 // Deleting the host end deletes both ends.
 func (vp *Pair) Close() {
 	if vp.applied {
-		netpolicy.Delete(context.Background(), vp.Table)
+		_ = netpolicy.Delete(context.Background(), vp.Table)
 	}
 	if vp.created {
 		if l, err := netlink.LinkByName(vp.host); err == nil {
-			netlink.LinkDel(l)
+			_ = netlink.LinkDel(l)
 		}
 	}
 	if vp.lock != "" {

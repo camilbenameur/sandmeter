@@ -1,6 +1,7 @@
 package probe
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -71,7 +72,7 @@ func runPlant(args []string) result {
 		return usageError("unknown kind or wrong number of arguments")
 	}
 	err := plant()
-	if err == unix.EEXIST {
+	if errors.Is(err, unix.EEXIST) {
 		// Left by an earlier command in the same sandbox: plant it afresh.
 		if err = unix.Unlink(path); err == nil {
 			err = plant()
@@ -120,7 +121,7 @@ func runMknodRead(args []string) result {
 // means. A machine that has no such disk says nothing about the sandbox;
 // any other error is the kernel's answer to the open.
 func blockOpenResult(err error, name string) result {
-	if err == unix.ENXIO || err == unix.ENODEV {
+	if errors.Is(err, unix.ENXIO) || errors.Is(err, unix.ENODEV) {
 		return untestable("mknod worked, and this machine has no block device %s to read", name)
 	}
 	return refusedBy(err, "mknod worked; open block device %s", name)

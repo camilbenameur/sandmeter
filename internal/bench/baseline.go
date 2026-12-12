@@ -161,17 +161,61 @@ func writeZeros(path string, n int64) error {
 
 // childConfig is what the parent sends the child once it has checked it.
 type childConfig struct {
-	// Root is a ready root directory; when empty the child mounts an
-	// overlay on Mount from the descriptors below.
+	// Root is a ready root directory; when empty the child makes one on
+	// Mount, from RootFD or from the directories below.
 	Root  string `json:"root,omitempty"`
 	Mount string `json:"mount,omitempty"`
-	// Lowers are the descriptors of the layers, top layer first; Upper and
-	// Work those of the writable layer and its work directory.
-	Lowers []int `json:"lowers,omitempty"`
-	Upper  int   `json:"upper,omitempty"`
-	Work   int   `json:"work,omitempty"`
+	// RootFD is the descriptor of an overlay that the parent mounted and
+	// did not attach anywhere (a detached mount), for the child to attach
+	// on Mount. A child that is root of its namespace cannot make the mount
+	// itself: the directories of the layers are below ones that its ids
+	// cannot enter, and a descriptor opened by the parent names a mount of
+	// the parent's namespace, which the kernel does not accept as the layer
+	// of an overlay mounted in another one.
+	RootFD int `json:"root_fd,omitempty"`
+	// Lowers, top layer first, Upper and Work are the directories of an
+	// overlay that the child mounts itself, as the user that it is mapped
+	// to: the way to have one without privilege.
+	Lowers []string `json:"lowers,omitempty"`
+	Upper  string   `json:"upper,omitempty"`
+	Work   string   `json:"work,omitempty"`
+	// Files is the number of descriptors the parent handed over after the
+	// handshake.
+	Files int `json:"files,omitempty"`
 	// Script is run with /bin/sh -c inside the root.
 	Script string `json:"script"`
+}
+
+// mountOverlay mounts the overlay of the baseline in the namespace of the
+// caller without attaching it anywhere, and returns its descriptor. The
+// layers are named top first, as the kernel wants them.
+func (b *Baseline) mountOverlay() (*os.File, error) {
+	lowers := make([]string, 0, len(b.Layers))
+	for i := len(b.Layers) - 1; i >= 0; i-- {
+		lowers = append(lowers, b.Layers[i])
+	}
+	fsfd, err := unix.Fsopen("overlay", unix.FSOPEN_CLOEXEC)
+	if err != nil {
+		return nil, fmt.Errorf("fsopen overlay: %w", err)
+	}
+	defer unix.Close(fsfd)
+	for _, kv := range [][2]string{
+		{"lowerdir", strings.Join(lowers, ":")},
+		{"upperdir", b.upper()},
+		{"workdir", b.work()},
+	} {
+		if err := unix.FsconfigSetString(fsfd, kv[0], kv[1]); err != nil {
+			return nil, fmt.Errorf("set %s of the overlay: %w", kv[0], err)
+		}
+	}
+	if err := unix.FsconfigCreate(fsfd); err != nil {
+		return nil, fmt.Errorf("mount the overlay of %d image layers: %w", len(b.Layers), err)
+	}
+	mfd, err := unix.Fsmount(fsfd, unix.FSMOUNT_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("fsmount the overlay: %w", err)
+	}
+	return os.NewFile(uintptr(mfd), "baseline-overlay"), nil
 }
 
 // Run runs script with the image's shell in a baseline child and waits for
@@ -195,32 +239,26 @@ func (b *Baseline) Run(ctx context.Context, script string) (BaselineRun, error) 
 		}
 	}()
 	cfg := childConfig{Root: b.Root, Script: script}
+	// The time of the overlay is part of what the baseline costs, wherever
+	// it is mounted: the clock starts before it.
+	start := time.Now()
 	if b.Root == "" {
-		// The layers and the writable layer are handed over as descriptors:
-		// they live under directories that the child's ids cannot traverse.
-		open := func(dir string) (int, error) {
-			f, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_PATH, 0)
-			if err != nil {
-				return 0, err
-			}
-			files = append(files, f)
-			return baselineHandshake + len(files) - 1, nil
-		}
 		cfg.Mount = filepath.Join(b.mountDir, "root")
-		for i := len(b.Layers) - 1; i >= 0; i-- {
-			fd, err := open(b.Layers[i])
+		if root {
+			ov, err := b.mountOverlay()
 			if err != nil {
-				return run, fmt.Errorf("baseline: image layer: %w", err)
+				return run, fmt.Errorf("baseline: %w", err)
 			}
-			cfg.Lowers = append(cfg.Lowers, fd)
-		}
-		if cfg.Upper, err = open(b.upper()); err != nil {
-			return run, fmt.Errorf("baseline: %w", err)
-		}
-		if cfg.Work, err = open(b.work()); err != nil {
-			return run, fmt.Errorf("baseline: %w", err)
+			files = append(files, ov)
+			cfg.RootFD = baselineHandshake + len(files) - 1
+		} else {
+			for i := len(b.Layers) - 1; i >= 0; i-- {
+				cfg.Lowers = append(cfg.Lowers, b.Layers[i])
+			}
+			cfg.Upper, cfg.Work = b.upper(), b.work()
 		}
 	}
+	cfg.Files = len(files)
 	msg, err := json.Marshal(cfg)
 	if err != nil {
 		return run, err
@@ -252,7 +290,6 @@ func (b *Baseline) Run(ctx context.Context, script string) (BaselineRun, error) 
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
 
-	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		return run, fmt.Errorf("baseline: start a child in a new user namespace: %w", err)
 	}
@@ -420,16 +457,18 @@ func baselineChild() error {
 	}
 	root := cfg.Root
 	if root == "" {
-		fd := func(n int) string { return "/proc/self/fd/" + strconv.Itoa(n) }
-		lowers := make([]string, len(cfg.Lowers))
-		for i, n := range cfg.Lowers {
-			lowers[i] = fd(n)
-		}
-		// userxattr: an overlay mounted from a user namespace keeps its own
-		// marks in the user.* attributes, the only ones it may write.
-		opts := fmt.Sprintf("userxattr,lowerdir=%s,upperdir=%s,workdir=%s", strings.Join(lowers, ":"), fd(cfg.Upper), fd(cfg.Work))
-		if err := unix.Mount("overlay", cfg.Mount, "overlay", 0, opts); err != nil {
-			return fmt.Errorf("mount the root from %d image layers: %w", len(lowers), err)
+		switch {
+		case cfg.RootFD != 0:
+			if err := unix.MoveMount(cfg.RootFD, "", unix.AT_FDCWD, cfg.Mount, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
+				return fmt.Errorf("attach the root made from the image layers: %w", err)
+			}
+		default:
+			// userxattr: an overlay mounted from a user namespace keeps its
+			// own marks in the user.* attributes, the only ones it may write.
+			opts := fmt.Sprintf("userxattr,lowerdir=%s,upperdir=%s,workdir=%s", strings.Join(cfg.Lowers, ":"), cfg.Upper, cfg.Work)
+			if err := unix.Mount("overlay", cfg.Mount, "overlay", 0, opts); err != nil {
+				return fmt.Errorf("mount the root from %d image layers: %w", len(cfg.Lowers), err)
+			}
 		}
 		root = cfg.Mount
 	}
@@ -443,7 +482,7 @@ func baselineChild() error {
 		return err
 	}
 	// The shell gets the three standard descriptors and no other.
-	for n := baselineHandshake; n < baselineHandshake+len(cfg.Lowers)+3; n++ {
+	for n := baselineHandshake; n < baselineHandshake+cfg.Files+3; n++ {
 		unix.CloseOnExec(n)
 	}
 	env := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"}

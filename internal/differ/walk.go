@@ -607,7 +607,7 @@ func (w *walker) describe(e *receipt.DiffEntryV2, st *unix.Stat_t) {
 	e.GID = owner(w.in.IDBase, st.Gid)
 	e.Nlink = 0
 	if e.Type != receipt.TypeDir {
-		e.Nlink = uint32(min(uint64(st.Nlink), math.MaxUint32))
+		e.Nlink = uint32(min(uint64(st.Nlink), math.MaxUint32)) //nolint:unconvert // st.Nlink is a uint32 on arm64 and a uint64 on amd64
 	}
 }
 

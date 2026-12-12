@@ -2,6 +2,7 @@ package probe
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -91,7 +92,8 @@ func tryForgedHandles(canary string) handleTrial {
 			t.calls++
 			fd, err := unix.OpenByHandleAt(mfd, unix.NewFileHandle(forgedHandleType, forgedHandle(inode)), unix.O_RDONLY)
 			if err != nil {
-				errno, _ := err.(unix.Errno)
+				var errno unix.Errno
+				_ = errors.As(err, &errno)
 				if errno == unix.EPERM || errno == unix.ENOSYS {
 					t.refusal = errno
 				} else if t.past == "" {

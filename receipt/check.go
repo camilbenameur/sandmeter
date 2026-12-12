@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -111,8 +112,8 @@ func at(err error, elem string) error {
 	if err == nil {
 		return nil
 	}
-	fe, ok := err.(*fieldError)
-	if !ok {
+	var fe *fieldError
+	if !errors.As(err, &fe) {
 		fe = &fieldError{msg: err.Error()}
 	}
 	fe.path = append(fe.path, elem)

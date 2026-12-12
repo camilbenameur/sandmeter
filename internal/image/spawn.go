@@ -176,28 +176,47 @@ func (f *execFetcher) Wait() error {
 	return f.err
 }
 
-// tail keeps the last bytes written to it: the standard error of a fetcher,
-// of which the end is what says why it stopped.
+// tail keeps the first bytes and the last bytes written to it: the standard
+// error of a fetcher. The end says where it stopped, and the beginning says
+// why: the message of a Go runtime that gave up comes first, and the dump of
+// the goroutines that follows it is long enough to push it out.
 type tail struct {
-	mu  sync.Mutex
-	max int
-	buf []byte
+	mu   sync.Mutex
+	max  int // the bytes kept at the end
+	head []byte
+	buf  []byte
+	cut  bool // bytes between head and buf were dropped
 }
+
+// headBytes is how much of the beginning a tail keeps.
+const headBytes = 512
 
 func (t *tail) Write(p []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	n := len(p)
+	if room := headBytes - len(t.head); room > 0 && len(t.buf) == 0 {
+		take := min(room, len(p))
+		t.head = append(t.head, p[:take]...)
+		p = p[take:]
+	}
 	t.buf = append(t.buf, p...)
 	if len(t.buf) > t.max {
 		t.buf = t.buf[len(t.buf)-t.max:]
+		t.cut = true
 	}
-	return len(p), nil
+	return n, nil
 }
 
 func (t *tail) text() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	s := strings.TrimSpace(string(bytes.ToValidUTF8(t.buf, []byte("?"))))
+	kept := string(bytes.ToValidUTF8(t.head, []byte("?")))
+	if t.cut {
+		kept += " [...] "
+	}
+	kept += string(bytes.ToValidUTF8(t.buf, []byte("?")))
+	s := strings.TrimSpace(kept)
 	if s == "" {
 		return ""
 	}

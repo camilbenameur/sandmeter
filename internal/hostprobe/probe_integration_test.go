@@ -21,6 +21,9 @@ import (
 // The root tests of the probe: the trials for real, on a machine that is
 // thrown away afterwards. Each compares the host before and after.
 
+// rootCheckTimeout is the deadline of a check in these tests.
+const rootCheckTimeout = 30 * time.Second
+
 // rootInstallation prepares what the service has when it probes: a home in
 // a directory of the test, with its state store marked, and a cgroup of its
 // own under the root group. It returns the options of a probe of that
@@ -55,6 +58,13 @@ func rootInstallation(t *testing.T) (o Options, state string) {
 		MinFreeBytes:  64 << 20,
 		MinFreeInodes: 1000,
 		Mounts:        mountsForced,
+		// The deadline of a check in production is CheckTimeout, which a
+		// hosted runner with a slow disk overshoots when it mounts an
+		// overlay: the trial is then abandoned and its scratch directory is
+		// still in the state store when the test compares the host. What
+		// these tests judge is what the trials do, not how fast the disk is,
+		// so they give each check a deadline that only a hung one misses.
+		timeout: rootCheckTimeout,
 	}, state
 }
 
@@ -103,7 +113,7 @@ func TestProbeOnARealHost(t *testing.T) {
 	if err := r.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if took > 2*CheckTimeout {
+	if took > 2*rootCheckTimeout {
 		t.Errorf("the probe took %v", took)
 	}
 

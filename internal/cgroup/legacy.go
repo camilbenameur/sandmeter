@@ -158,7 +158,7 @@ func newGroup(parent, name string, l sandbox.Limits, mkdir, rmdir func(string) e
 	}
 	if err := g.applyLimits(l); err != nil {
 		if rerr := g.removeDir(); rerr != nil {
-			err = fmt.Errorf("%w (cleanup also failed: %v)", err, rerr)
+			err = fmt.Errorf("%w (cleanup also failed: %w)", err, rerr)
 		}
 		return nil, err
 	}
@@ -377,7 +377,7 @@ func retryRemove(ctx context.Context, rm func() error, tries int, delay time.Dur
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%w (context: %v)", err, ctx.Err())
+			return fmt.Errorf("%w (context: %w)", err, ctx.Err())
 		case <-time.After(delay):
 		}
 	}

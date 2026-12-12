@@ -50,11 +50,11 @@ func Init() {
 	// Everything happens on this thread, which then calls execve.
 	runtime.LockOSThread()
 	errPipe := os.NewFile(errorFD, "error")
-	if err := initMain(); err != nil {
-		fmt.Fprint(errPipe, err.Error())
-		os.Exit(127)
-	}
-	panic("unreachable: execve returned without error")
+	// initMain only ever returns an error: a successful execve never comes
+	// back.
+	err := initMain()
+	fmt.Fprint(errPipe, err.Error())
+	os.Exit(127)
 }
 
 func initMain() error {

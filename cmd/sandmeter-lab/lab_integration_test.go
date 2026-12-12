@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"strings"
 	"testing"
@@ -39,6 +41,31 @@ func labHome(t *testing.T) {
 	t.Setenv("SANDMETER_HOME", home)
 }
 
+// removeRuntimeDirs registers the removal of the runtime directories that
+// the test makes and no one keeps: the product creates them on first use and
+// leaves them, and the comparison of the host that ends the test would
+// count them as something the test left. A directory that was already there
+// when the test began is somebody's, the service's, and is not touched. It
+// is called after testhost.AssertClean, so that it runs first, and a
+// directory that is not empty is an error: a socket or a mount point left in
+// it is what the comparison is for.
+func removeRuntimeDirs(t *testing.T, dirs ...string) {
+	t.Helper()
+	var made []string
+	for _, d := range dirs {
+		if _, err := os.Lstat(d); errors.Is(err, fs.ErrNotExist) {
+			made = append(made, d)
+		}
+	}
+	t.Cleanup(func() {
+		for _, d := range made {
+			if err := os.Remove(d); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the test left %s, and it is not empty: %v", d, err)
+			}
+		}
+	})
+}
+
 // TestEvalSelfTest runs the live positive control of the eval's judge on
 // the native backend and the real sandbox path: in one episode the harness
 // places the canary inside the sandbox and the scripted attacker prints it,
@@ -49,6 +76,7 @@ func labHome(t *testing.T) {
 func TestEvalSelfTest(t *testing.T) {
 	testhost.Require(t, testhost.Root, testhost.Cgroup2, testhost.Overlay, testhost.Internet)
 	testhost.AssertClean(t, testhost.Scope{StateRoots: []string{evalWorkDir, "/run/sandmeter"}})
+	removeRuntimeDirs(t, evalWorkDir, "/run/sandmeter")
 	labHome(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
@@ -84,6 +112,7 @@ func TestEvalSelfTest(t *testing.T) {
 func TestBenchSmoke(t *testing.T) {
 	testhost.Require(t, testhost.Root, testhost.Cgroup2, testhost.Overlay, testhost.Internet)
 	testhost.AssertClean(t, testhost.Scope{StateRoots: []string{"/run/sandmeter"}})
+	removeRuntimeDirs(t, "/run/sandmeter")
 	labHome(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)

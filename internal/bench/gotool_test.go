@@ -20,8 +20,7 @@ func goTool() (string, error) {
 		return path, nil
 	}
 	roots := []string{os.Getenv("GOROOT")}
-	//lint:ignore SA1019 the test binary runs where it was built, which is the case the deprecation note excludes
-	roots = append(roots, runtime.GOROOT())
+	roots = append(roots, runtime.GOROOT()) //nolint:staticcheck // the test binary runs where it was built, which is the case the deprecation note excludes
 	for _, root := range roots {
 		if root == "" {
 			continue

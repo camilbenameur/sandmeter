@@ -22,7 +22,7 @@ var ErrNotThrowaway = errors.New("this machine was not declared disposable")
 func Throwaway(getenv func(string) string, hostname func() (string, error)) error {
 	name, err := hostname()
 	if err != nil || name == "" {
-		return fmt.Errorf("%w: its host name cannot be read (%v), so %s cannot be checked", ErrNotThrowaway, err, EnvThrowaway)
+		return fmt.Errorf("%w: its host name cannot be read (%w), so %s cannot be checked", ErrNotThrowaway, err, EnvThrowaway)
 	}
 	if got := getenv(EnvThrowaway); got != name {
 		return fmt.Errorf("%w: the escape suite listens on addresses of the host and lets sandboxed scripts try to change kernel settings, "+

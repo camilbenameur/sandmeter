@@ -128,7 +128,7 @@ func devIno(path string) (dev, ino uint64, err error) {
 		return 0, 0, err
 	}
 	st := fi.Sys().(*syscall.Stat_t)
-	return uint64(st.Dev), st.Ino, nil
+	return st.Dev, st.Ino, nil
 }
 
 // inodeNumbering says how a mounted stack numbers a file that only exists

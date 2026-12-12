@@ -231,7 +231,10 @@ func bombHelper() int {
 // directory, which only root can enter.
 func publicCopy(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "sandmeter-state-helper-")
+	// Under /tmp and not under TMPDIR: the root tests of CI point TMPDIR at
+	// a directory that only one user can enter, and the helper must be
+	// reachable by the shifted uid through every directory above it.
+	dir, err := os.MkdirTemp("/tmp", "sandmeter-state-helper-")
 	if err != nil {
 		t.Fatal(err)
 	}

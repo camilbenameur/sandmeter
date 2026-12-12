@@ -104,7 +104,9 @@ func checkPolicyForm(c *CommandV2) error {
 	}
 	carried, err := json.Marshal(c.Policy)
 	if err != nil || bytes.Equal(carried, c.Policy) {
-		return nil
+		// A policy that cannot be encoded again is refused where it is
+		// parsed; this function only holds the form of one that can.
+		return nil //nolint:nilerr // see above
 	}
 	return fmt.Errorf("command.policy: the policy must already be in the compact form of encoding/json, with <, > and & escaped, because the payload carries it in that form and policy_sha256 is the hash of the bytes carried; the policy given hashes to %s and the compact form to %s", sha256Hex(c.Policy), sha256Hex(carried))
 }

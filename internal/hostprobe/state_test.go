@@ -614,7 +614,7 @@ func TestCloseReportsWhatIsLeft(t *testing.T) {
 		t.Errorf("the error of the trial is lost: %v", err)
 	}
 	var lo *leftoverError
-	if !errors.As(err, &lo) || lo.trial != trialErr {
+	if !errors.As(err, &lo) || !errors.Is(lo.trial, trialErr) {
 		t.Errorf("undo with an error returned %v", err)
 	}
 }

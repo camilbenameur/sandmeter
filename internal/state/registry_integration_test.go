@@ -117,7 +117,15 @@ func TestRootTraverseGroupCanSearchTheSessionButNotListIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { s.Close() })
+	// The session is removed, not only closed: a closed session stays in
+	// the state directory for a sweep to remove, and the comparison of the
+	// host that ends the test would find it.
+	t.Cleanup(func() {
+		if err := s.Remove(context.Background()); err != nil {
+			t.Errorf("remove the session of the test: %v", err)
+		}
+		s.Close()
+	})
 
 	var st unix.Stat_t
 	if err := unix.Lstat(s.Dir(), &st); err != nil {

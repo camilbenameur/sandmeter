@@ -706,16 +706,16 @@ func (d *storeDir) mark(s Store) error {
 	written := false
 	defer func() {
 		if !written {
-			unix.Unlinkat(d.fd, tmp, 0)
+			_ = unix.Unlinkat(d.fd, tmp, 0)
 		}
 	}()
 	if _, err := fmt.Fprintf(f, "%s %d\n", s, CurrentFormat(s)); err != nil {
-		f.Close()
+		_ = f.Close()
 		return fail(err)
 	}
 	// The mode the file was created with went through the umask.
 	if err := f.Chmod(FileMode); err != nil {
-		f.Close()
+		_ = f.Close()
 		return fail(err)
 	}
 	if err := f.Sync(); err != nil {

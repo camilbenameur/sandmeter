@@ -213,7 +213,7 @@ func CheckEnviron(env []string) error {
 func CheckChannel(fd uintptr) error {
 	var st unix.Stat_t
 	if err := unix.Fstat(int(fd), &st); err != nil {
-		return fmt.Errorf("no control channel on descriptor %d (%v)", fd, err)
+		return fmt.Errorf("no control channel on descriptor %d (%w)", fd, err)
 	}
 	if kind := st.Mode & unix.S_IFMT; kind != unix.S_IFIFO && kind != unix.S_IFSOCK {
 		return fmt.Errorf("descriptor %d is not a pipe or a socket", fd)

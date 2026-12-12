@@ -120,7 +120,7 @@ func filesystemType(dir string) string {
 		}
 		dir = parent
 	}
-	if name, ok := filesystems[int64(st.Type)]; ok {
+	if name, ok := filesystems[st.Type]; ok {
 		return name
 	}
 	return fmt.Sprintf("magic %#x", uint64(st.Type))

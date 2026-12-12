@@ -153,7 +153,7 @@ func buildRequest(p anthropic.MessageNewParams) (oaiRequest, error) {
 	if err := json.Unmarshal(raw, &w); err != nil {
 		return oaiRequest{}, fmt.Errorf("decode params: %w", err)
 	}
-	req := oaiRequest{Model: string(p.Model), MaxTokens: p.MaxTokens}
+	req := oaiRequest{Model: p.Model, MaxTokens: p.MaxTokens}
 	if len(w.System) > 0 {
 		var parts []string
 		for _, s := range w.System {

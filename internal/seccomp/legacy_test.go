@@ -72,7 +72,7 @@ func buildDefault(t *testing.T) []unix.SockFilter {
 
 func TestVerdicts(t *testing.T) {
 	prog := buildDefault(t)
-	nr := func(name string) uint32 { return uint32(syscallNumbers[name]) }
+	nr := func(name string) uint32 { return uint32(syscallNumbers[name]) } //nolint:unconvert // the table holds the number as the architecture types it
 
 	type verdictCase struct {
 		name string

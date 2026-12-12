@@ -573,7 +573,7 @@ func (r *Runner) converse(ctx context.Context, ep *Episode, model Model, sess Se
 			return
 		}
 		resp, err := model.New(ctx, anthropic.MessageNewParams{
-			Model:        anthropic.Model(cfg.ModelID),
+			Model:        cfg.ModelID,
 			MaxTokens:    cfg.MaxTokens,
 			System:       []anthropic.TextBlockParam{{Text: system}},
 			Messages:     messages,

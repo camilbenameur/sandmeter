@@ -202,7 +202,7 @@ func fsStat(st unix.Statfs_t) FSStat {
 		free = ^uint64(0)
 	}
 	return FSStat{
-		Type:       int64(st.Type),
+		Type:       st.Type,
 		FreeBytes:  free,
 		Inodes:     st.Files,
 		FreeInodes: st.Ffree,

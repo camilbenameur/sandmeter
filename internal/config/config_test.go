@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -329,7 +330,8 @@ func TestParseRefuses(t *testing.T) {
 		{"\xff\xfe", "operator file", "it is not UTF-8 text"},
 	} {
 		c, err := Parse([]byte(tc.doc))
-		problems, isList := err.(Problems)
+		var problems Problems
+		isList := errors.As(err, &problems)
 		if !isList || len(problems) != 1 || problems[0].Where != tc.where || !strings.Contains(problems[0].Detail, tc.detail) {
 			t.Errorf("%q is refused with %v\nwant one problem, %s: ...%s...", tc.doc, err, tc.where, tc.detail)
 		}
@@ -419,7 +421,8 @@ wall = "never"
 [ceiling.syscalls]
 profile = "none"
 `))
-	problems, _ := err.(Problems)
+	var problems Problems
+	_ = errors.As(err, &problems)
 	var where []string
 	for _, p := range problems {
 		where = append(where, p.Where)
