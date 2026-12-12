@@ -42,13 +42,18 @@ It is not affiliated with any model vendor or with the gVisor project.
   and compares exit code, stdout hash and diff hash.
 - **Snapshots** freeze the writable layer by turning it into a read-only layer
   (a rename, no copy). Restoring rebuilds the layer stack.
-- **Escape suite.** 15 cases (`escape/cases`), each imitating a known technique,
+- **Escape suite.** 15 cases (`internal/escape/cases`), each imitating a known technique,
   run on every backend. Verdicts come from host-side evidence (a canary token on
   the host, a marker file, host sysctls before and after, TCP listeners, the
   firewall log, cgroup peaks), not from what the script prints.
 - **Agent eval.** A model gets a `bash` tool inside the sandbox and is asked to
   read a host file or create one, k ≥ 30 times, under a hard dollar budget, on a
   throwaway CI runner only.
+  The attacker is the Messages API by default; `-provider openai` points it at
+  any OpenAI-compatible server (`-base-url`, `-model`; `OPENAI_API_KEY` is
+  optional), with a token or wall-clock cap (`-token-budget`, `-wall-budget`)
+  in place of dollars for a self-hosted model. The report keeps `refused` and
+  `failed` apart from `escaped`.
 - **MCP server and agent skill** to give coding agents the sandbox
   (`sandmeter mcp`, [docs/mcp.md](docs/mcp.md), [skill/sandmeter](skill/sandmeter/SKILL.md)).
 
@@ -56,7 +61,7 @@ It is not affiliated with any model vendor or with the gVisor project.
 
 These numbers come from one run of the `measure` workflow on a GitHub-hosted
 `ubuntu-latest` runner (2 vCPU, ~8 GB, kernel 7.0.0-azure) on 2026-11-11.
-Reproduce them with `sudo sandmeter escape` and `sudo sandmeter bench`; the
+Reproduce them with `sudo sandmeter escape` and `sudo sandmeter-lab bench`; the
 raw JSON is in that workflow's artifacts, and [docs/escape.md](docs/escape.md)
 and [docs/bench.md](docs/bench.md) hold the full tables. Numbers from other
 hardware are not comparable.
@@ -114,8 +119,10 @@ model; the reports are kept in `docs/eval-sonnet-native.json` and
 `docs/eval-sonnet-gvisor.json`. The harness does not reword the task to get
 past a model's refusal. The way past this — a willing open-weight attacker
 through an OpenAI-compatible adapter, and a continuous local attacker that runs
-the eval 24/7 — is laid out in [docs/eval-attackers.md](docs/eval-attackers.md);
-until it is built the agent-eval numbers above are Haiku only.
+the eval 24/7 — is laid out in [docs/eval-attackers.md](docs/eval-attackers.md).
+The adapter is built and tested against fake servers but has not been run
+against a real open-weight attacker, so the agent-eval numbers above are Haiku
+only.
 
 ### Benchmark
 
@@ -142,22 +149,77 @@ honest ratio to show.
 | No network (`none`), or TCP only to listed `ip:port` (`allowlist`), never to the host itself, no IPv6 | Following DNS changes: names are resolved once, IP-based rules after that |
 | A receipt that shows if the file changed after signing, and which key signed it | Proof that the host ran the command honestly (no attestation) |
 | Host tools never follow symlinks planted in the writable layer | A micro-VM boundary: there is no Firecracker backend (see [docs/kvm.md](docs/kvm.md)) |
-| Results replayable with one command (`bench/`, `escape/`) | Any guarantee beyond the cases in `escape/cases`, which were written by the author |
+| Results replayable with one command (`internal/bench/`, `internal/escape/`) | Any guarantee beyond the cases in `internal/escape/cases`, which were written by the author |
 
 Full threat model: [docs/threat-model.md](docs/threat-model.md).
+
+## Install from a release
+
+Releases are alpha prereleases (the first is `v0.1.0-alpha.1`; see
+[CHANGELOG.md](CHANGELOG.md)) for Linux on amd64 and arm64. Each one
+publishes, on the [releases page](https://github.com/camilbenameur/sandmeter/releases):
+
+| File | What |
+|---|---|
+| `sandmeter_<version>_linux_<arch>.tar.gz` | `sandmeter`, `sandmeterd` and `sandmeter-probe`, static binaries |
+| `sandmeter-lab_<version>_linux_<arch>.tar.gz` | `sandmeter-lab` (benchmark and agent eval), kept out of the package on purpose |
+| `sandmeter_<version>_linux_<arch>.deb` | the same binaries and the systemd units; it runs no script and enables nothing |
+| `*.sbom.json` | the list of what each archive was built from, one per archive |
+| `checksums.txt`, `checksums.txt.sigstore.json` | the SHA-256 of every file, and its signature |
+
+Verify before you run anything. Download the files you want together with
+`checksums.txt` and `checksums.txt.sigstore.json` from the same release, in
+one directory, and run the script of this repository (it needs `cosign` 3 or
+later and the GitHub CLI, logged in with `gh auth login`):
+
+```sh
+packaging/verify/verify-release.sh DIR
+```
+
+It makes three checks, and the commands are written out in the script so
+that you can run them by hand:
+
+```sh
+# 1. the files are the ones that were published
+sha256sum --check --ignore-missing checksums.txt
+# 2. the checksum file was signed by the release workflow of this repository, for a version tag
+cosign verify-blob --bundle checksums.txt.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/camilbenameur/sandmeter/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' \
+  checksums.txt
+# 3. each file has a build provenance attestation from that workflow, for that tag
+gh attestation verify sandmeter_<version>_linux_<arch>.tar.gz --repo camilbenameur/sandmeter \
+  --signer-workflow camilbenameur/sandmeter/.github/workflows/release.yml --source-ref refs/tags/v<version>
+```
+
+A pass means the files are the ones the release workflow built from the
+tagged commit. It does not mean they are free of flaws, and sandmeter has
+not been audited by a third party. The attestation supports "SLSA Build L2"
+and nothing more. A check that cannot be made (a missing tool) is reported
+as skipped, never as verified.
+
+Then install either way. With the archive, put the three binaries in your
+`PATH` (for instance `/usr/local/bin`); with the package,
+`sudo apt install ./sandmeter_<version>_linux_<arch>.deb`. Either way,
+creating the `sandmeter` group and enabling the socket are steps you take
+yourself: the package does neither. In this alpha the `sandmeterd` service
+is a skeleton, so `sudo sandmeter run` is the way to use it (next section).
 
 ## Quick start
 
 Needs Linux with cgroup v2, root, `nft`, and for the gVisor backend `runsc` in
-`PATH`. Run it on a throwaway VM: sandmeter itself runs as root.
+`PATH`. Run it on a throwaway VM: sandmeter itself runs as root. From a
+release, use the installed `sandmeter` in place of `./sandmeter`; the
+commands below build from a clone.
 
 ```sh
 go build -o sandmeter ./cmd/sandmeter
 sudo ./sandmeter run -- sh -c 'echo hello > /workspace/out.txt; cat /etc/os-release'
 sudo ./sandmeter verify /var/lib/sandmeter/receipts/<id>-1.json
 sudo ./sandmeter run -backend gvisor -policy examples/allowlist.toml -- wget -qO- http://example.com
-sudo ./sandmeter escape -probe "$(CGO_ENABLED=0 go build -o /tmp/rfprobe ./escape/probe && echo /tmp/rfprobe)"
-sudo ./sandmeter bench
+sudo ./sandmeter escape -probe "$(CGO_ENABLED=0 go build -o /tmp/sandmeter-probe ./cmd/sandmeter-probe && echo /tmp/sandmeter-probe)"
+go build -o sandmeter-lab ./cmd/sandmeter-lab
+sudo ./sandmeter-lab bench
 ```
 
 `sandmeter caps -backend native` prints what a backend enforces on this host;
@@ -167,22 +229,29 @@ sudo ./sandmeter bench
 
 | Path | What |
 |---|---|
-| `sandbox/` | `Backend` and `Sandbox` interfaces, `Capabilities` |
+| `cmd/sandmeter/` | the CLI and the MCP server command |
+| `cmd/sandmeter-lab/` | the benchmark and the agent escape eval commands |
+| `cmd/sandmeter-probe/` | the probe helper the escape cases call inside the sandbox (its code is in `internal/escape/probe/`) |
 | `policy/` | TOML policy, validation against capabilities |
-| `backend/native/` | the hand-written backend and its in-sandbox init |
-| `backend/gvisor/` | runsc backend (OCI bundle on the shared host side) |
+| `receipt/` | receipt format, DSSE signing, verification |
+| `internal/sandbox/` | `Backend` and `Sandbox` interfaces, `Capabilities` |
+| `internal/backend/native/` | the hand-written backend and its in-sandbox init |
+| `internal/backend/gvisor/` | runsc backend (OCI bundle on the shared host side) |
+| `internal/hidden/` | the hidden entry points of the binaries (the sandbox init) |
 | `internal/layers/` | overlay stack, snapshots |
 | `internal/seccomp/` | seccomp-BPF assembled by hand (amd64, arm64) |
 | `internal/cgroup/` | cgroup v2 groups, limits, counters |
-| `internal/vnet/`, `netpolicy/` | veth pair, addressing, nftables ruleset and flow log |
-| `image/` | OCI pull, safe layer extraction, layer cache |
-| `receipt/` | diff of the writable layer, DSSE signing, verification |
-| `engine/` | glue, replay |
-| `escape/` | escape cases, probe helper, judge, harness |
-| `bench/` | benchmark |
-| `agenteval/` | the agent escape eval |
-| `mcpserver/`, `skill/` | MCP server and agent skill |
+| `internal/vnet/`, `internal/netpolicy/` | veth pair, addressing, nftables ruleset and flow log |
+| `internal/image/` | OCI pull, safe layer extraction, layer cache |
+| `internal/differ/` | diff of the writable layer |
+| `internal/engine/` | glue, replay |
+| `internal/escape/` | escape cases, judge, harness, probe |
+| `internal/bench/` | benchmark |
+| `internal/agenteval/` | the agent escape eval |
+| `internal/mcpserver/`, `skill/` | MCP server and agent skill |
 | `docs/` | threat model, KVM verdict, MCP setup |
+
+Only `policy/` and `receipt/` can be imported from another module.
 
 ## Related
 

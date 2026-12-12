@@ -1,0 +1,17 @@
+{
+  "schema": "sandmeter.host-record/v1",
+  "runner": "ubuntu-22.04",
+  "job": "root",
+  "image_os": "ubuntu22",
+  "image_version": "20261117.1.0",
+  "os": "Ubuntu 22.04.5 LTS",
+  "kernel": "6.8.0-1070-azure",
+  "arch": "x86_64",
+  "cgroup_fs": "cgroup2fs",
+  "cgroup_controllers": "cpuset cpu io memory hugetlb pids rdma misc",
+  "lsm": "lockdown,capability,landlock,yama,apparmor",
+  "apparmor_userns": "",
+  "runsc": "release-20261019.0",
+  "go": "go1.27.4",
+  "date": "2026-11-24"
+}

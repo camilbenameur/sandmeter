@@ -1,0 +1,23 @@
+The default seccomp profile of the Moby project, kept as test data.
+
+Source   https://github.com/moby/profiles, file seccomp/default.json
+Commit   9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae
+         (2026-11-10, "seccomp: restrict riscv_hwprobe to riscv64")
+Blob     9c0fcd1c2ab524e1044af172b003b8b5563388f5 (git hash-object default.json)
+SHA-256  3320527d4568265ac97a077609b1bfd4cfd0d789eeb9239b7e094b1526675406
+Licence  Apache License 2.0, Copyright The Moby Authors. LICENSE beside this
+         file is the licence text of the same commit. The upstream repository
+         has no NOTICE file at that commit.
+
+default.json is the upstream file, byte for byte. Nothing reads it when
+sandmeter is built or when it runs: the profiles sandmeter installs are the
+Go table of internal/seccomp. A test of that package compares the table with
+this file, for the capabilities sandmeter keeps and on both architectures,
+and fails on any difference that is not declared with its reason in the list
+of deviations (internal/seccomp/upstream.go). Another test fails when this
+file no longer has the SHA-256 recorded above.
+
+To move to a newer upstream commit: replace default.json, and LICENSE if it
+changed, with the files of that commit; update the commit, blob and SHA-256
+lines above; run the tests of internal/seccomp and classify, one by one,
+what they report.

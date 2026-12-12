@@ -1,0 +1,33 @@
+name: govulncheck
+
+# The vulnerability database changes without any commit of ours. This run
+# reads it once a week, on the default branch, and fails when a known
+# vulnerability is reachable from the code. The same scan runs on every
+# push and every day in ci.yml; this file is the weekly run that stays when
+# the other triggers are changed.
+
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: govulncheck-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  govulncheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Known vulnerabilities reachable from the code
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -format text ./...

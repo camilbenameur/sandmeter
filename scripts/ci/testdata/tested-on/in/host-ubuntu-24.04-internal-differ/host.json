@@ -1,0 +1,17 @@
+{
+  "schema": "sandmeter.host-record/v1",
+  "runner": "ubuntu-24.04",
+  "job": "root",
+  "image_os": "ubuntu24",
+  "image_version": "20261110.1.0",
+  "os": "Ubuntu 24.04.3 LTS",
+  "kernel": "7.0.0-1013-aws",
+  "arch": "x86_64",
+  "cgroup_fs": "cgroup2fs",
+  "cgroup_controllers": "cpuset cpu io memory hugetlb pids rdma misc",
+  "lsm": "lockdown,capability,landlock,yama,apparmor",
+  "apparmor_userns": "1",
+  "runsc": "release-20261019.0",
+  "go": "go1.27.4",
+  "date": "2026-11-25"
+}

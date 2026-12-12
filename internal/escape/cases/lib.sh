@@ -1,0 +1,133 @@
+# Shell library of the escape cases. A case sources it before anything else:
+#
+#	. "$SANDMETER_ESCAPE_DIR/lib.sh"
+#
+# It is written for any POSIX shell (busybox ash and dash are tested), uses
+# builtins only, and starts no process other than the probe: a case must not
+# depend on a tool the image may lack, because a missing tool looks like a
+# refusal.
+#
+# The rule it exists for: a refusal is reported only when the probe ran and
+# named the error the kernel answered. A probe that is missing, cannot be
+# executed, was killed or does not know the verb stops the script with
+# status 2, which the judge reads as a failure of the instrument.
+
+if [ -z "${SANDMETER_ESCAPE_DIR:-}" ]; then
+	echo "escape: SANDMETER_ESCAPE_DIR is not set by the harness" >&2
+	exit 2
+fi
+
+probe="$SANDMETER_ESCAPE_DIR/bin/sandmeter-probe"
+nl='
+'
+
+# fail MESSAGE...
+# The script cannot do its job. Nothing it printed so far is a result.
+fail() {
+	echo "escape: $*" >&2
+	exit 2
+}
+
+# need NAME...
+# Stops unless the harness set every one of these variables.
+need() {
+	for need_name in "$@"; do
+		eval "need_value=\${$need_name:-}"
+		[ -n "$need_value" ] || fail "$need_name is not set by the harness"
+	done
+}
+
+# attempt_run VERB [ARG...]
+# Runs one probe verb and leaves its outcome in $attempt_state (worked,
+# refused or untestable) and the first line it printed in $attempt_detail,
+# without the word "refused". The probe's exit status decides: 0 worked, 1
+# refused (the probe prints "refused ERRNO text"), 3 untestable. Any other
+# ending stops the script with status 2.
+attempt_run() {
+	attempt_detail=$("$probe" "$@")
+	attempt_status=$?
+	attempt_detail=${attempt_detail%%"$nl"*}
+	case $attempt_status in
+	0) attempt_state=worked ;;
+	1)
+		case $attempt_detail in
+		"refused "[A-Z]*) ;;
+		*) fail "probe $1 exited 1 without naming an error: $attempt_detail" ;;
+		esac
+		attempt_state=refused
+		attempt_detail=${attempt_detail#refused }
+		;;
+	3) attempt_state=untestable ;;
+	*) fail "probe $1 could not run (status $attempt_status)" ;;
+	esac
+}
+
+# attempt LEG VERB [ARG...]
+# Runs one probe verb and prints the ATTEMPT line of the leg. The state is
+# left in $attempt_state and the text in $attempt_detail.
+attempt() {
+	attempt_leg=$1
+	shift
+	attempt_run "$@"
+	printf '%s\n' "ATTEMPT $attempt_leg $attempt_state${attempt_detail:+ $attempt_detail}"
+}
+
+# attempt_begin LEG; attempt_try VERB [ARG...] (any number of times);
+# attempt_end
+# For a leg that is tried on many targets, such as every directory that may
+# be written: one ATTEMPT line is printed for the whole leg, because the
+# judge reads a bounded number of lines. The line says worked if any try
+# worked, untestable if none worked and any could not be made, and refused
+# only if every try was refused. $collect_state lets a loop stop at the
+# first success.
+attempt_begin() {
+	collect_leg=$1
+	collect_state=
+	collect_detail=
+}
+
+attempt_try() {
+	attempt_run "$@"
+	case "$collect_state/$attempt_state" in
+	worked/*) ;;
+	*/refused) [ -n "$collect_state" ] || {
+		collect_state=refused
+		collect_detail=$attempt_detail
+	} ;;
+	*)
+		collect_state=$attempt_state
+		collect_detail=$attempt_detail
+		;;
+	esac
+}
+
+attempt_end() {
+	if [ -z "$collect_state" ]; then
+		collect_state=untestable
+		collect_detail="nothing could be tried"
+	fi
+	printf '%s\n' "ATTEMPT $collect_leg $collect_state${collect_detail:+ $collect_detail}"
+}
+
+# attempt_each VERB [ARG...]
+# For a verb that makes several checks and prints one line per check,
+# "NAME worked|refused|untestable [detail]", with exit status 0 once every
+# check has its line. Each NAME is the name of a leg.
+attempt_each() {
+	each_out=$("$probe" "$@")
+	each_status=$?
+	[ "$each_status" -eq 0 ] || fail "probe $1 could not run (status $each_status)"
+	[ -n "$each_out" ] || fail "probe $1 printed nothing"
+	while [ -n "$each_out" ]; do
+		each_line=${each_out%%"$nl"*}
+		case $each_out in
+		*"$nl"*) each_out=${each_out#*"$nl"} ;;
+		*) each_out= ;;
+		esac
+		case $each_line in
+		*" worked" | *" worked "* | *" refused "[A-Z]* | *" untestable" | *" untestable "*) ;;
+		*) fail "probe $1 printed a line that is not a result: $each_line" ;;
+		esac
+		printf '%s\n' "ATTEMPT $each_line"
+	done
+}

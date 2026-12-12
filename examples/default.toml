@@ -1,18 +1,68 @@
-# The default policy, written out. Every key is optional; a missing key keeps
-# this value. Unknown keys are an error, so a typo cannot disable a limit.
+# The default policy of sandmeter, written out: what a session gets when it
+# names no policy, and the value of every key a policy file leaves out.
+#
+# Needs from the operator: nothing. It is within the ceiling that is in force
+# when there is no /etc/sandmeter/config.toml.
+#
+# Every key is optional. A key that is left out takes the value shown here,
+# lowered to the operator's ceiling where the ceiling is under it; it never
+# means "no limit". An unknown key is an error, so that a typing mistake
+# cannot switch a protection off.
+
+# Version of the policy schema. A file without this line is read as
+# version 1, the schema of the first release.
+version = 2
 
 [limits]
-cpu = 1.0          # cores
-memory = "512MiB"  # hard limit, the sandbox is OOM-killed above it
-pids = 256         # maximum number of tasks
-wall = "60s"       # maximum run time of one command
+# A limit is a positive value or the word "unlimited", which the operator's
+# ceiling must grant. They bound the session as a whole, except wall.
+cpu = 1            # cores, between 0.001 and 1024
+memory = "512MiB"  # all of the sandbox's memory: swap is refused to it
+pids = 256         # tasks: processes and threads
+wall = "60s"       # the longest one command may run
+# Quota of the writable layer. It exists only with storage.upper = "tmpfs",
+# where leaving it out means the largest quota the ceiling grants.
+# disk = "256MiB"
+
+[storage]
+# Where the writable layer lives. "disk": a directory of the host, with no
+# quota of its own; the free-space floor of the host still stops a command
+# that would fill it. "tmpfs": in memory, under the hard quota limits.disk,
+# charged to limits.memory.
+upper = "disk"
 
 [network]
-mode = "none"      # "none" (loopback only) or "allowlist"
-allow = []         # "host:port" entries for mode = "allowlist"
+# "none": a loopback interface and nothing else. "proxy": one way out, an
+# HTTP proxy that forwards to the destinations of allow and to no other.
+mode = "none"
+# Destinations for mode = "proxy": "name", "name:port" or "*.suffix:port".
+# Without a port the port is 443. The list must be empty with mode = "none".
+# allow = ["pypi.org", "*.pythonhosted.org:443"]
 
 [filesystem]
-read_only_root = true   # only /tmp and /workspace are writable (and diffed)
+# true: the root filesystem is read-only, except /tmp and /workspace.
+# false: commands may write anywhere; what they write stays in the session's
+# writable layer and is listed in its receipts.
+read_only_root = true
 
 [syscalls]
-filter = "default" # "default" or "off"
+# "default": an allow list of system calls. "compat": a deny list, for tools
+# the default breaks. "off": no filter, which only an operator can grant.
+profile = "default"
+
+[process]
+# Variables set to literal values. They are part of the policy and can be
+# read in receipts: no secret belongs here.
+# env = { CI = "1" }
+# Variables whose values are taken from the environment of the client that
+# starts the session. Receipts record the names, never the values. Each name
+# must be listed in the operator's ceiling.
+# env_pass = ["NPM_TOKEN"]
+# Working directory of commands, an absolute path inside the sandbox. Left
+# out: the image's own, or /workspace when a project was imported.
+# workdir = "/workspace"
+
+[workspace]
+# Patterns of paths, relative to the project directory, that are left out
+# when the project is copied into the sandbox.
+# exclude = [".env", "node_modules/"]

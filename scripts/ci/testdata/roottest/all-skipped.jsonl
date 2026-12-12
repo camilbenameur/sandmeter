@@ -1,0 +1,19 @@
+{"Time":"2026-11-25T10:00:00Z","Action":"start","Package":"example.test/rootpkg"}
+{"Time":"2026-11-25T10:00:00Z","Action":"run","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts","Output":"=== RUN   TestMountsAndUnmounts\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts","Output":"    rec_test.go:12: needs root\n"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts","Output":"--- SKIP: TestMountsAndUnmounts (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"skip","Package":"example.test/rootpkg","Test":"TestMountsAndUnmounts","Elapsed":0}
+{"Time":"2026-11-25T10:00:00Z","Action":"run","Package":"example.test/rootpkg","Test":"TestKillsTheGroup"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestKillsTheGroup","Output":"=== RUN   TestKillsTheGroup\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestKillsTheGroup","Output":"    rec_test.go:24: needs root\n"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestKillsTheGroup","Output":"--- SKIP: TestKillsTheGroup (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"skip","Package":"example.test/rootpkg","Test":"TestKillsTheGroup","Elapsed":0}
+{"Time":"2026-11-25T10:00:00Z","Action":"run","Package":"example.test/rootpkg","Test":"TestParsesAFile"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestParsesAFile","Output":"=== RUN   TestParsesAFile\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestParsesAFile","Output":"    rec_test.go:30: root ignores mode 000\n"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Test":"TestParsesAFile","Output":"--- SKIP: TestParsesAFile (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"skip","Package":"example.test/rootpkg","Test":"TestParsesAFile","Elapsed":0}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-11-25T10:00:00Z","Action":"output","Package":"example.test/rootpkg","Output":"ok  \texample.test/rootpkg\t0.010s\n"}
+{"Time":"2026-11-25T10:00:00Z","Action":"pass","Package":"example.test/rootpkg","Elapsed":0}

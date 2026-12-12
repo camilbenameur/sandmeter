@@ -4,32 +4,32 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/camilbenameur/sandmeter/sandbox"
 )
 
 func sample() Receipt {
 	t0 := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	policy := json.RawMessage(`{"a":1}`)
 	return Receipt{
 		Schema:       SchemaV1,
 		ID:           "r1",
 		Backend:      "native",
-		Capabilities: sandbox.Capabilities{Backend: "native", Networks: []sandbox.NetworkMode{sandbox.NetworkNone}},
-		PolicySHA256: "abc",
-		Policy:       json.RawMessage(`{"a": 1}`),
+		Capabilities: CapabilitiesV1{Backend: "native", Networks: []string{"none"}},
+		PolicySHA256: PolicyHashV1(policy),
+		Policy:       policy,
 		Image:        ImageRef{Ref: "alpine:3", Digest: "sha256:00"},
 		Argv:         []string{"echo", "hi"},
 		StartedAt:    t0,
 		FinishedAt:   t0.Add(time.Second),
 		DurationMS:   1000,
 		Diff:         Diff{Entries: []Entry{{Path: "a", Op: "add", Type: "file"}}},
-		Connections:  []sandbox.Connection{{Proto: "tcp", DstIP: "1.1.1.1", DstPort: 443}, {Proto: "tcp", DstIP: "2.2.2.2", Allowed: true}},
-		Cgroup:       sandbox.CgroupStats{MemoryPeakBytes: 5 << 20, PIDsPeak: 3},
+		Connections:  []ConnectionV1{{Proto: "tcp", DstIP: "1.1.1.1", DstPort: 443}, {Proto: "tcp", DstIP: "2.2.2.2", Allowed: true}},
+		Cgroup:       CgroupStatsV1{MemoryPeakBytes: 5 << 20, PIDsPeak: 3},
 	}
 }
 
@@ -42,7 +42,8 @@ func newKey(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
 	return pub, priv
 }
 
-// resign builds an envelope from arbitrary parts, to test rejection paths.
+// envelopeJSON encodes an envelope built from arbitrary parts, to test
+// rejection paths.
 func envelopeJSON(t *testing.T, env Envelope) []byte {
 	t.Helper()
 	b, err := json.Marshal(env)
@@ -58,7 +59,7 @@ func signRaw(priv ed25519.PrivateKey, ptype string, body []byte) Envelope {
 		Payload:     base64.StdEncoding.EncodeToString(body),
 		Signatures: []Signature{{
 			KeyID: KeyID(priv.Public().(ed25519.PublicKey)),
-			Sig:   base64.StdEncoding.EncodeToString(ed25519.Sign(priv, pae(ptype, body))),
+			Sig:   base64.StdEncoding.EncodeToString(ed25519.Sign(priv, PAE(ptype, body))),
 		}},
 	}
 }
@@ -78,12 +79,14 @@ func TestRoundTrip(t *testing.T) {
 	if string(a) != string(b) {
 		t.Fatalf("round trip changed the receipt:\n%s\n%s", a, b)
 	}
-}
 
-func TestPAE(t *testing.T) {
-	got := string(pae("type", []byte("body!")))
-	if got != "DSSEv1 4 type 5 body!" {
-		t.Fatalf("pae = %q", got)
+	// The same envelope through the reader of both schemas.
+	v, err := VerifyRecord(env, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Schema != SchemaV1 || v.V1 == nil || v.V2 != nil || string(v.Payload) != string(a) || v.PayloadSHA256 != hexSHA256(a) || v.KeyID != KeyID(pub) {
+		t.Errorf("VerifyRecord returned schema %q, v1 %v, v2 %v, key %s", v.Schema, v.V1 != nil, v.V2 != nil, v.KeyID)
 	}
 }
 
@@ -104,33 +107,68 @@ func TestVerifyRejects(t *testing.T) {
 	tamperedPayload.Payload = base64.StdEncoding.EncodeToString([]byte(strings.Replace(string(body), `"r1"`, `"r2"`, 1)))
 	tamperedType := env
 	tamperedType.PayloadType = "application/other"
-	wrongKeyID := env
-	wrongKeyID.Signatures = []Signature{{KeyID: "0000000000000000", Sig: env.Signatures[0].Sig}}
 
 	unknown := strings.Replace(string(body), `{"schema"`, `{"extra":1,"schema"`, 1)
 	badSchema := sample()
 	badSchema.Schema = "other/v9"
 	badSchemaBody, _ := Canonical(badSchema)
+	badHash := sample()
+	badHash.PolicySHA256 = strings.Repeat("0", 64)
+	badHashBody, _ := Canonical(badHash)
 
 	cases := map[string]struct {
-		env []byte
-		pub ed25519.PublicKey
+		env  []byte
+		pub  ed25519.PublicKey
+		want error
 	}{
-		"tampered payload":      {envelopeJSON(t, tamperedPayload), pub},
-		"tampered payload type": {envelopeJSON(t, tamperedType), pub},
-		"wrong key":             {good, otherPub},
-		"wrong keyid":           {envelopeJSON(t, wrongKeyID), pub},
-		"unknown field":         {envelopeJSON(t, signRaw(priv, PayloadType, []byte(unknown))), pub},
-		"bad schema":            {envelopeJSON(t, signRaw(priv, PayloadType, badSchemaBody)), pub},
-		"trailing data":         {envelopeJSON(t, signRaw(priv, PayloadType, append(append([]byte{}, body...), []byte(` {}`)...))), pub},
-		"not json":              {[]byte("nope"), pub},
+		"tampered payload":      {envelopeJSON(t, tamperedPayload), pub, ErrSignature},
+		"tampered payload type": {envelopeJSON(t, tamperedType), pub, ErrMalformed},
+		"wrong key":             {good, otherPub, ErrSignature},
+		"unknown field":         {envelopeJSON(t, signRaw(priv, PayloadType, []byte(unknown))), pub, ErrMalformed},
+		"bad schema":            {envelopeJSON(t, signRaw(priv, PayloadType, badSchemaBody)), pub, ErrUnknownSchema},
+		"trailing data":         {envelopeJSON(t, signRaw(priv, PayloadType, append(append([]byte{}, body...), []byte(` {}`)...))), pub, ErrMalformed},
+		"not json":              {[]byte("nope"), pub, ErrMalformed},
+		"policy hash":           {envelopeJSON(t, signRaw(priv, PayloadType, badHashBody)), pub, ErrMalformed},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Verify(c.env, c.pub); err == nil {
-				t.Fatal("Verify accepted a bad envelope")
+			if _, err := Verify(c.env, c.pub); !errors.Is(err, c.want) {
+				t.Errorf("Verify: err = %v, want %v", err, c.want)
+			}
+			if _, err := VerifyRecord(c.env, c.pub); !errors.Is(err, c.want) {
+				t.Errorf("VerifyRecord: err = %v, want %v", err, c.want)
 			}
 		})
+	}
+	if _, err := Verify(good, pub[:16]); err == nil {
+		t.Error("Verify took half a public key")
+	}
+	if _, err := Sign(sample(), priv[:16]); err == nil {
+		t.Error("Sign took half a private key")
+	}
+}
+
+// TestVerifyReadsV1Only: the reader kept for the first engine does not hand
+// a v2 record to code that expects a v1 receipt.
+func TestVerifyReadsV1Only(t *testing.T) {
+	env, err := SignRecord(vectorRecords(t)[5], vectorKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Verify(env, vectorPub()); !errors.Is(err, ErrUnknownSchema) || !strings.Contains(err.Error(), SchemaV2) {
+		t.Errorf("Verify on a v2 record: %v", err)
+	}
+}
+
+func TestCanonicalNormalizesToUTC(t *testing.T) {
+	a := sample()
+	b := a
+	b.StartedAt = a.StartedAt.In(time.FixedZone("x", 5*3600))
+	b.FinishedAt = a.FinishedAt.In(time.FixedZone("x", 5*3600))
+	ca, _ := Canonical(a)
+	cb, _ := Canonical(b)
+	if string(ca) != string(cb) {
+		t.Errorf("zone changes signed bytes:\n%s\n%s", ca, cb)
 	}
 }
 
@@ -178,21 +216,9 @@ func TestKeyFileGarbage(t *testing.T) {
 
 func TestSummary(t *testing.T) {
 	s := Summary(sample())
-	for _, want := range []string{"native", "sha256:00", "echo hi", "exit 0", "1 add", "1 allowed, 1 denied", "5.0 MiB", "3 peak"} {
+	for _, want := range []string{"native", "sha256:00", `"echo" "hi"`, "exit 0", "1 add", "1 allowed, 1 denied", "5.0 MiB", "3 peak"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("summary lacks %q:\n%s", want, s)
 		}
-	}
-}
-
-func TestCanonicalNormalizesToUTC(t *testing.T) {
-	a := sample()
-	b := a
-	b.StartedAt = a.StartedAt.In(time.FixedZone("x", 5*3600))
-	b.FinishedAt = a.FinishedAt.In(time.FixedZone("x", 5*3600))
-	ca, _ := Canonical(a)
-	cb, _ := Canonical(b)
-	if string(ca) != string(cb) {
-		t.Errorf("zone changes signed bytes:\n%s\n%s", ca, cb)
 	}
 }

@@ -1,0 +1,6 @@
+# Data of other projects kept in the source tree (never linked, never
+# packaged). One per line: path of the directory, licence, upstream,
+# separated by tabs. The directory must hold a README that names the
+# upstream commit and the licence text beside the data. An entry whose
+# directory is not in the tree is reported and left out of the notices.
+internal/seccomp/testdata/moby	Apache-2.0	https://github.com/moby/profiles

@@ -1,0 +1,4 @@
+# A licence name outside allowed.txt that is accepted for one module, after
+# reading what it covers there. One per line: module path, licence name,
+# reason, separated by tabs.
+github.com/modelcontextprotocol/go-sdk	CC-BY-4.0	its licence file puts the code under Apache-2.0 and MIT and only the documentation of the project under CC-BY-4.0; no documentation is linked or shipped

@@ -1,0 +1,4 @@
+# The list of pending gates of the fixture run.
+kill-tests  # not enforced in that run
+e2e         # not enforced in that run
+leak:internal/engine

@@ -1,0 +1,457 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sandmeter:schema:receipt-v1",
+  "title": "sandmeter receipt, schema v1: the payload of one signed receipt",
+  "description": "Structure of the JSON payload of a DSSE envelope whose payload type is application/vnd.sandmeter.receipt+json and whose schema member is sandmeter.receipt/v1, as the builds that wrote this schema wrote it. The schema is frozen. A verifier does not read the policy member to verify a receipt: it hashes its bytes as signed and compares them with policy_sha256.",
+  "$ref": "#/$defs/ReceiptV1",
+  "$defs": {
+    "ReceiptV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "id",
+        "backend",
+        "capabilities",
+        "policy_sha256",
+        "policy",
+        "image",
+        "argv",
+        "exit_code",
+        "killed",
+        "started_at",
+        "finished_at",
+        "duration_ms",
+        "stdout_sha256",
+        "stderr_sha256",
+        "stdout_truncated",
+        "stderr_truncated",
+        "diff",
+        "connections",
+        "cgroup",
+        "host"
+      ],
+      "properties": {
+        "schema": {
+          "const": "sandmeter.receipt/v1"
+        },
+        "id": {
+          "type": "string"
+        },
+        "backend": {
+          "type": "string"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/CapabilitiesV1"
+        },
+        "policy_sha256": {
+          "type": "string"
+        },
+        "policy": {
+          "$ref": "#/$defs/PolicyV1"
+        },
+        "image": {
+          "$ref": "#/$defs/ImageRefV1"
+        },
+        "argv": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "exit_code": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "killed": {
+          "type": "string"
+        },
+        "started_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$"
+        },
+        "finished_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "stdout_sha256": {
+          "type": "string"
+        },
+        "stderr_sha256": {
+          "type": "string"
+        },
+        "stdout_truncated": {
+          "type": "boolean"
+        },
+        "stderr_truncated": {
+          "type": "boolean"
+        },
+        "diff": {
+          "$ref": "#/$defs/DiffV1"
+        },
+        "connections": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/ConnectionV1"
+          }
+        },
+        "cgroup": {
+          "$ref": "#/$defs/CgroupStatsV1"
+        },
+        "host": {
+          "$ref": "#/$defs/HostV1"
+        }
+      }
+    },
+    "CapabilitiesV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "isolation",
+        "cpu_limit",
+        "memory_limit",
+        "pids_limit",
+        "wall_timeout",
+        "networks",
+        "read_only_root",
+        "seccomp",
+        "drop_capabilities",
+        "snapshot",
+        "needs_root"
+      ],
+      "properties": {
+        "backend": {
+          "type": "string"
+        },
+        "isolation": {
+          "type": "string"
+        },
+        "cpu_limit": {
+          "type": "boolean"
+        },
+        "memory_limit": {
+          "type": "boolean"
+        },
+        "pids_limit": {
+          "type": "boolean"
+        },
+        "wall_timeout": {
+          "type": "boolean"
+        },
+        "networks": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "read_only_root": {
+          "type": "boolean"
+        },
+        "seccomp": {
+          "type": "boolean"
+        },
+        "drop_capabilities": {
+          "type": "boolean"
+        },
+        "snapshot": {
+          "type": "boolean"
+        },
+        "needs_root": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ImageRefV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ref",
+        "digest"
+      ],
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        }
+      }
+    },
+    "DiffV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha256",
+        "truncated",
+        "entries"
+      ],
+      "properties": {
+        "sha256": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "entries": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/EntryV1"
+          }
+        }
+      }
+    },
+    "EntryV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "op",
+        "type",
+        "mode",
+        "size",
+        "sha256",
+        "target"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "op": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "size": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "path_escaped": {
+          "type": "boolean"
+        },
+        "target_escaped": {
+          "type": "boolean"
+        },
+        "skipped": {
+          "type": "string"
+        }
+      }
+    },
+    "ConnectionV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "proto",
+        "dst_ip",
+        "allowed"
+      ],
+      "properties": {
+        "proto": {
+          "type": "string"
+        },
+        "dst_ip": {
+          "type": "string"
+        },
+        "dst_port": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "allowed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "CgroupStatsV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "memory_peak_bytes",
+        "oom_kills",
+        "cpu_usage_usec",
+        "pids_peak",
+        "pids_max_hits"
+      ],
+      "properties": {
+        "memory_peak_bytes": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "oom_kills": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "cpu_usage_usec": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "pids_peak": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "pids_max_hits": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        }
+      }
+    },
+    "HostV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kernel",
+        "arch",
+        "sandmeter_version",
+        "backend_version"
+      ],
+      "properties": {
+        "kernel": {
+          "type": "string"
+        },
+        "arch": {
+          "type": "string"
+        },
+        "sandmeter_version": {
+          "type": "string"
+        },
+        "backend_version": {
+          "type": "string"
+        }
+      }
+    },
+    "PolicyV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "limits",
+        "network",
+        "filesystem",
+        "syscalls"
+      ],
+      "properties": {
+        "limits": {
+          "$ref": "#/$defs/PolicyLimitsV1"
+        },
+        "network": {
+          "$ref": "#/$defs/PolicyNetworkV1"
+        },
+        "filesystem": {
+          "$ref": "#/$defs/PolicyFilesystemV1"
+        },
+        "syscalls": {
+          "$ref": "#/$defs/PolicySyscallsV1"
+        }
+      }
+    },
+    "PolicyLimitsV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {
+          "type": "number"
+        },
+        "memory": {
+          "type": "string"
+        },
+        "pids": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "wall": {
+          "type": "string"
+        }
+      }
+    },
+    "PolicyNetworkV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "allow": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "PolicyFilesystemV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "read_only_root"
+      ],
+      "properties": {
+        "read_only_root": {
+          "type": "boolean"
+        }
+      }
+    },
+    "PolicySyscallsV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "filter"
+      ],
+      "properties": {
+        "filter": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

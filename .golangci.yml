@@ -1,0 +1,121 @@
+# golangci-lint v2. The default set ("standard": errcheck, govet, ineffassign,
+# staticcheck, unused) plus the linters that look for what a program that
+# runs as root, parses archives and starts other programs should not do.
+version: "2"
+
+run:
+  # The files of the root tests are only built with this tag: they are
+  # linted too.
+  build-tags:
+    - integration
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - copyloopvar
+    - errorlint
+    - gosec
+    - nilerr
+    - unconvert
+  settings:
+    errorlint:
+      # Only the comparisons and the type assertions on errors are checked.
+      # An error is formatted with %v, and not wrapped with %w, in many
+      # places on purpose: a cause that is a detail of the system (an errno
+      # of a mount, the text of another program) must not become part of
+      # what a caller can test with errors.Is.
+      errorf: false
+    staticcheck:
+      # The default checks, as the standalone staticcheck that this
+      # replaces ran them, minus the quick-fix suggestions of the QF
+      # family, which restyle working code (De Morgan's law, embedded
+      # fields) and are not findings.
+      checks:
+        - all
+        - -QF*
+        - -ST1000
+        - -ST1003
+        - -ST1016
+        - -ST1020
+        - -ST1021
+        - -ST1022
+    gosec:
+      excludes:
+        # The modes of files and directories are chosen one by one, in
+        # internal/layout and where a file is made, and pinned by tests: a
+        # rule that wants 0600 for everything cannot tell the state
+        # directory of root from a report that is meant to be read.
+        - G301
+        - G302
+        - G306
+        # The paths come from the operator on the command line or from the
+        # layout of the installation, which the program checks itself (a
+        # path that a user other than root can change is refused before it
+        # is opened or run). Taint analysis cannot see those checks.
+        - G304
+        - G703
+        - G704
+        # The program starts other programs by design (runsc, nft, the
+        # re-executed helpers) and by a path that it checks first.
+        - G204
+        # Conversions between the integer types of the kernel's structures,
+        # of the policy and of Go; the sizes that come from outside are
+        # bounded where they are parsed (policy, untar, receipt).
+        - G115
+        # The use of the system calls that Go does not wrap.
+        - G103
+        # An unhandled error is errcheck's finding, with fewer false ones.
+        - G104
+        # Walks of a tree that the program owns while nobody else can write
+        # to it (a session directory that only root enters).
+        - G122
+        # The name of a temporary file, not a secret.
+        - G404
+  exclusions:
+    generated: lax
+    presets:
+      - std-error-handling
+    rules:
+      # The fields of the structures of the kernel (Stat_t, Statfs_t) have
+      # the types of the architecture: int32 on some, int64 on others. The
+      # conversion that looks unnecessary on the machine of the linter is
+      # what keeps the code building on the others.
+      - linters:
+          - unconvert
+        path: ^internal/(differ|egress|image|seccomp)/
+      # The tests make files, directories and programs the way they need
+      # them, ignore the error of a clean-up, and read what they wrote.
+      - path: _test\.go
+        linters:
+          - gosec
+          - errcheck
+          - bodyclose
+      # internal/seccomp builds and installs system call filters: it calls
+      # the kernel through unsafe pointers and converts between the integer
+      # types of the kernel's structures and of Go, which is what the
+      # package is for. The conversions are held to the tables of each
+      # architecture by its tests.
+      - path: ^internal/seccomp/
+        linters:
+          - gosec
+      # internal/backend starts the sandbox: it runs the programs it was
+      # configured with (runsc, the re-executed init), through paths that
+      # the package checks first, and converts the ids and sizes of the
+      # kernel's structures.
+      - path: ^internal/backend/
+        linters:
+          - gosec
+      # The probes of the escape suite are the attack: they run inside a
+      # sandbox and do, on purpose, what the sandbox must refuse, and what
+      # they print is judged by the harness. Their errors are the result.
+      - path: ^internal/escape/probe/
+        linters:
+          - gosec
+          - errcheck
+      # Cleaning up after a failure: the error that is returned is the first
+      # one, and a second one has nowhere to go.
+      - linters:
+          - errcheck
+        text: "Error return value of `(netns\\.DeleteNamed|cg\\.Remove|s\\.Stop|p\\.Release|unix\\.Unlink)|\\(\\*os/exec\\.Cmd\\)\\.Run`"
+        path: ^internal/(backend/gvisor|engine)/

@@ -11,7 +11,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/camilbenameur/sandmeter/mcpserver"
+	"github.com/camilbenameur/sandmeter/internal/mcpserver"
 	"github.com/camilbenameur/sandmeter/receipt"
 )
 
@@ -46,7 +46,7 @@ func cmdRun(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer s.Stop(context.Background())
+	defer func() { _ = s.Stop(context.Background()) }()
 	o, err := s.Run(ctx, argv)
 	if err != nil {
 		return err
@@ -191,7 +191,7 @@ func cmdMCP(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer e.StopAll(context.Background())
+	defer func() { _ = e.StopAll(context.Background()) }()
 	return mcpserver.Serve(ctx, &mcpService{e: e}, version)
 }
 

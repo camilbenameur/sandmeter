@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 )
@@ -50,6 +52,40 @@ func TestCheckRefusesBadPolicy(t *testing.T) {
 	}
 }
 
+// TestVerifyRecordedV1Receipts runs the verify command on the v1 receipts
+// recorded under receipt/testdata/v1, with the public key in the form the
+// builds that wrote v1 keep next to their signing key.
+func TestVerifyRecordedV1Receipts(t *testing.T) {
+	dir := filepath.Join("..", "..", "receipt", "testdata", "v1")
+	pub := filepath.Join(dir, "key.pub")
+	for name, result := range map[string]string{
+		"success": "result:   exit 0\n",
+		"failed":  "result:   exit 2\n",
+		"killed":  "result:   killed (wall-timeout), exit 137\n",
+		"oom":     "result:   killed (oom), exit 137\n",
+	} {
+		code, out, stderr := runCLI("verify", "-pub", pub, filepath.Join(dir, name+".json"))
+		if code != 0 || !strings.Contains(out, "signature ok (key e3fe53e2a733fc90)\n") || !strings.Contains(out, result) {
+			t.Errorf("%s: exit %d, stdout:\n%s\nstderr:\n%s", name, code, out, stderr)
+		}
+	}
+
+	// The same receipt with one signed byte changed is refused.
+	env, err := os.ReadFile(filepath.Join(dir, "success.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := filepath.Join(t.TempDir(), "tampered.json")
+	i := bytes.Index(env, []byte(`"payload": "`)) + len(`"payload": "`)
+	env[i] ^= 1
+	if err := os.WriteFile(tampered, env, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runCLI("verify", "-pub", pub, tampered); code != 1 || !strings.Contains(stderr, "verify failed") {
+		t.Errorf("tampered receipt: exit %d, stderr %q", code, stderr)
+	}
+}
+
 func TestUsageErrors(t *testing.T) {
 	for _, args := range [][]string{{}, {"nope"}, {"caps", "-backend", "nope"}, {"check", "a", "b"}, {"run"}, {"pull"}, {"verify"}} {
 		if code, _, _ := runCLI(args...); code != 2 {
@@ -58,20 +94,55 @@ func TestUsageErrors(t *testing.T) {
 	}
 }
 
-func TestEvalAgentRefusesOutsideThrowawayCI(t *testing.T) {
-	t.Setenv("CI", "")
-	t.Setenv("SANDMETER_THROWAWAY_HOST", "")
-	code, _, stderr := runCLI("eval-agent")
-	if code != 1 || !strings.Contains(stderr, "refusing to run") {
-		t.Fatalf("exit %d, stderr %q", code, stderr)
+// TestLabCommandsAreNotHere checks the split: the benchmark and the agent
+// eval belong to sandmeter-lab, and the usage text says where they went.
+func TestLabCommandsAreNotHere(t *testing.T) {
+	for _, name := range []string{"bench", "eval-agent"} {
+		code, _, stderr := runCLI(name)
+		if code != 2 || !strings.Contains(stderr, "unknown command") || !strings.Contains(stderr, "sandmeter-lab") {
+			t.Errorf("%s: exit %d, stderr:\n%s", name, code, stderr)
+		}
 	}
-	if code, _, _ := runCLI("eval-agent", "-budget", "50"); code != 2 {
-		t.Fatalf("budget over the ceiling: exit %d, want 2", code)
+}
+
+// TestLinksNoModelSDK holds the reason the lab is a binary of its own: no
+// model SDK is linked into sandmeter. The module list of this test binary is
+// that of the command plus its tests, so a test that imports one fails too.
+func TestLinksNoModelSDK(t *testing.T) {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		t.Fatal("this test binary carries no build information to read its modules from")
 	}
-	if code, _, _ := runCLI("eval-agent", "-k", "5"); code != 2 {
-		t.Fatalf("k=5: exit %d, want 2", code)
+	if len(info.Deps) == 0 {
+		t.Fatal("the build information lists no module: the check below would pass on nothing")
 	}
-	if code, _, _ := runCLI("eval-agent", "-model", "gpt"); code != 2 {
-		t.Fatalf("unknown model: exit %d, want 2", code)
+	for _, dep := range info.Deps {
+		if strings.HasPrefix(dep.Path, "github.com/anthropics/") {
+			t.Errorf("sandmeter links %s: model clients belong in sandmeter-lab", dep.Path)
+		}
+	}
+}
+
+// TestLinksNoProbeCode holds the other split: the escape probe is a binary of
+// its own, built to be copied into a sandbox and try the way out from inside,
+// and sandmeter carries none of its code. The probe's code is a package that
+// can be imported, next to the escape harness that sandmeter does link, so
+// the build does not rule this out by itself.
+func TestLinksNoProbeCode(t *testing.T) {
+	out, err := exec.Command("go", "list", "-deps", ".").Output()
+	if err != nil {
+		t.Fatalf("go list -deps: %v", err)
+	}
+	harness := false
+	for _, pkg := range strings.Fields(string(out)) {
+		switch {
+		case strings.HasSuffix(pkg, "/internal/escape/harness"):
+			harness = true
+		case strings.HasSuffix(pkg, "/internal/escape/probe"):
+			t.Errorf("sandmeter links %s: the probe's code belongs in sandmeter-probe alone", pkg)
+		}
+	}
+	if !harness {
+		t.Fatal("go list does not report the escape harness among the packages of sandmeter: the check above would pass on nothing")
 	}
 }

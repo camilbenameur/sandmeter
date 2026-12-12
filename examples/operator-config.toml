@@ -1,0 +1,52 @@
+# An operator file that admits the three policies of this directory:
+# default.toml, proxy.toml and ci.toml.
+#
+# Install it as /etc/sandmeter/config.toml, owned by root and writable by
+# root only, in a directory of which the same is true:
+#
+#   install -D -o root -g root -m 0644 operator-config.toml /etc/sandmeter/config.toml
+#
+# The service refuses a file that anybody else could have written. A key
+# that is left out keeps its built-in value, which the default file of the
+# packages shows for every key; none is "no limit".
+
+version = 1
+
+[images]
+# The images proxy.toml names, besides the default one. "*" matches within
+# one path segment.
+allow = [
+  "docker.io/library/python:*",
+  "docker.io/library/node:*",
+  "docker.io/library/golang:*",
+]
+# Let a session pull an allowed image that is not in the store yet.
+pull = true
+
+# The ceiling: the largest policy a member of group "sandmeter" may ask for.
+
+[ceiling.limits]
+cpu = 4
+memory = "4GiB"
+pids = 4096
+wall = "1h"
+# The quota of a tmpfs writable layer is memory: keep it within the memory
+# limit.
+disk = "2GiB"
+
+[ceiling.storage]
+upper = "tmpfs"
+
+[ceiling.network]
+mode = "proxy"
+# The registries of Python, Node.js and Go. A registry that accepts uploads
+# is a way out for whatever a sandbox can read: registry.npmjs.org takes
+# packages from whoever holds a token for it, so a sandbox that is passed
+# such a token can publish with it.
+allow = [
+  "pypi.org",
+  "files.pythonhosted.org",
+  "registry.npmjs.org",
+  "proxy.golang.org",
+  "sum.golang.org",
+]
