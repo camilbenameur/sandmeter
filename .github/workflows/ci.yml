@@ -45,6 +45,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The whole history: the form of the commits is checked over a range.
+          fetch-depth: 0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -60,6 +62,19 @@ jobs:
       - run: go mod tidy -diff
       - name: Rules of the repository (pinned actions, runner images, leak checks, scripts)
         run: scripts/ci/check-repo.sh
+      - name: Form of the new commit messages
+        # Only the commits this push or pull request brings: the history
+        # before the check is left as it is.
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ]; then
+            # A new branch: what it adds to the default branch.
+            BASE=$(git merge-base origin/main "$HEAD_SHA")
+          fi
+          scripts/ci/check-commits.sh "$BASE..$HEAD_SHA"
       - name: actionlint
         # Without the linters it would borrow from the runner image, whose
         # versions move: the workflow syntax and expressions are what is

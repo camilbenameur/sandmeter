@@ -410,6 +410,33 @@ expect "check-repo: no pending line excuses a script" 1 "plain.sh" check_repo "$
 
 expect "check-repo: the list of pending gates must be readable" 2 "cannot read" env PENDING_FILE="$work/no-list" "$here/check-repo.sh" "$t"
 expect "check-repo: the repository itself" 0 "holds its rules" "$here/check-repo.sh"
+# ------------------------------------------------------- check-commits.sh
+
+msg() { printf '%b' "$1" > "$work/message"; "$here/check-commits.sh" --message "$work/message"; }
+expect "check-commits: a subject and a body" 0 "hold their form" msg 'Say what the commit does\n\nAnd why.\n'
+expect "check-commits: a subject alone" 0 "hold their form" msg 'Say what the commit does\n'
+expect "check-commits: the comments of the editor are not the message" 0 "hold their form" msg '# Please enter the commit message\nSay what the commit does\n'
+expect "check-commits: a subject of 73 characters" 1 "73 characters, at most 72" msg "$(printf 'A%.0s' $(seq 73))\n"
+expect "check-commits: a conventional prefix" 1 '"type:" prefix' msg 'fix: say what the commit does\n'
+expect "check-commits: a prefix with a scope" 1 '"type:" prefix' msg 'feat(policy): say what the commit does\n'
+expect "check-commits: a lowercase subject" 1 "does not start with a capital letter" msg 'say what the commit does\n'
+expect "check-commits: a trailing period" 1 "ends with a period" msg 'Say what the commit does.\n'
+expect "check-commits: a body glued to the subject" 1 "second line is not blank" msg 'Say what the commit does\nAnd why.\n'
+expect "check-commits: an empty message" 1 "the subject is empty" msg '\n'
+
+g=$work/commits
+git init -q "$g"
+gc() { git -C "$g" -c user.name="$1" -c user.email=a@example.com commit -q --allow-empty -m "$2"; }
+gc person 'Start the history'
+base=$(git -C "$g" rev-parse HEAD)
+gc person 'Add a thing that works'
+gc 'dependabot[bot]' 'bump x from 1 to 2.'
+range() { (cd "$g" && "$here/check-commits.sh" "$1"); }
+expect "check-commits: a range of good commits, and a bot's" 0 "hold their form" range "$base..HEAD"
+gc person 'wip.'
+expect "check-commits: a range with a bad commit names it" 1 "ends with a period" range "$base..HEAD"
+expect "check-commits: a range git cannot read" 2 "cannot read the range" range "nothing..HEAD"
+
 # --------------------------------------------------------- install-bin.sh
 #
 # The refusals need no root: the path is judged before anything is created.
