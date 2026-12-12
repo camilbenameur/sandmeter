@@ -13,8 +13,32 @@ sandmeter has not been audited by a third party.
 
 ## [Unreleased]
 
-No version has been released yet. This section describes the tree against
-the first public prototype and becomes the notes of the first release.
+### Added
+
+- Nothing yet.
+
+### Changed
+
+- Nothing yet.
+
+### Removed
+
+- Nothing yet.
+
+### Security
+
+- Nothing yet.
+
+### Withdrawn claims and refused capabilities
+
+- Nothing yet.
+
+## [0.1.0-alpha.1] - 2026-12-12
+
+The first release: an alpha, built from the hardening work that followed
+the first public prototype. This section describes it against that
+prototype. It is not production-ready and has not been audited by a third
+party.
 
 ### Added
 

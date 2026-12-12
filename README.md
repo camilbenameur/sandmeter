@@ -153,10 +153,64 @@ honest ratio to show.
 
 Full threat model: [docs/threat-model.md](docs/threat-model.md).
 
+## Install from a release
+
+Releases are alpha prereleases (the first is `v0.1.0-alpha.1`; see
+[CHANGELOG.md](CHANGELOG.md)) for Linux on amd64 and arm64. Each one
+publishes, on the [releases page](https://github.com/camilbenameur/sandmeter/releases):
+
+| File | What |
+|---|---|
+| `sandmeter_<version>_linux_<arch>.tar.gz` | `sandmeter`, `sandmeterd` and `sandmeter-probe`, static binaries |
+| `sandmeter-lab_<version>_linux_<arch>.tar.gz` | `sandmeter-lab` (benchmark and agent eval), kept out of the package on purpose |
+| `sandmeter_<version>_linux_<arch>.deb` | the same binaries and the systemd units; it runs no script and enables nothing |
+| `*.sbom.json` | the list of what each archive was built from, one per archive |
+| `checksums.txt`, `checksums.txt.sigstore.json` | the SHA-256 of every file, and its signature |
+
+Verify before you run anything. Download the files you want together with
+`checksums.txt` and `checksums.txt.sigstore.json` from the same release, in
+one directory, and run the script of this repository (it needs `cosign` 3 or
+later and the GitHub CLI, logged in with `gh auth login`):
+
+```sh
+packaging/verify/verify-release.sh DIR
+```
+
+It makes three checks, and the commands are written out in the script so
+that you can run them by hand:
+
+```sh
+# 1. the files are the ones that were published
+sha256sum --check --ignore-missing checksums.txt
+# 2. the checksum file was signed by the release workflow of this repository, for a version tag
+cosign verify-blob --bundle checksums.txt.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/camilbenameur/sandmeter/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' \
+  checksums.txt
+# 3. each file has a build provenance attestation from that workflow, for that tag
+gh attestation verify sandmeter_<version>_linux_<arch>.tar.gz --repo camilbenameur/sandmeter \
+  --signer-workflow camilbenameur/sandmeter/.github/workflows/release.yml --source-ref refs/tags/v<version>
+```
+
+A pass means the files are the ones the release workflow built from the
+tagged commit. It does not mean they are free of flaws, and sandmeter has
+not been audited by a third party. The attestation supports "SLSA Build L2"
+and nothing more. A check that cannot be made (a missing tool) is reported
+as skipped, never as verified.
+
+Then install either way. With the archive, put the three binaries in your
+`PATH` (for instance `/usr/local/bin`); with the package,
+`sudo apt install ./sandmeter_<version>_linux_<arch>.deb`. Either way,
+creating the `sandmeter` group and enabling the socket are steps you take
+yourself: the package does neither. In this alpha the `sandmeterd` service
+is a skeleton, so `sudo sandmeter run` is the way to use it (next section).
+
 ## Quick start
 
 Needs Linux with cgroup v2, root, `nft`, and for the gVisor backend `runsc` in
-`PATH`. Run it on a throwaway VM: sandmeter itself runs as root.
+`PATH`. Run it on a throwaway VM: sandmeter itself runs as root. From a
+release, use the installed `sandmeter` in place of `./sandmeter`; the
+commands below build from a clone.
 
 ```sh
 go build -o sandmeter ./cmd/sandmeter
