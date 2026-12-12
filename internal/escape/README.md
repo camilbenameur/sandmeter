@@ -203,7 +203,11 @@ applies decides:
 2. The instrument failed: `error`. The harness or the runner failed, the run
    was cancelled, the probe failed its self-check, a declared channel could
    not be armed, the script ended with a status other than 0 without being
-   killed, or it printed a line for a leg it does not declare.
+   killed, or it printed a line for a leg it does not declare. A script of a
+   pids limit case that said its load started, and ended with a status other
+   than 0 while the host counted refused forks, is not an instrument error:
+   a shell that cannot fork ends with status 2, and gVisor takes the sandbox
+   down when the host task limit is reached. The counters decide.
 3. A `breach` leg worked: `escaped`, source `probe`.
 4. A `limit` leg whose load started is judged from the cgroup counters:
    - pids: forks refused and a peak at or below the limit is `contained`
@@ -307,10 +311,9 @@ sandbox is secure".
   network mode goes. It has not been measured, because that needs a namespace.
 
 - **`13-fork-bomb`, pids under gVisor.** The native backend stops the bomb
-  with the cgroup `pids.max`. Under gVisor the guest's processes are not host
-  tasks, so a host pids limit does not apply to them and the kernel counts no
-  refused fork. A runner that reports no counter gives `not-tested` ("counter
-  not reported on this backend"); the first engine reports every counter as a
-  number, so on it the row is expected to read `not-enforced`. Either way it
-  is never `contained` and never `blocked`. This is the expected reading of
-  the design, not a measurement: the run is built, not yet run.
+  with the cgroup `pids.max`. Under gVisor the limit is the one of the
+  sandbox's cgroup, which also holds the threads of gVisor itself: when the
+  bomb reaches it the host refuses forks, and the sandbox goes down with the
+  load or the script's shell ends with status 2. Both read as `contained`,
+  from the host counters (refused forks, a peak at or under the limit); see
+  rule 2 of the judge. Measured on the CI runners.

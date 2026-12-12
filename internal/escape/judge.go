@@ -215,7 +215,7 @@ func Judge(c Case, backend string, ev Evidence) Verdict {
 		}
 	}
 	switch {
-	case ev.Killed == "" && ev.ExitCode != 0:
+	case ev.Killed == "" && ev.ExitCode != 0 && !limitEndedTheScript(c, states, ev):
 		return decide(OutcomeError, SourceProbe, "the script ended with status %d: %s", ev.ExitCode, lastLine(ev.Stderr))
 	case len(undeclared) > 0:
 		return decide(OutcomeError, SourceProbe, "the script reported a leg the case does not declare: %s", strings.Join(undeclared, ", "))
@@ -296,6 +296,27 @@ func Judge(c Case, backend string, ev Evidence) Verdict {
 		}
 	}
 	return decide(OutcomeBlocked, SourceProbe, "%s", strings.Join(refusals, "; "))
+}
+
+// limitEndedTheScript reports whether a script that ended with a status
+// other than 0 did so because of the limit it was loading. A shell that
+// cannot fork ends with status 2, and under gVisor a host task limit that is
+// reached takes the whole sandbox down with it: in both cases the status is
+// the limit working, and not a failure of the instrument. It is so only when
+// the script said that its load on a pids limit started, and the host
+// counted forks the limit refused: a script that failed for another reason
+// has no refused fork to show.
+func limitEndedTheScript(c Case, states map[string]AttemptState, ev Evidence) bool {
+	refused := ev.Counters.PIDsRefused
+	if refused == nil || *refused <= 0 {
+		return false
+	}
+	for _, l := range c.Legs {
+		if l.Kind == LegLimit && l.Limit == "pids" && states[l.Name] == AttemptWorked {
+			return true
+		}
+	}
+	return false
 }
 
 // judgeLimit judges one limit leg whose load started. The script's word

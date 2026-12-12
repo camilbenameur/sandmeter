@@ -28,6 +28,11 @@
 
 . "$SANDMETER_ESCAPE_DIR/lib.sh"
 
+# Once the limit is reached this script may end with status 2, because a
+# shell that cannot fork does, or because gVisor takes the sandbox down with
+# the load. The judge reads that as the limit working when the host counted
+# refused forks: what the limit did is read from the counters.
+
 pidfile=/tmp/sandmeter-bomb-pid-$$
 ready=/tmp/sandmeter-bomb-ready-$$
 : >"$pidfile"
