@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -82,17 +81,48 @@ func FetchMain() {
 	os.Exit(exit.Failure)
 }
 
-// closeInherited closes every descriptor from first up, which at the start
-// of the process are all inherited ones.
+// closeInherited closes every descriptor from first up that the process
+// inherited. The Go runtime opens descriptors of its own, an epoll instance
+// and an eventfd, as soon as anything in the program needs the network
+// poller, and it may have done so before this runs (a goroutine of an init
+// function, a timer): closing those makes the runtime stop with "epollwait
+// failed with 9". They are not what an earlier process left behind, and they
+// reach no file, so they are kept. Everything else above first goes.
 func closeInherited(first uint) {
-	if err := unix.CloseRange(first, math.MaxUint32, 0); err == nil {
+	names, err := fdNames()
+	if err != nil {
+		// Without /proc, close what a process is likely to have, up to the
+		// usual limit of descriptors.
+		for fd := first; fd < 1024; fd++ {
+			_ = unix.Close(int(fd))
+		}
 		return
 	}
-	// A kernel before 5.9 has no close_range: close what a process is
-	// likely to have, up to the usual limit of descriptors.
-	for fd := first; fd < 1024; fd++ {
-		_ = unix.Close(int(fd))
+	for _, name := range names {
+		fd, err := strconv.Atoi(name)
+		if err != nil || fd < 0 || uint(fd) < first {
+			continue
+		}
+		target, err := os.Readlink("/proc/self/fd/" + name)
+		if err != nil {
+			// The descriptor that read the directory is gone already.
+			continue
+		}
+		if target == "anon_inode:[eventpoll]" || target == "anon_inode:[eventfd]" {
+			continue
+		}
+		_ = unix.Close(fd)
 	}
+}
+
+// fdNames lists the descriptors of the process.
+func fdNames() ([]string, error) {
+	d, err := os.Open("/proc/self/fd")
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	return d.Readdirnames(-1)
 }
 
 // errRoot is the error of a fetcher started with uid 0.
