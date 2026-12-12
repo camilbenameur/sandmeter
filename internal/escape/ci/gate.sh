@@ -76,6 +76,10 @@ done
 cleanup() {
 	rm -rf "$work"
 	for d in $made; do
+		# The gVisor backend leaves the file it bind-mounts as an empty
+		# network namespace in its directory, after it has detached the
+		# mount: a file that is still a mount point is not removed.
+		case "$d" in /run/sandmeter/runsc) sudo rm -f "$d/null-netns" 2>/dev/null || true ;; esac
 		sudo rmdir "$d" 2>/dev/null || true
 	done
 }

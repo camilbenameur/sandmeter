@@ -317,6 +317,17 @@ jobs:
           # compared.
           if systemctl cat sandmeter.service > /dev/null 2>&1; then
             sudo systemctl start sandmeter.service
+            # Where the service is still the skeleton that ends at once,
+            # its control group is there for a moment and then is not:
+            # the state is taken once the unit has settled, so that the
+            # comparison does not read that as something the suite did.
+            for _ in $(seq 20); do
+              case "$(systemctl is-active sandmeter.service || true)" in
+                activating | deactivating | reloading) sleep 0.5 ;;
+                *) break ;;
+              esac
+            done
+            sleep 2
           fi
           # The helpers of the root side are named "exe" by the kernel: only
           # the files the snapshot is told to look for find them.
