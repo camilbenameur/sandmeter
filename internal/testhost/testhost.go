@@ -661,7 +661,7 @@ func Take(scope Scope) Snapshot {
 		Mounts:     mounts(scope.Proc + "/self/mountinfo"),
 		HostMounts: mounts(scope.Proc + "/1/mountinfo"),
 		Cgroups:    cgroups(scope),
-		Links:      names(scope.Sys+"/class/net", "links"),
+		Links:      links(scope.Sys + "/class/net"),
 		Netns:      names(scope.NetnsDir, "netns"),
 		Loops:      loops(scope.Sys + "/block"),
 		Processes:  processes(scope),
@@ -729,6 +729,23 @@ func cgroups(scope Scope) []string {
 
 // names lists the entries of a directory. A directory that does not exist
 // has no entries.
+// links lists the network interfaces that a test could have made: the ones
+// without hardware behind them. A runner may gain a physical interface while
+// the tests run (the virtual function of an accelerated network card shows
+// up some time after the machine started), and that is the machine's doing,
+// not a leftover. An interface with hardware has a "device" entry in sysfs.
+func links(dir string) []string {
+	all := names(dir, "links")
+	var out []string
+	for _, name := range all {
+		if _, err := os.Lstat(filepath.Join(dir, name, "device")); err == nil {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
 func names(dir, what string) []string {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {

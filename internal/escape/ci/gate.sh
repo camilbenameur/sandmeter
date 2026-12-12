@@ -63,8 +63,25 @@ for f in "$sandmeter" "$probe"; do
 	fi
 done
 
+# The suite makes directories of its own in /run on first use: its work
+# directory, and the ones the backends keep for the network and for gVisor.
+# They are empty when no session is left, and the job compares the host with
+# what it was before. The ones that were not there are removed at the end,
+# and only when they are empty: a directory with something in it is what the
+# comparison is there to find.
+made=
+for d in /run/sandmeter/runsc /run/sandmeter/net /run/sandmeter-escape; do
+	[ -e "$d" ] || made="$made $d"
+done
+cleanup() {
+	rm -rf "$work"
+	for d in $made; do
+		sudo rmdir "$d" 2>/dev/null || true
+	done
+}
+
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap cleanup EXIT
 report=$work/escape.json
 
 # The harness insists that the variable holds the machine's own name.
