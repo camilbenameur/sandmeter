@@ -386,7 +386,7 @@ func streamLayer(out io.Writer, i int, l v1.Layer) error {
 		return fmt.Errorf("open: %w", err)
 	}
 	defer rc.Close()
-	if i < 0 || int64(i) > math.MaxUint32 {
+	if i < 0 || i > math.MaxInt32 {
 		return fmt.Errorf("layer position %d does not fit a frame", i)
 	}
 	var pos [4]byte
