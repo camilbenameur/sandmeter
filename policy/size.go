@@ -63,11 +63,11 @@ func ParseBytes(s string) (int64, error) {
 	if i == 0 || !known {
 		return 0, fmt.Errorf("size %s is not a whole number followed by an optional unit (%s, in any letter case; K, M, G and T alone are binary)", quote(s), sizeUnits)
 	}
-	n, err := strconv.ParseUint(t[:i], 10, 64)
-	if err != nil || n > uint64(math.MaxInt64)/uint64(mult) {
+	n, err := strconv.ParseInt(t[:i], 10, 64)
+	if err != nil || n > math.MaxInt64/mult {
 		return 0, fmt.Errorf("size %s is too large: a size is at most %d bytes (units: %s)", quote(s), int64(math.MaxInt64), sizeUnits)
 	}
-	return int64(n) * mult, nil
+	return n * mult, nil
 }
 
 func sizeUnit(unit string) (int64, bool) {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -385,6 +386,9 @@ func streamLayer(out io.Writer, i int, l v1.Layer) error {
 		return fmt.Errorf("open: %w", err)
 	}
 	defer rc.Close()
+	if i < 0 || int64(i) > math.MaxUint32 {
+		return fmt.Errorf("layer position %d does not fit a frame", i)
+	}
 	var pos [4]byte
 	binary.BigEndian.PutUint32(pos[:], uint32(i))
 	if err := writeFrame(out, frameLayerStart, pos[:]); err != nil {
