@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -59,6 +60,9 @@ func removeRuntimeDirs(t *testing.T, dirs ...string) {
 	}
 	t.Cleanup(func() {
 		for _, d := range made {
+			// The network setup makes its own directory in the state
+			// directory, empty when no session is left.
+			_ = os.Remove(filepath.Join(d, "net"))
 			if err := os.Remove(d); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				t.Errorf("the test left %s, and it is not empty: %v", d, err)
 			}

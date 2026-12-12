@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -74,8 +75,16 @@ func TestLegacySuiteOnNative(t *testing.T) {
 	// there to find. Registered after AssertClean, so that it runs first.
 	nativeState := filepath.Join(state, "native")
 	t.Cleanup(func() {
+		// The network setup makes its own directory in it, empty when no
+		// session is left.
+		_ = os.Remove(filepath.Join(nativeState, "net"))
 		if err := os.Remove(nativeState); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("the native backend left something in its state directory: %v", err)
+			var left []string
+			_ = filepath.WalkDir(nativeState, func(p string, _ fs.DirEntry, _ error) error {
+				left = append(left, p)
+				return nil
+			})
+			t.Errorf("the native backend left something in its state directory: %v\n%s", err, strings.Join(left, "\n"))
 		}
 	})
 
