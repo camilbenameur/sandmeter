@@ -126,8 +126,10 @@ type DiffV1 struct {
 	// SHA256 is the hex SHA-256 of the JSON encoding (encoding/json, no
 	// indentation) of Entries, an empty list being "[]".
 	SHA256 string `json:"sha256"`
-	// Truncated is set when the entry limit or a hashing budget was reached:
-	// the list is then incomplete or holds entries without a content hash.
+	// Truncated is set when the list is incomplete or holds entries without
+	// a content hash: the entry limit, the bound on the encoded entries or a
+	// hashing budget was reached, a directory past the depth or path bound
+	// was not entered, or the walk was cancelled.
 	Truncated bool      `json:"truncated"`
 	Entries   []EntryV1 `json:"entries"`
 }

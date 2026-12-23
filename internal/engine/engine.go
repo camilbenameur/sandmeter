@@ -204,8 +204,9 @@ func (s *Session) Run(ctx context.Context, argv []string) (Output, error) {
 		return Output{Result: res}, err
 	}
 	// A receipt that verify refuses is no receipt. The budget of the diff
-	// keeps its entries far below this; the command line and the
-	// connections have none.
+	// keeps its entries at about two thirds of this once in base64. The
+	// command line and the connections are not counted in that budget: this
+	// check covers them.
 	if len(env) > receipt.MaxEnvelopeBytes {
 		return Output{Result: res}, fmt.Errorf("sign receipt: the envelope is %d bytes, more than the %d a receipt may be", len(env), receipt.MaxEnvelopeBytes)
 	}
