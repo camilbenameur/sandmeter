@@ -165,9 +165,11 @@ func (s *Stack) freshUpper() error {
 }
 
 // lowers returns the read-only layers, top first, as overlayfs wants them.
-func (s *Stack) lowers() []string {
+func (s *Stack) lowers() []string { return s.lowersFrom(s.parent) }
+
+func (s *Stack) lowersFrom(parent string) []string {
 	var out []string
-	for id := s.parent; id != ""; id = s.snaps[id].parent {
+	for id := parent; id != ""; id = s.snaps[id].parent {
 		out = append(out, s.snaps[id].dir)
 	}
 	out = append(out, s.path("base"))
@@ -177,16 +179,26 @@ func (s *Stack) lowers() []string {
 	return out
 }
 
-func (s *Stack) mount() error {
-	for _, l := range s.lowers() {
+// options is the mount option string over these lower layers, or why the
+// kernel would not take it.
+func (s *Stack) options(lowers []string) (string, error) {
+	for _, l := range lowers {
 		if strings.ContainsAny(l, ",:") {
-			return fmt.Errorf("layers: path %q contains ',' or ':'", l)
+			return "", fmt.Errorf("layers: path %q contains ',' or ':'", l)
 		}
 	}
 	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s",
-		strings.Join(s.lowers(), ":"), s.path("upper"), s.path("work"))
+		strings.Join(lowers, ":"), s.path("upper"), s.path("work"))
 	if len(opts) >= unix.Getpagesize() {
-		return fmt.Errorf("layers: overlay options too long (%d bytes): too many layers", len(opts))
+		return "", fmt.Errorf("layers: overlay options too long (%d bytes): too many layers", len(opts))
+	}
+	return opts, nil
+}
+
+func (s *Stack) mount() error {
+	opts, err := s.options(s.lowers())
+	if err != nil {
+		return err
 	}
 	if err := unix.Mount("overlay", s.path("merged"), "overlay", unix.MS_NODEV, opts); err != nil {
 		return fmt.Errorf("layers: mount overlay: %w", err)
@@ -226,32 +238,64 @@ func (s *Stack) DiffBase() string {
 	return s.parent
 }
 
-// Snapshot freezes the upper layer. No command may run during the call.
+// backToUpper puts the layer at dir back as the upper directory, over parent,
+// and mounts it again, after a step that failed. It returns cause, joined with
+// what could not be undone.
+func (s *Stack) backToUpper(dir, parent string, cause error) error {
+	s.parent = parent
+	err := os.RemoveAll(s.path("upper"))
+	if err == nil {
+		err = os.Rename(dir, s.path("upper"))
+	}
+	if err == nil {
+		if err = os.Mkdir(s.path("work"), 0o755); errors.Is(err, os.ErrExist) {
+			err = nil
+		}
+	}
+	if err == nil {
+		err = s.mount()
+	}
+	return errors.Join(cause, err)
+}
+
+// Snapshot freezes the upper layer. No command may run during the call. A
+// call that fails leaves the upper layer and its parent as they were.
 func (s *Stack) Snapshot() (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.snaps) >= MaxSnapshots {
 		return "", fmt.Errorf("layers: at most %d snapshots", MaxSnapshots)
 	}
-	if err := s.unmount(); err != nil {
-		return "", err
-	}
 	s.nextID++
 	id := "s" + strconv.Itoa(s.nextID)
 	dir := s.path("snap", id)
+	// Checked before anything moves: the new layer may be one too many.
+	if _, err := s.options(append([]string{dir}, s.lowers()...)); err != nil {
+		return "", err
+	}
+	if err := s.unmount(); err != nil {
+		return "", err
+	}
 	if err := os.Rename(s.path("upper"), dir); err != nil {
 		return "", errors.Join(fmt.Errorf("layers: snapshot: %w", err), s.mount())
 	}
-	s.snaps[id] = snapshot{dir: dir, parent: s.parent}
+	parent := s.parent
+	s.snaps[id] = snapshot{dir: dir, parent: parent}
 	s.parent = id
-	if err := s.freshUpper(); err != nil {
-		return "", err
+	err := s.freshUpper()
+	if err == nil {
+		err = s.mount()
 	}
-	return id, s.mount()
+	if err != nil {
+		delete(s.snaps, id)
+		return "", s.backToUpper(dir, parent, err)
+	}
+	return id, nil
 }
 
 // Restore discards the upper layer and continues from snapshot id ("image"
-// restores the original image). No command may run during the call.
+// restores the original image). No command may run during the call. A call
+// that fails leaves the upper layer and its parent as they were.
 func (s *Stack) Restore(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -261,14 +305,34 @@ func (s *Stack) Restore(id string) error {
 	if _, ok := s.snaps[id]; id != "" && !ok {
 		return fmt.Errorf("layers: unknown snapshot %q", id)
 	}
+	if _, err := s.options(s.lowersFrom(id)); err != nil {
+		return err
+	}
 	if err := s.unmount(); err != nil {
 		return err
 	}
-	s.parent = id
-	if err := s.freshUpper(); err != nil {
-		return err
+	// The upper layer is kept aside until the new one is mounted.
+	old := s.path("discarded")
+	err := os.RemoveAll(old)
+	if err == nil {
+		err = os.Rename(s.path("upper"), old)
 	}
-	return s.mount()
+	if err != nil {
+		return errors.Join(fmt.Errorf("layers: restore: %w", err), s.mount())
+	}
+	parent := s.parent
+	s.parent = id
+	err = s.freshUpper()
+	if err == nil {
+		err = s.mount()
+	}
+	if err != nil {
+		return s.backToUpper(old, parent, err)
+	}
+	if err := os.RemoveAll(old); err != nil {
+		return fmt.Errorf("layers: restore: %w", err)
+	}
+	return nil
 }
 
 // Close unmounts the overlay and deletes every layer this stack created.
