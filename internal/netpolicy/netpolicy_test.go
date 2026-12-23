@@ -316,7 +316,9 @@ func TestFindForwardDrop(t *testing.T) {
 	clean := `{"nftables":[
 	 {"chain":{"family":"ip","table":"filter","name":"FORWARD","type":"filter","hook":"forward","prio":0,"policy":"accept"}},
 	 {"chain":{"family":"inet","table":"sandmeter_a1","name":"fwd","type":"filter","hook":"forward","prio":-1,"policy":"drop"}},
-	 {"chain":{"family":"ip","table":"filter","name":"INPUT","type":"filter","hook":"input","prio":0,"policy":"drop"}}]}`
+	 {"chain":{"family":"ip","table":"filter","name":"INPUT","type":"filter","hook":"input","prio":0,"policy":"drop"}},
+	 {"chain":{"family":"ip6","table":"filter","name":"FORWARD","type":"filter","hook":"forward","prio":0,"policy":"drop"}},
+	 {"chain":{"family":"bridge","table":"filter","name":"FORWARD","type":"filter","hook":"forward","prio":0,"policy":"drop"}}]}`
 	if blocked, _, err := findForwardDrop([]byte(clean)); err != nil || blocked {
 		t.Errorf("clean case: %v %v", blocked, err)
 	}
