@@ -45,7 +45,7 @@ A receipt covers three things:
   With the default read-only root, only writes under `/tmp` are possible, so
   the diff stays nearly empty; see "Choosing a policy" for installs. The diff
   is cumulative: everything written since the image, or since the last
-  `snapshot`, not only what this command wrote.
+  `snapshot` or `restore`, not only what this command wrote.
 - **Connections**: recorded in `allowlist` mode only. Each outbound flow the
   command attempted, with protocol, address, port and whether the policy
   allowed it. There is no DNS in the sandbox: a host name that is not in
