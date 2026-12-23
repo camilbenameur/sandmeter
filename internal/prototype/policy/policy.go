@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strconv"
@@ -75,19 +76,31 @@ func Default() Policy {
 
 // Load reads a TOML policy. Fields missing from the file keep their Default value.
 func Load(path string) (Policy, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return Policy{}, err
+	}
+	defer f.Close()
+	// One byte more than Parse takes, so that it refuses a longer file.
+	data, err := io.ReadAll(io.LimitReader(f, publicpolicy.MaxFileBytes+1))
 	if err != nil {
 		return Policy{}, err
 	}
 	return Parse(data)
 }
 
+// maxUnknownKeys is the most unknown keys that the error of Parse names.
+const maxUnknownKeys = 8
+
 // Parse decodes a TOML policy on top of Default and rejects unknown keys,
 // so a typo cannot silently disable a restriction.
 func Parse(data []byte) (Policy, error) {
+	if len(data) > publicpolicy.MaxFileBytes {
+		return Policy{}, fmt.Errorf("policy: more than %d bytes long", publicpolicy.MaxFileBytes)
+	}
 	// The decoder spends memory quadratic in the nesting and in the number of
-	// parts of a key, so a file that nests too deep is refused before it is
-	// decoded.
+	// parts of a key, and keeps the name of a table once for every key under
+	// it, so CheckNesting refuses such a file before it is decoded.
 	if err := publicpolicy.CheckNesting(data); err != nil {
 		return Policy{}, fmt.Errorf("policy: %w", err)
 	}
@@ -97,9 +110,12 @@ func Parse(data []byte) (Policy, error) {
 		return Policy{}, fmt.Errorf("policy: %w", err)
 	}
 	if und := md.Undecoded(); len(und) > 0 {
-		keys := make([]string, len(und))
-		for i, k := range und {
-			keys[i] = k.String()
+		keys := make([]string, 0, maxUnknownKeys+1)
+		for _, k := range und[:min(len(und), maxUnknownKeys)] {
+			keys = append(keys, k.String())
+		}
+		if more := len(und) - maxUnknownKeys; more > 0 {
+			keys = append(keys, fmt.Sprintf("and %d more", more))
 		}
 		return Policy{}, fmt.Errorf("policy: unknown keys: %s", strings.Join(keys, ", "))
 	}

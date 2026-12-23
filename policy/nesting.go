@@ -16,9 +16,16 @@ const MaxNesting = 8
 // schema is that long.
 const MaxKeyParts = 16
 
+// MaxKeyBytes is the longest that a key, or the name in the header of a
+// table, may be written, its dots and quotes included. The longest of a real
+// file is about thirty bytes.
+const MaxKeyBytes = 64
+
 // CheckNesting reports a document whose arrays and inline tables nest more
 // than MaxNesting deep, or that has a dotted key or a table header of more
-// than MaxKeyParts parts. It is made to be called before the document is
+// than MaxKeyParts parts, or a key or a table name longer than MaxKeyBytes.
+// The decoder keeps the whole name of every key, the name of its table in
+// front, so that one long name times many short keys exhausts a host. It is made to be called before the document is
 // given to the TOML decoder, which costs memory quadratic in the depth and in
 // the number of parts of a key: measured, a 24 KB document of nested inline
 // tables took 2.4 GB, a 16 KB key of the form a.a.a. ... took 2.5 GB, and a
@@ -37,6 +44,16 @@ const MaxKeyParts = 16
 // still not be TOML.
 func CheckNesting(data []byte) error {
 	depth, dots := 0, 0
+	// What may be a key or a table name starts at name: it is one when "="
+	// follows, or "]" on a line that is the header of a table.
+	name, header := 0, false
+	tooLong := func(end int) error {
+		if len(bytes.TrimSpace(data[name:end])) <= MaxKeyBytes {
+			return nil
+		}
+		line := 1 + bytes.Count(data[:end], []byte{'\n'})
+		return fmt.Errorf("line %d has a key or a table name of more than %d bytes: a policy needs far less, so the file is refused before it is read", line, MaxKeyBytes)
+	}
 	for i := 0; i < len(data); {
 		switch c := data[i]; c {
 		case '#':
@@ -51,10 +68,17 @@ func CheckNesting(data []byte) error {
 			}
 			i++
 		case '\n', '=', ',':
-			dots = 0
+			if c == '=' {
+				if err := tooLong(i); err != nil {
+					return err
+				}
+			}
+			dots, name = 0, i+1
+			header = header && c != '\n'
 			i++
 		case '[', '{':
-			dots = 0
+			header = header || c == '[' && depth == 0 && opensLine(data, i)
+			dots, name = 0, i+1
 			depth++
 			if depth > MaxNesting {
 				line := 1 + bytes.Count(data[:i], []byte{'\n'})
@@ -62,7 +86,13 @@ func CheckNesting(data []byte) error {
 			}
 			i++
 		case ']', '}':
-			dots = 0
+			if c == ']' && header {
+				if err := tooLong(i); err != nil {
+					return err
+				}
+				header = false
+			}
+			dots, name = 0, i+1
 			if depth > 0 {
 				depth--
 			}
@@ -72,6 +102,25 @@ func CheckNesting(data []byte) error {
 		}
 	}
 	return nil
+}
+
+// opensLine reports whether only blanks come before i on its line, or only
+// the byte order mark that the decoder skips.
+func opensLine(data []byte, i int) bool {
+	for i > 0 && (data[i-1] == ' ' || data[i-1] == '\t') {
+		i--
+	}
+	if i == 0 || data[i-1] == '\n' {
+		return true
+	}
+	if i > 3 {
+		return false
+	}
+	switch string(data[:i]) {
+	case "\ufeff", "\xff\xfe", "\xfe\xff":
+		return true
+	}
+	return false
 }
 
 // skipLine returns the index of the end of the line that i is on.

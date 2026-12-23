@@ -36,7 +36,7 @@ func TestCheckNesting(t *testing.T) {
 		{"after a multi-line string that is not closed by two quotes", "x = \"\"\"a\"\"b\"\"\"\ny = " + deep(MaxNesting+1) + "\n", false},
 		{"after a quoted key", "\"a[\" = 1\ny = " + deep(MaxNesting+1) + "\n", false},
 		{"after a string that its line ends", "x = \"never closed\ny = " + deep(MaxNesting+1) + "\n", false},
-		{"in a quoted key of a header", "[\"" + deep(100) + "\"]\nx = 1\n", true},
+		{"in a quoted key of a header", "[\"" + deep(20) + "\"]\nx = 1\n", true},
 	} {
 		err := CheckNesting([]byte(tc.doc))
 		if (err == nil) != tc.ok {

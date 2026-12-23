@@ -2,6 +2,9 @@ package policy
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -195,5 +198,34 @@ func TestParseRefusesDeepNesting(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "nests") {
 		t.Fatalf("error does not report the nesting: %v", err)
+	}
+}
+
+func TestParseRefusesAFileTooLongOrANameTooLong(t *testing.T) {
+	// One byte over the longest file that is read, all of it a comment.
+	big := []byte("#" + strings.Repeat("x", 256<<10))
+	if _, err := Parse(big); err == nil {
+		t.Error("Parse took a file longer than 256 KiB")
+	}
+	path := filepath.Join(t.TempDir(), "policy.toml")
+	if err := os.WriteFile(path, big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Error("Load took a file longer than 256 KiB")
+	}
+	if _, err := Parse([]byte("[" + strings.Repeat("k", 100) + "]\n0=1\n")); err == nil || strings.Contains(err.Error(), "unknown keys") {
+		t.Errorf("a long table name reached the decoder: %v", err)
+	}
+}
+
+func TestParseListsOnlyAFewUnknownKeys(t *testing.T) {
+	var doc strings.Builder
+	for i := range 1000 {
+		fmt.Fprintf(&doc, "k%d = 1\n", i)
+	}
+	_, err := Parse([]byte(doc.String()))
+	if err == nil || !strings.Contains(err.Error(), "k0") || len(err.Error()) > 1000 {
+		t.Errorf("want an error that names a few of the unknown keys, got %d bytes", len(fmt.Sprint(err)))
 	}
 }
