@@ -123,9 +123,9 @@ root process.
 | Layer | native | gvisor |
 |---|---|---|
 | What executes the sandboxed program's system calls | the host kernel | the gVisor Sentry, a user-space kernel; the Sentry itself makes a reduced set of host syscalls under its own seccomp filter |
-| User namespace | root inside maps to host uid 100000 (unprivileged) | gVisor's own user model; the Sentry runs as an unprivileged host user |
+| User namespace | root inside maps to host uid 100000 (unprivileged) | none on the host in this version (no user namespace in the OCI bundle, `directfs` on): the Sentry and the gofer run as **host root**, with reduced capabilities, a minimal chroot and the Sentry's own seccomp filter. Users inside the sandbox are gVisor's own |
 | Mount, PID, UTS, IPC, cgroup namespaces | yes | yes (implemented by the Sentry) |
-| Root filesystem | overlayfs on the host, `pivot_root`, read-only except `/tmp` and `/workspace` | same overlay, served to the Sentry through the gofer, read-only except `/tmp` and `/workspace` |
+| Root filesystem | overlayfs on the host, `pivot_root`, read-only except `/tmp` and `/workspace` | same overlay, opened by the gofer and then read and written by the Sentry itself (`directfs`, the runsc default), read-only except `/tmp` and `/workspace` |
 | `/proc`, `/sys` | new procfs with masked files, read-only `/proc/sys` and friends, read-only sysfs | the Sentry's own procfs and sysfs |
 | Devices | tmpfs `/dev` with null, zero, full, random, urandom, tty bind-mounted; no mknod (user namespace) | the Sentry's devices |
 | Syscall filter | hand-written seccomp-BPF deny list (`internal/seccomp`) | the same list translated to OCI and enforced by the Sentry |
@@ -188,6 +188,8 @@ snapshot renames, cleanup) is a host compromise. Run it on a throwaway VM.
 ## Known gaps to close
 
 - No disk quota on the writable layer.
+- Under the gVisor backend the Sentry and the gofer are host root: a compromise
+  of the Sentry does not land on an unprivileged uid.
 - Stale network lock files after a crash are not reclaimed.
 - No per-sandbox user namespace ranges: all sandboxes share host uids
   100000-165535, so two concurrent sandboxes could signal each other's processes
