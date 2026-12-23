@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"strconv"
@@ -125,7 +126,11 @@ func (p Policy) Validate(caps sandbox.Capabilities) (sandbox.Spec, error) {
 	var spec sandbox.Spec
 
 	// Limits.
-	if p.Limits.CPU < 0 {
+	// TOML has nan and inf. NaN fails every comparison, and neither can be
+	// written in JSON, so the receipt of the run could not be made.
+	if math.IsNaN(p.Limits.CPU) || math.IsInf(p.Limits.CPU, 0) {
+		bad("limits.cpu", "must be a finite number, got %v", p.Limits.CPU)
+	} else if p.Limits.CPU < 0 {
 		bad("limits.cpu", "must be >= 0, got %v", p.Limits.CPU)
 	} else if p.Limits.CPU > 0 {
 		spec.Limits.CPU = p.Limits.CPU

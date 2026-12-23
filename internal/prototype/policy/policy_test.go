@@ -197,3 +197,18 @@ func TestParseRefusesDeepNesting(t *testing.T) {
 		t.Fatalf("error does not report the nesting: %v", err)
 	}
 }
+
+// A CPU limit that is not a number is not "no limit": the policy is refused
+// before anything runs.
+func TestValidateRefusesNonFiniteCPU(t *testing.T) {
+	for _, value := range []string{"nan", "+nan", "-nan", "inf", "+inf", "-inf"} {
+		p, err := Parse([]byte("[limits]\ncpu = " + value + "\n"))
+		if err != nil {
+			t.Fatalf("cpu = %s: parse: %v", value, err)
+		}
+		_, err = p.Validate(allCaps())
+		if got := strings.Join(fields(err), ","); got != "limits.cpu" {
+			t.Errorf("cpu = %s: violations %q, want limits.cpu", value, got)
+		}
+	}
+}
