@@ -24,7 +24,8 @@ The client starts the process and talks to it over stdio. Nothing listens on
 a network port. The server must run as root, so this block works only in a
 client that itself runs as root, on a throwaway VM (next section). Started by
 any other user, the server stops before the first message: it cannot create its
-state directory, `/var/lib/sandmeter`.
+state directory, `/var/lib/sandmeter`, or cannot use the one that root left
+there.
 
 ## Run it as root, on a throwaway VM
 

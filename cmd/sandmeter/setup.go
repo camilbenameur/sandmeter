@@ -47,6 +47,11 @@ func newEngine(receiptDir string) (*engine.Engine, error) {
 	}
 	key, err := receipt.LoadOrCreateKey(keyPath())
 	if err != nil {
+		// A state directory that an earlier run as root left passes the
+		// MkdirAll above: another user is stopped here.
+		if os.Geteuid() != 0 {
+			return nil, fmt.Errorf("signing key: %w; sandmeter starts sandboxes and needs root: run it as root", err)
+		}
 		return nil, fmt.Errorf("signing key: %w", err)
 	}
 	if receiptDir == "" {

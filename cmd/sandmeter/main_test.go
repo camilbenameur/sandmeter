@@ -160,3 +160,18 @@ func TestStateDirectoryErrorSaysRootIsNeeded(t *testing.T) {
 		t.Fatalf("got %v, want an error that says root is needed", err)
 	}
 }
+
+// TestForeignStateDirectoryErrorSaysRootIsNeeded: after a run with sudo the
+// state directory is there and belongs to root, so creating it succeeds and
+// the signing key is what stops the next user.
+func TestForeignStateDirectoryErrorSaysRootIsNeeded(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root owns the directory this test reads")
+	}
+	// A directory of root that no user can write to: nothing is created.
+	t.Setenv("SANDMETER_HOME", "/usr")
+	_, err := newEngine("")
+	if err == nil || !strings.Contains(err.Error(), "needs root: run it as root") {
+		t.Fatalf("got %v, want an error that says root is needed", err)
+	}
+}
