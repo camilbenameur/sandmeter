@@ -8,10 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
-	"syscall"
 
 	"github.com/camilbenameur/sandmeter/internal/hidden"
+	"github.com/camilbenameur/sandmeter/internal/interrupt"
 )
 
 var version = "dev"
@@ -20,7 +19,7 @@ func main() {
 	// The sandbox init is this same binary, re-executed inside the new
 	// namespaces. It must take over before anything else runs.
 	hidden.DispatchLegacy(os.Args)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := interrupt.Context()
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
