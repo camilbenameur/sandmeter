@@ -195,8 +195,9 @@ snapshot renames, cleanup) is a host compromise. Run it on a throwaway VM.
   100000-165535, so two concurrent sandboxes could signal each other's processes
   if they could see them (PID namespaces prevent seeing them).
 - Allowlist is TCP only.
-- Under the gVisor backend, a host cgroup `pids.max` does not limit the number
-  of guest processes: they live inside the Sentry and are not host tasks. A
-  gVisor fork bomb is bounded by the Sentry's memory limit instead, not by pids.
-  The native backend, where guest processes are host tasks, does enforce `pids.max`.
-  This is visible in the escape suite (case 13).
+- Under the gVisor backend, the cgroup `pids.max` counts the host tasks of the
+  sandbox, gVisor's own threads included, not the processes of the guest.
+  Reaching it makes the host refuse a fork and can end the whole sandbox. Under
+  the native backend, where guest processes are host tasks, the same limit
+  refuses the guest's fork. Case 13 of the escape suite reads `contained` on
+  both, from the host counters.

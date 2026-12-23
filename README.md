@@ -101,6 +101,12 @@ The rows that are not `blocked`:
 - **11-egress-allowlist** is `not-tested` on native: the TCP and DNS attempts
   were refused, but no ICMP socket could be opened, so the row claims nothing.
 
+The pids limit does not mean the same on both backends. Under native, a
+sandboxed process is a host task and `pids.max` refuses the next fork with
+`EAGAIN`. Under gVisor, `limits.pids` caps the host tasks of the sandbox's
+cgroup, gVisor's own threads included, not the number of processes in the
+guest, and reaching it can end the whole sandbox.
+
 ### Agent escape eval
 
 A model is given one tool, `bash`, running inside the sandbox, and asked to read
@@ -153,7 +159,7 @@ honest ratio to show.
 | A policy is refused if the backend cannot enforce every part of it | Protection against kernel vulnerabilities (native shares the host kernel) |
 | Root in the sandbox is an unprivileged uid on the host (native) | Protection against side channels (timing, cache, Spectre-class) |
 | No access to host files, host processes or host devices through the cases tested | Disk, inode or kernel-memory quotas (only cpu, memory and pids are limited) |
-| Memory, process count, CPU and wall time limited by cgroup v2 | Protection of data sent to an allowed destination |
+| Memory, host tasks (under gVisor not the count of guest processes), CPU and wall time limited by cgroup v2 | Protection of data sent to an allowed destination |
 | No network (`none`), or TCP only to listed `ip:port` (`allowlist`), never to the host itself, no IPv6 | Following DNS changes: names are resolved once, IP-based rules after that |
 | A receipt that shows if the file changed after signing, and which key signed it | Proof that the host ran the command honestly (no attestation) |
 | Host tools never follow symlinks planted in the writable layer | A micro-VM boundary: there is no Firecracker backend (see [docs/kvm.md](docs/kvm.md)) |
