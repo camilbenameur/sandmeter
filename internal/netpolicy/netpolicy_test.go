@@ -376,6 +376,12 @@ func TestResolveDropsUnsafeAnswers(t *testing.T) {
 	r := fakeResolver{
 		"meta.ex": {ip("169.254.169.254"), ip("127.0.0.1"), ip("10.0.0.5"), ip("224.0.0.1"), ip("0.0.0.0")},
 		"mix.ex":  {ip("192.168.1.1"), ip("9.9.9.9")},
+		// Shared address space, where carrier NAT and overlay networks
+		// live, and reserved blocks that the netip helpers do not know.
+		"special.ex": {ip("100.64.0.1"), ip("100.127.255.254"), ip("0.1.2.3"), ip("192.0.0.8"), ip("192.88.99.1"), ip("198.18.0.1"), ip("240.0.0.1"), ip("255.255.255.255"), ip("168.63.129.16")},
+	}
+	if dests, _, err := Resolve(context.Background(), []string{"special.ex:80"}, r); err == nil {
+		t.Errorf("name with only special-purpose answers: got %v", dests)
 	}
 	if _, _, err := Resolve(context.Background(), []string{"meta.ex:80"}, r); err == nil {
 		t.Error("name with only unsafe answers: want error")
