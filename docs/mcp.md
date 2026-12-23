@@ -34,7 +34,7 @@ Because the server runs as root and executes commands chosen by an agent, run
 it on a VM you can delete, not on a workstation that holds your credentials or
 a browser session. If the sandbox has a flaw, the process that hosts it has
 full privileges on that machine. Use `sandmeter caps` to see what the backend
-can enforce on a given host.
+declares, and its notes on what a given host lacks.
 
 ## Tools
 
