@@ -19,7 +19,21 @@ sandmeter has not been audited by a third party.
 
 ### Changed
 
-- Nothing yet.
+- `sandmeter escape` exits 5 when a case escaped the sandbox or a run ended
+  in error. It used to exit 0.
+- `sandmeter run` exits 125 when sandmeter fails rather than the command (an
+  unknown backend, a refused policy, no root), and 124 when the command was
+  killed at its time limit. It used to exit 1 and 137.
+- An error result of an MCP tool carries its message only. It used to carry a
+  structured content of zero values too, with `exit_code: 0` for `run`.
+- `sandmeter caps`, `keygen`, `mcp` and `escape` refuse an argument they do
+  not take, with status 2. It used to be ignored, with every flag after it.
+- The text of an MCP `run` result gives the receipt path, stdout and stderr
+  before the receipt summary, so that a long command line can no longer push
+  them past the 32 KiB cap.
+- A `sandmeter` built from source reports the module version the Go tool
+  recorded, which in a clone names the commit, in `sandmeter version` and in
+  its receipts. It used to report `dev`.
 
 ### Removed
 

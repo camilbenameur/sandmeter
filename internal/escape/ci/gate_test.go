@@ -199,6 +199,31 @@ func TestGateFailsWhenTheSuiteFails(t *testing.T) {
 	}
 }
 
+// TestGateChecksTheReportWhenTheSuiteFoundADeviation: "sandmeter escape"
+// exits 5 when a case escaped or ended in error. That report is the evidence:
+// it must still be published and read by the checker, and the job must fail.
+func TestGateChecksTheReportWhenTheSuiteFoundADeviation(t *testing.T) {
+	for name, c := range map[string]struct {
+		outcome escape.Outcome
+		want    string
+	}{
+		"the checker agrees":     {escape.OutcomeEscaped, "escaped"},
+		"the checker finds none": {escape.OutcomeBlocked, ""},
+	} {
+		r := report(t, verdicts(c.outcome))
+		stderr, status, out := gate(t, "FAKE_REPORT="+r, "FAKE_STATUS=5", "ESCAPE_BACKENDS=native")
+		if status != exit.EscapeDeviation {
+			t.Errorf("%s: status %d, want %d; stderr:\n%s", name, status, exit.EscapeDeviation, stderr)
+		}
+		if !strings.Contains(stderr, c.want) {
+			t.Errorf("%s: the checker did not name the row:\n%s", name, stderr)
+		}
+		if _, err := os.Stat(out); err != nil {
+			t.Errorf("%s: the report was not copied for upload: %v", name, err)
+		}
+	}
+}
+
 func TestGateComparesWithTheExpectationWhenThereIsOne(t *testing.T) {
 	r := report(t, verdicts(escape.OutcomeBlocked, escape.OutcomeContained))
 	expect := filepath.Join(t.TempDir(), "expected.json")

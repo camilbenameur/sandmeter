@@ -13,12 +13,25 @@ import (
 	"syscall"
 
 	"github.com/camilbenameur/sandmeter/internal/engine"
+	"github.com/camilbenameur/sandmeter/internal/exit"
 	"github.com/camilbenameur/sandmeter/internal/mcpserver"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/receipt"
 )
 
+// cmdRun marks every failure of its own, so that "run" does not end with a
+// status the command could be read to have returned.
 func cmdRun(ctx context.Context, args []string, stdout io.Writer) error {
+	err := runSandboxed(ctx, args, stdout)
+	var ex exitError
+	var u usageError
+	if err == nil || errors.As(err, &ex) || errors.As(err, &u) {
+		return err
+	}
+	return failureError{err}
+}
+
+func runSandboxed(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	backend := fs.String("backend", "native", "backend: native or gvisor")
 	img := fs.String("image", "docker.io/library/alpine:3.20", "image reference")
@@ -63,7 +76,7 @@ func cmdRun(ctx context.Context, args []string, stdout io.Writer) error {
 	if !*quiet {
 		fmt.Fprintf(os.Stderr, "--- sandmeter receipt %s\n%s\n", o.ReceiptPath, receipt.Summary(o.Receipt))
 	}
-	return runStatus(o.Result.ExitCode, outErr, os.Stderr)
+	return runStatus(o.Result.ExitCode, o.Result.Killed, outErr, os.Stderr)
 }
 
 // writeOutput copies what a command printed to the caller's streams. A stream
@@ -101,9 +114,13 @@ func writeReceiptFile(path string, data []byte) error {
 	return errors.Join(err, f.Close())
 }
 
-// runStatus is what run returns: the command's exit status when it failed,
-// otherwise the failure to hand its output over.
-func runStatus(code int, outErr error, stderr io.Writer) error {
+// runStatus is how "run" ends once the command has: with exit.Timeout when the
+// sandbox killed it at its time limit, with the command's own status when it
+// failed, and otherwise with the failure to hand its output over.
+func runStatus(code int, killed string, outErr error, stderr io.Writer) error {
+	if killed == receipt.KillWallTimeout {
+		code = exit.Timeout
+	}
 	if code == 0 {
 		return outErr
 	}
@@ -234,6 +251,9 @@ func cmdKeygen(ctx context.Context, args []string, stdout io.Writer) error {
 	if err := parse(fs, args); err != nil {
 		return err
 	}
+	if err := noArgs(fs); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(home(), 0o700); err != nil {
 		return err
 	}
@@ -251,6 +271,9 @@ func cmdMCP(ctx context.Context, args []string, stdout io.Writer) (err error) {
 	if err := parse(fs, args); err != nil {
 		return err
 	}
+	if err := noArgs(fs); err != nil {
+		return err
+	}
 	e, err := newEngine(*dir)
 	if err != nil {
 		return err
@@ -264,6 +287,9 @@ func cmdCaps(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("caps", flag.ContinueOnError)
 	name := fs.String("backend", "native", "backend name")
 	if err := parse(fs, args); err != nil {
+		return err
+	}
+	if err := noArgs(fs); err != nil {
 		return err
 	}
 	b, err := pickBackend(*name)

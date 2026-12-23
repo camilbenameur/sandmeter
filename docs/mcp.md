@@ -44,7 +44,8 @@ declares, and its notes on what a given host lacks.
 
 All arguments are JSON. Every tool returns a short text and structured
 content. A failure inside the sandbox service comes back as a tool error
-(`isError: true`) with the message, not as a protocol error. Text results are
+(`isError: true`) with the message and no structured content, not as a
+protocol error. Text results are
 capped at 32 KiB; stdout and stderr are also truncated by the service, and the
 result says when that happened.
 

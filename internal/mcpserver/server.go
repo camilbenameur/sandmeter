@@ -327,14 +327,16 @@ func runText(out RunOutput) string {
 		fmt.Fprintf(&b, ", killed: %s", out.Killed)
 	}
 	b.WriteString("\n")
-	if out.Summary != "" {
-		b.WriteString(out.Summary + "\n")
-	}
 	if out.ReceiptPath != "" {
 		b.WriteString("receipt: " + out.ReceiptPath + "\n")
 	}
 	appendStream(&b, "stdout", out.Stdout, out.StdoutTruncated)
 	appendStream(&b, "stderr", out.Stderr, out.StderrTruncated)
+	// Last, so that the cap of the text cuts it first: it quotes the whole
+	// command line and can be longer than the cap by itself.
+	if out.Summary != "" {
+		b.WriteString("--- summary ---\n" + out.Summary + "\n")
+	}
 	return b.String()
 }
 
@@ -382,12 +384,9 @@ func cutUTF8(s string, n int) string {
 }
 
 // toolError turns err into a tool error result, so the agent sees the message
-// instead of a protocol failure.
+// instead of a protocol failure. The error is returned to the SDK, which then
+// attaches no structured content: a zero output would read as "exit_code 0".
 func toolError[Out any](err error) (*mcp.CallToolResult, Out, error) {
 	var zero Out
-	res := &mcp.CallToolResult{
-		IsError: true,
-		Content: []mcp.Content{&mcp.TextContent{Text: capText(err.Error())}},
-	}
-	return res, zero, nil
+	return nil, zero, errors.New(capText(err.Error()))
 }

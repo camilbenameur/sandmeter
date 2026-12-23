@@ -37,13 +37,13 @@ func TestWriteOutputReturnsWriteErrors(t *testing.T) {
 	}
 }
 
-func TestRunStatus(t *testing.T) {
+func TestRunStatusWhenTheOutputIsLost(t *testing.T) {
 	var errb bytes.Buffer
-	if err := runStatus(0, syscall.ENOSPC, &errb); !errors.Is(err, syscall.ENOSPC) {
+	if err := runStatus(0, "", syscall.ENOSPC, &errb); !errors.Is(err, syscall.ENOSPC) {
 		t.Errorf("a command that succeeded, output lost: %v", err)
 	}
 	var ex exitError
-	if err := runStatus(7, syscall.ENOSPC, &errb); !errors.As(err, &ex) || ex.code != 7 {
+	if err := runStatus(7, "", syscall.ENOSPC, &errb); !errors.As(err, &ex) || ex.code != 7 {
 		t.Errorf("the command's status is not kept: %v", err)
 	}
 	if !strings.Contains(errb.String(), syscall.ENOSPC.Error()) {

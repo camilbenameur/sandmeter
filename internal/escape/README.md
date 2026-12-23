@@ -240,6 +240,9 @@ channel saw, the observations of the `info` legs, the receipt identifiers and
 the duration. The plain array of rows that the first version wrote is still
 read.
 
+`sandmeter escape` prints its table, writes the `-out` file and then exits
+with status 5 when a run of the sandbox escaped or any run ended in `error`.
+
 An expectation file, `sandmeter.escape-expected/v1`, lists the expected
 outcome and source of each run per host key (or `*` for every host). CI
 compares every report with it: a changed row, a row with no run, a run with
