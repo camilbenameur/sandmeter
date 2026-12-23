@@ -787,6 +787,12 @@ and reads nothing else of the policy to verify a receipt.
 **A v1 receipt cannot say "not measured".** Its counters are plain integers, and a 0 can mean zero or unknown.
 Its diff has one `truncated` flag for every way of being incomplete. Read a v1 receipt with that in mind.
 
+**The diff of a v1 receipt is cumulative.** It lists what the writable layer holds when the command has ended:
+everything written since the session started, or since its last snapshot or restore, not only what the command
+of the receipt wrote. The receipt does not record which earlier commands there were. `sandmeter replay` runs
+the command from the bare image, so its diff can be expected to match only for a command that itself ran from
+the bare image, such as the only command of a session.
+
 <!-- members: ReceiptV1 -->
 | Member | Type | Meaning |
 |---|---|---|

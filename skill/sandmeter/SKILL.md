@@ -41,7 +41,10 @@ Check the truncation flags before trusting that you saw all the output.
 A receipt covers three things:
 
 - **Diff**: files created, changed or deleted in the root filesystem, taken
-  from the overlay's upper layer. This is the list of what the command wrote.
+  from the overlay's upper layer. It is cumulative: it lists everything written
+  since the session started, or since its last `snapshot` or `restore`, not
+  only what this command wrote. To see what one command changed, compare with
+  the receipt before it, or take a `snapshot` just before the command.
   With the default read-only root, only writes under `/tmp` are possible, so
   the diff stays nearly empty; see "Choosing a policy" for installs.
 - **Connections**: the outbound flows the host firewall recorded, with
@@ -122,5 +125,6 @@ read_only_root = false
 4. Read the receipt: the diff lists the files the install wrote; the
    connections list should contain only the two allowed hosts. Any other
    destination appears as not allowed.
-5. `run` the package's entry point the same way, then read its receipt.
+5. `run` the package's entry point the same way, then read its receipt. Its
+   diff still lists the files of the install.
 6. `restore` to go back to the snapshot, or `stop` to finish.

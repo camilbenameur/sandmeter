@@ -207,8 +207,11 @@ func mountOptions(dir string, lowers []string) (string, error) {
 	return opts, nil
 }
 
+// optionString names index, metacopy and redirect_dir, whatever the kernel's
+// defaults: the diff reads the upper layer on the understanding that it holds
+// no redirect and no metadata-only copy.
 func optionString(dir string, lowers []string) string {
-	return fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s",
+	return fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s,index=off,metacopy=off,redirect_dir=nofollow",
 		strings.Join(lowers, ":"), filepath.Join(dir, "rw", "upper"), filepath.Join(dir, "rw", "work"))
 }
 

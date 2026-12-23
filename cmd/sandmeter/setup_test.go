@@ -48,7 +48,7 @@ func TestReceiptFlagWritesThroughNoLink(t *testing.T) {
 // layers: a pull refuses more distinct ones.
 func TestPullRefusesImagesThatCannotStart(t *testing.T) {
 	t.Setenv("SANDMETER_HOME", "")
-	if got := store().Limits.MaxStackedLayers; got != 34 {
-		t.Errorf("the pull accepts %d distinct layers, want 34", got)
+	if got := store().Limits.MaxStackedLayers; got != 33 {
+		t.Errorf("the pull accepts %d distinct layers, want 33", got)
 	}
 }

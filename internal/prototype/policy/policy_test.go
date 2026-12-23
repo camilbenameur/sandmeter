@@ -234,3 +234,18 @@ func TestParseListsOnlyAFewUnknownKeys(t *testing.T) {
 		t.Errorf("want an error that names a few of the unknown keys, got %d bytes", len(fmt.Sprint(err)))
 	}
 }
+
+// A CPU limit that is not a number is not "no limit": the policy is refused
+// before anything runs.
+func TestValidateRefusesNonFiniteCPU(t *testing.T) {
+	for _, value := range []string{"nan", "+nan", "-nan", "inf", "+inf", "-inf"} {
+		p, err := Parse([]byte("[limits]\ncpu = " + value + "\n"))
+		if err != nil {
+			t.Fatalf("cpu = %s: parse: %v", value, err)
+		}
+		_, err = p.Validate(allCaps())
+		if got := strings.Join(fields(err), ","); got != "limits.cpu" {
+			t.Errorf("cpu = %s: violations %q, want limits.cpu", value, got)
+		}
+	}
+}
