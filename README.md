@@ -215,6 +215,12 @@ Needs Linux with cgroup v2, root, `nft`, and for the gVisor backend `runsc` in
 release, use the installed `sandmeter` in place of `./sandmeter`; the
 commands below build from a clone.
 
+The network allowlist also needs IPv4 forwarding, which a fresh server has off
+(`sudo sysctl -w net.ipv4.ip_forward=1`), and a host that forwards the sandbox's
+packets. Docker sets the iptables `FORWARD` policy to drop, and connections to
+allowed hosts then time out; sandmeter prints a warning that names the chain.
+On a throwaway VM, `sudo iptables -P FORWARD ACCEPT` opens it.
+
 ```sh
 go build -o sandmeter ./cmd/sandmeter
 sudo ./sandmeter run -- sh -c 'echo hello > /workspace/out.txt; cat /etc/os-release'

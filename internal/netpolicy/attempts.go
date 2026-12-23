@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -169,6 +170,19 @@ func ForwardBlockedByOthers(ctx context.Context) (bool, string, error) {
 		return false, "", nftError("nft list ruleset", stderr, err)
 	}
 	return findForwardDrop(out)
+}
+
+// WarnForwardBlocked writes a warning to w when another table has a forward
+// chain that drops by default. Only the policy of the chain is read, so it
+// warns and does not refuse: a rule of that chain may accept the sandbox. A
+// ruleset that cannot be listed is left to the calls that load ours.
+func WarnForwardBlocked(ctx context.Context, w io.Writer) {
+	blocked, why, err := ForwardBlockedByOthers(ctx)
+	if err != nil || !blocked {
+		return
+	}
+	// The warning is a hint: there is nothing to do if it cannot be written.
+	_, _ = fmt.Fprintf(w, "sandmeter: warning: %s: unless one of its rules accepts the sandbox's packets, connections to allowed destinations will time out\n", why)
 }
 
 func findForwardDrop(data []byte) (bool, string, error) {

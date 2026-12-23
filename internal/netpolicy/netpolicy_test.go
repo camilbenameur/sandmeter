@@ -322,6 +322,32 @@ func TestFindForwardDrop(t *testing.T) {
 	}
 }
 
+func TestWarnForwardBlocked(t *testing.T) {
+	old := runNft
+	defer func() { runNft = old }()
+	const docker = `{"nftables":[{"chain":{"family":"ip","table":"filter","name":"FORWARD","hook":"forward","policy":"drop"}}]}`
+	for _, tt := range []struct {
+		name  string
+		out   string
+		err   error
+		warns bool
+	}{
+		{"a chain that drops", docker, nil, true},
+		{"no chain that drops", `{"nftables":[]}`, nil, false},
+		{"nft cannot list", "", errors.New("exit status 1"), false},
+	} {
+		runNft = func(context.Context, string, ...string) ([]byte, []byte, error) {
+			return []byte(tt.out), nil, tt.err
+		}
+		var w strings.Builder
+		WarnForwardBlocked(context.Background(), &w)
+		got := w.String()
+		if tt.warns != (strings.Contains(got, "warning:") && strings.Contains(got, "chain FORWARD")) || (!tt.warns && got != "") {
+			t.Errorf("%s: wrote %q", tt.name, got)
+		}
+	}
+}
+
 func TestCheckForwarding(t *testing.T) {
 	old := ipForwardPath
 	defer func() { ipForwardPath = old }()

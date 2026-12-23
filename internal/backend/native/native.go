@@ -147,6 +147,7 @@ func (b *Backend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox
 		}
 		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
+		netpolicy.WarnForwardBlocked(rctx, os.Stderr)
 		s.dests, s.hosts, err = netpolicy.Resolve(rctx, spec.Allow, nil)
 		if err != nil {
 			return nil, fmt.Errorf("native: resolve allowlist: %w", err)
