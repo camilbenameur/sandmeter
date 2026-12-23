@@ -35,8 +35,13 @@ const (
 
 // New builds the MCP server. version is reported to clients.
 func New(svc Service, version string) *mcp.Server {
+	return newServer(context.Background(), svc, version)
+}
+
+// newServer is New for a server whose running calls end with ctx.
+func newServer(ctx context.Context, svc Service, version string) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "sandmeter", Version: version}, nil)
-	h := &handlers{svc: svc, receipts: map[string]struct{}{}}
+	h := &handlers{svc: svc, ending: ctx, receipts: map[string]struct{}{}}
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "start",
@@ -74,7 +79,11 @@ func New(svc Service, version string) *mcp.Server {
 
 // Serve runs the server on stdin/stdout until the client disconnects or ctx ends.
 func Serve(ctx context.Context, svc Service, version string) error {
-	if err := New(svc, version).Run(ctx, &mcp.StdioTransport{}); err != nil {
+	return serve(ctx, svc, version, &mcp.StdioTransport{})
+}
+
+func serve(ctx context.Context, svc Service, version string, t mcp.Transport) error {
+	if err := newServer(ctx, svc, version).Run(ctx, t); err != nil {
 		return fmt.Errorf("mcp server: %w", err)
 	}
 	return nil
@@ -83,10 +92,26 @@ func Serve(ctx context.Context, svc Service, version string) error {
 type handlers struct {
 	svc Service
 
+	// ending is done when the server has been told to end. The SDK then waits
+	// for the calls in flight and hands them a context that is not cancelled,
+	// so each long call takes its cancellation from here too.
+	ending context.Context
+
 	// receipts holds every path run returned. report only accepts these, so
 	// an agent cannot make the root-owned service open arbitrary files.
 	mu       sync.Mutex
 	receipts map[string]struct{}
+}
+
+// callContext returns the context of a call, cancelled as well when the
+// server ends.
+func (h *handlers) callContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(h.ending, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 func (h *handlers) rememberReceipt(path string) {
@@ -162,6 +187,8 @@ type OKOutput struct {
 }
 
 func (h *handlers) start(ctx context.Context, _ *mcp.CallToolRequest, in StartInput) (*mcp.CallToolResult, Session, error) {
+	ctx, cancel := h.callContext(ctx)
+	defer cancel()
 	sess, err := h.svc.Start(ctx, StartRequest(in))
 	if err != nil {
 		return toolError[Session](err)
@@ -174,6 +201,8 @@ func (h *handlers) run(ctx context.Context, _ *mcp.CallToolRequest, in RunInput)
 	if err := validateArgv(in.Argv); err != nil {
 		return toolError[RunOutput](err)
 	}
+	ctx, cancel := h.callContext(ctx)
+	defer cancel()
 	if in.SessionID != "" {
 		res, err := h.svc.Run(ctx, in.SessionID, in.Argv)
 		if err != nil {
