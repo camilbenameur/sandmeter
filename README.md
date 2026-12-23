@@ -224,7 +224,9 @@ sudo ./sandmeter-lab bench
 
 `sandmeter run` exits with the command's status, 124 when the command was
 killed at its time limit, 125 when sandmeter failed rather than the command,
-and 2 for a wrong command line.
+and 2 for a wrong command line. On the native backend, a command that cannot
+be found or started in the sandbox also ends with 125, not with the 127 or 126
+of a shell.
 
 `sandmeter caps -backend native` prints what a backend enforces on this host;
 `sandmeter check policy.toml` validates a policy without running anything.
