@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"strconv"
@@ -141,7 +142,12 @@ func (p Policy) Validate(caps sandbox.Capabilities) (sandbox.Spec, error) {
 	var spec sandbox.Spec
 
 	// Limits.
-	if p.Limits.CPU < 0 {
+	// TOML writes nan and inf. A NaN is neither below nor above zero, so it
+	// would set no limit, and no receipt could encode the policy after the
+	// command had run.
+	if math.IsNaN(p.Limits.CPU) || math.IsInf(p.Limits.CPU, 0) {
+		bad("limits.cpu", "must be a finite number, got %v", p.Limits.CPU)
+	} else if p.Limits.CPU < 0 {
 		bad("limits.cpu", "must be >= 0, got %v", p.Limits.CPU)
 	} else if p.Limits.CPU > 0 {
 		spec.Limits.CPU = p.Limits.CPU

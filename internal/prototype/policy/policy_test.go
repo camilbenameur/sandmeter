@@ -3,6 +3,7 @@ package policy
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,6 +113,10 @@ func TestValidateRejectsBadValues(t *testing.T) {
 		field string
 	}{
 		{"negative cpu", func(p *Policy) { p.Limits.CPU = -1 }, "limits.cpu"},
+		// TOML writes these nan and inf. A NaN is neither below nor above
+		// zero, and a receipt cannot encode either of them.
+		{"cpu not a number", func(p *Policy) { p.Limits.CPU = math.NaN() }, "limits.cpu"},
+		{"cpu infinite", func(p *Policy) { p.Limits.CPU = math.Inf(1) }, "limits.cpu"},
 		{"memory garbage", func(p *Policy) { p.Limits.Memory = "lots" }, "limits.memory"},
 		{"memory too small", func(p *Policy) { p.Limits.Memory = "1KiB" }, "limits.memory"},
 		{"negative pids", func(p *Policy) { p.Limits.PIDs = -3 }, "limits.pids"},
