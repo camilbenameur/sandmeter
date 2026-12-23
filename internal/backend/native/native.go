@@ -107,6 +107,9 @@ func (b *Backend) Capabilities() sandbox.Capabilities {
 	if !b.host.Cgroup2 {
 		c.Notes = append(c.Notes, "cgroup v2 is not mounted at /sys/fs/cgroup")
 	}
+	if n := cgroup.SwapCaveat("/sys/fs/cgroup"); n != "" {
+		c.Notes = append(c.Notes, n)
+	}
 	if b.host.AppArmorRestrictsUserns {
 		c.Notes = append(c.Notes, "kernel.apparmor_restrict_unprivileged_userns=1: rootless mode is unavailable on this host")
 	}

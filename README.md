@@ -28,8 +28,10 @@ It is not affiliated with any model vendor or with the gVisor project.
 ```
 
 - **Policy first.** A policy (TOML) asks for limits, a network mode and a syscall
-  filter. Each backend declares what it can enforce on this host; a policy it
-  cannot enforce is refused with the full list of reasons, before anything starts.
+  filter. Each backend declares what it enforces; a policy that asks for more is
+  refused with the full list of reasons, before anything starts. The declaration
+  is not probed control by control: what the host lacks (root, `runsc`, swap
+  accounting) is reported in notes.
 - **Two backends, one host side.** Both backends use the same overlay layers,
   the same cgroup counters, the same network namespace with a veth pair and the
   same nftables table. Only what executes the sandboxed program's system calls
@@ -236,8 +238,9 @@ go build -o sandmeter-lab ./cmd/sandmeter-lab
 sudo ./sandmeter-lab bench
 ```
 
-`sandmeter caps -backend native` prints what a backend enforces on this host;
-`sandmeter check policy.toml` validates a policy without running anything.
+`sandmeter caps -backend native` prints what a backend declares, with notes on
+what this host lacks; `sandmeter check policy.toml` compares a policy with that
+declaration without running anything, and prints the same notes.
 
 The policy these commands read is schema version 1, as in
 [`examples/allowlist.toml`](examples/allowlist.toml). The other files of
