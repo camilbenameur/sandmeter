@@ -20,10 +20,24 @@ func main() {
 	// The sandbox init is this same binary, re-executed inside the new
 	// namespaces. It must take over before anything else runs.
 	hidden.DispatchLegacy(os.Args)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signalContext()
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
+}
+
+// signalContext is the context of a command: cancelled by the signals that
+// ask it to end, so that it stops its sandboxes before it exits.
+func signalContext() (context.Context, context.CancelFunc) {
+	// A broken pipe on standard output or error would end the process with
+	// its sandbox still mounted: ignored, the write fails instead.
+	signal.Ignore(syscall.SIGPIPE)
+	sigs := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	// Under nohup the hangup is already ignored, and stays so.
+	if !signal.Ignored(syscall.SIGHUP) {
+		sigs = append(sigs, syscall.SIGHUP)
+	}
+	return signal.NotifyContext(context.Background(), sigs...)
 }
 
 const usageText = `usage: sandmeter <command> [flags]
