@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"syscall"
 
 	"github.com/camilbenameur/sandmeter/internal/mcpserver"
 	"github.com/camilbenameur/sandmeter/receipt"
@@ -54,7 +55,7 @@ func cmdRun(ctx context.Context, args []string, stdout io.Writer) error {
 	stdout.Write(o.Result.Stdout)
 	os.Stderr.Write(o.Result.Stderr)
 	if *out != "" {
-		if err := os.WriteFile(*out, o.Envelope, 0o644); err != nil {
+		if err := writeReceiptFile(*out, o.Envelope); err != nil {
 			return err
 		}
 	}
@@ -65,6 +66,18 @@ func cmdRun(ctx context.Context, args []string, stdout io.Writer) error {
 		return exitError{o.Result.ExitCode}
 	}
 	return nil
+}
+
+// writeReceiptFile writes the file of -receipt, replacing one that is there.
+// It refuses a link: sandmeter runs as root, and a link planted at that name
+// would have it overwrite whatever the link points to.
+func writeReceiptFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Close())
 }
 
 func cmdPull(ctx context.Context, args []string, stdout io.Writer) error {

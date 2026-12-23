@@ -15,6 +15,7 @@ import (
 	"github.com/camilbenameur/sandmeter/internal/backend/native"
 	"github.com/camilbenameur/sandmeter/internal/engine"
 	"github.com/camilbenameur/sandmeter/internal/image"
+	"github.com/camilbenameur/sandmeter/internal/layout"
 	protopolicy "github.com/camilbenameur/sandmeter/internal/prototype/policy"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/policy"
@@ -34,7 +35,7 @@ import (
 
 // idShift is the host uid/gid of root inside every sandbox. Image layers
 // are extracted with this ownership.
-const idShift = 100000
+const idShift = layout.DefaultIDBase
 
 // idCount is the number of ids of a sandbox, from idShift up.
 const idCount = 65536

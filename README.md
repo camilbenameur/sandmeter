@@ -21,7 +21,7 @@ It is not affiliated with any model vendor or with the gVisor project.
         |
    engine: pull image (OCI) -> overlay layers -> start sandbox -> run -> diff upper layer -> signed receipt
         |
-   +-- native : clone(NEWUSER|NEWPID|NEWNS|NEWNET|NEWUTS|NEWIPC|NEWCGROUP), uid map 0 -> 100000,
+   +-- native : clone(NEWUSER|NEWPID|NEWNS|NEWNET|NEWUTS|NEWIPC|NEWCGROUP), uid map 0 -> 1879048192,
    |            pivot_root, masked /proc, read-only root, seccomp deny list, 11 capabilities,
    |            cgroup v2 (cpu, memory, pids), veth + nftables egress allowlist
    +-- gvisor : runsc (systrap platform) on the same overlay, cgroup, veth and nftables table

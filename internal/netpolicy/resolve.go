@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"time"
+
+	"github.com/camilbenameur/sandmeter/internal/egress"
 )
 
 // resolveTimeout bounds each DNS lookup, so one slow name cannot stall a start.
@@ -100,7 +102,9 @@ func lookup4(ctx context.Context, r Lookuper, name string) ([]netip.Addr, error)
 	return out, nil
 }
 
+// unsafeAnswer reports whether a name must not lead to a: the blocks that the
+// egress proxy never connects to, of which the netip helpers (loopback,
+// private and the rest) know only a part.
 func unsafeAnswer(a netip.Addr) bool {
-	return a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsMulticast() ||
-		a.IsUnspecified() || a.IsPrivate()
+	return egress.SpecialPurpose(a)
 }

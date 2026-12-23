@@ -33,6 +33,7 @@ import (
 	"github.com/camilbenameur/sandmeter/internal/cgroup"
 	"github.com/camilbenameur/sandmeter/internal/iox"
 	"github.com/camilbenameur/sandmeter/internal/layers"
+	"github.com/camilbenameur/sandmeter/internal/layout"
 	"github.com/camilbenameur/sandmeter/internal/netpolicy"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/internal/seccomp"
@@ -70,7 +71,7 @@ func (o *Options) defaults() {
 		o.CgroupParent = cgroup.DefaultParent
 	}
 	if o.IDShift == 0 {
-		o.IDShift = 100000
+		o.IDShift = layout.DefaultIDBase
 	}
 	if o.OutputLimit == 0 {
 		o.OutputLimit = 1 << 20

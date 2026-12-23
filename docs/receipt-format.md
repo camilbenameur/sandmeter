@@ -808,7 +808,7 @@ Its diff has one `truncated` flag for every way of being incomplete. Read a v1 r
 | `stdout_truncated` | boolean | True when output went over the capture limit: the sum covers only the part before it. |
 | `stderr_truncated` | boolean | The same for standard error. |
 | `diff` | object | The change set of the writable layer. |
-| `connections` | list of objects | The outbound flows the host firewall saw, allowed or not. |
+| `connections` | list of objects | The outbound flows the host firewall recorded, allowed or not. Best effort: see below. |
 | `cgroup` | object | Counters read after the command ended. |
 | `host` | object | The machine that ran the sandbox. |
 
@@ -839,7 +839,7 @@ Its diff has one `truncated` flag for every way of being incomplete. Read a v1 r
 | Member | Type | Meaning |
 |---|---|---|
 | `sha256` | string | SHA-256 of the JSON encoding of `entries`, an empty list being `[]`. |
-| `truncated` | boolean | True when the entry limit or a hashing budget was reached: the list is incomplete or holds entries without a content hash. |
+| `truncated` | boolean | True when the limit of 100,000 entries, the 8 MiB limit on their JSON form or a hashing budget was reached: the list is incomplete or holds entries without a content hash. |
 | `entries` | list of objects | The changed paths. |
 
 <!-- members: EntryV1 -->
@@ -863,6 +863,11 @@ Its diff has one `truncated` flag for every way of being incomplete. Read a v1 r
 | `dst_ip` | string | Destination address. |
 | `dst_port` | integer | Destination port. Absent for protocols without ports. |
 | `allowed` | boolean | Whether the firewall let the flow through. |
+
+`connections` is not a complete record, and schema v1 has no member that says when it is not. The firewall
+keeps allowed flows, refused TCP and UDP flows and refused flows of other protocols in three sets of 4,096
+entries each, and a flow that finds its set full is not recorded. A program in the sandbox can fill a set and
+then try destinations that will be missing from the list. They are refused all the same.
 
 <!-- members: CgroupStatsV1 -->
 | Member | Type | Meaning |

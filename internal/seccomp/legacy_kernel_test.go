@@ -111,6 +111,22 @@ func legacyHelper(string) int {
 	err = forkTrue(&syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWUSER})
 	fmt.Printf("probe clone_newuser after=%d\n", errnoOf(err))
 
+	if _, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM, 0); err != unix.EAFNOSUPPORT {
+		fmt.Println("FAIL vsock:", err)
+		return 2
+	}
+	if _, err := unix.Socket(unix.AF_ALG, unix.SOCK_SEQPACKET, 0); err != unix.EAFNOSUPPORT {
+		fmt.Println("FAIL alg:", err)
+		return 2
+	}
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		fmt.Println("FAIL unix socket:", err)
+		return 2
+	}
+	_ = unix.Close(fd)
+	fmt.Println("ok socket-families")
+
 	if err := descriptorTableShared(); err != nil {
 		fmt.Println("FAIL shared-files:", err)
 		return 2
@@ -159,7 +175,7 @@ func TestFilterInRealKernel(t *testing.T) {
 			inconclusive = append(inconclusive, f[1])
 		}
 	}
-	for _, name := range []string{"unshare", "ptrace", "mount", "keyctl", "getpid", "fork", "clone_newuser", "shared-files"} {
+	for _, name := range []string{"unshare", "ptrace", "mount", "keyctl", "getpid", "fork", "clone_newuser", "socket-families", "shared-files"} {
 		if !seen[name] {
 			t.Errorf("helper did not report %s", name)
 		}

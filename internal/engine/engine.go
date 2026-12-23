@@ -203,11 +203,24 @@ func (s *Session) Run(ctx context.Context, argv []string) (Output, error) {
 			return out, err
 		}
 		out.ReceiptPath = filepath.Join(s.e.ReceiptDir, fmt.Sprintf("%s-%d.json", s.ID, s.count))
-		if err := os.WriteFile(out.ReceiptPath, env, 0o644); err != nil {
+		if err := writeNewFile(out.ReceiptPath, env); err != nil {
 			return out, err
 		}
 	}
 	return out, nil
+}
+
+// writeNewFile writes data to path, which must not exist. The name of a
+// receipt can be guessed and its directory may be one that another user
+// writes to: O_EXCL and O_NOFOLLOW keep root from writing through a link
+// planted there.
+func writeNewFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Close())
 }
 
 func (s *Session) receipt(argv []string, res sandbox.Result, started, finished time.Time) (receipt.Receipt, error) {

@@ -20,6 +20,7 @@ import (
 	"github.com/camilbenameur/sandmeter/internal/escape"
 	"github.com/camilbenameur/sandmeter/internal/hidden"
 	"github.com/camilbenameur/sandmeter/internal/image"
+	"github.com/camilbenameur/sandmeter/internal/layout"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/internal/testhost"
 )
@@ -109,7 +110,7 @@ func TestLegacySuiteOnNative(t *testing.T) {
 	if home == "" {
 		home = "/var/lib/sandmeter-test"
 	}
-	const idShift = 100000
+	const idShift = layout.DefaultIDBase
 	e := &engine.Engine{
 		Store:      &image.Store{Root: filepath.Join(home, "images"), IDShift: idShift},
 		Backends:   map[string]sandbox.Backend{"native": native.New(native.Options{IDShift: idShift, StateDir: filepath.Join(state, "native")})},

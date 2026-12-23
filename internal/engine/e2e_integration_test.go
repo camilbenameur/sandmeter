@@ -17,6 +17,7 @@ import (
 	"github.com/camilbenameur/sandmeter/internal/backend/native"
 	"github.com/camilbenameur/sandmeter/internal/hidden"
 	"github.com/camilbenameur/sandmeter/internal/image"
+	"github.com/camilbenameur/sandmeter/internal/layout"
 	"github.com/camilbenameur/sandmeter/internal/prototype/policy"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/receipt"
@@ -63,7 +64,7 @@ func newTestEngine(t *testing.T) (*Engine, ed25519.PublicKey) {
 		bs["gvisor"] = gvisor.New(gvisor.Options{StateDir: filepath.Join(state, "gvisor")})
 	}
 	return &Engine{
-		Store:      &image.Store{Root: filepath.Join(home, "images"), IDShift: 100000},
+		Store:      &image.Store{Root: filepath.Join(home, "images"), IDShift: layout.DefaultIDBase},
 		Backends:   bs,
 		Key:        priv,
 		ReceiptDir: t.TempDir(),

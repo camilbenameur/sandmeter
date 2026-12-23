@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"syscall"
 )
 
@@ -51,6 +52,12 @@ var specialPurpose = []special{
 	// own services behind it. It is the example of what deny_extra is for,
 	// and common enough to be built in.
 	{netip.MustParsePrefix("168.63.129.16/32"), "platform endpoint of Azure virtual machines"},
+}
+
+// SpecialPurpose reports whether the IPv4 address a lies in a block of the
+// table above.
+func SpecialPurpose(a netip.Addr) bool {
+	return slices.ContainsFunc(specialPurpose, func(s special) bool { return s.prefix.Contains(a) })
 }
 
 // forbiddenError is the error of a connection the address guard refused.

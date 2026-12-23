@@ -33,6 +33,13 @@ var (
 	maxTotalBytes int64 = 8 << 30
 )
 
+// maxEntryBytes bounds the JSON form of the entries. Names and link targets
+// are chosen by the sandboxed program and are up to six times longer once
+// encoded: without a bound a few thousand links make a receipt that no
+// verifier reads, and more of them exhaust the host. Under it the envelope,
+// in base64, stays below the 16 MiB of one MCP message.
+const maxEntryBytes = 8 << 20
+
 var errLimit = errors.New("entry limit reached")
 
 type differ struct {
@@ -42,6 +49,7 @@ type differ struct {
 	out    []receipt.Entry
 
 	hashed    int64 // bytes read so far, against maxTotalBytes
+	encoded   int   // bytes of the entries in JSON, against maxEntryBytes
 	truncated bool  // set when a hashing budget was exceeded
 }
 
@@ -73,9 +81,10 @@ type differ struct {
 //     error. Names or targets that are not valid UTF-8 are stored quoted, with
 //     PathEscaped/TargetEscaped set.
 //
-// Entries are sorted by Path (then Op). Walking stops after limit entries and
-// sets Truncated; the kept set is the first entries in name order, so it is
-// deterministic. A limit <= 0 means no limit.
+// Entries are sorted by Path (then Op). Walking stops after limit entries, or
+// when their JSON form would pass maxEntryBytes, and sets Truncated; the kept
+// set is the first entries in name order, so it is deterministic. A limit <= 0
+// means no limit on the number.
 func DiffUpper(upper string, lowers []string, limit int) (receipt.Diff, error) {
 	u, err := os.OpenRoot(upper)
 	if err != nil {
@@ -145,6 +154,15 @@ func (d *differ) emit(e receipt.Entry) error {
 	if !utf8.ValidString(e.Target) {
 		e.Target, e.TargetEscaped = strconv.Quote(e.Target), true
 	}
+	b, err := json.Marshal(receipt.EntryV1(e))
+	if err != nil {
+		return fmt.Errorf("encode diff entry: %w", err)
+	}
+	// One byte more for the comma between two entries.
+	if d.encoded+len(b)+1 > maxEntryBytes {
+		return errLimit
+	}
+	d.encoded += len(b) + 1
 	d.out = append(d.out, e)
 	return nil
 }
