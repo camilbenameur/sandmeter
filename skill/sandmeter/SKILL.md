@@ -44,9 +44,13 @@ A receipt covers three things:
   from the overlay's upper layer. This is the list of what the command wrote.
   With the default read-only root, only writes under `/tmp` are possible, so
   the diff stays nearly empty; see "Choosing a policy" for installs.
-- **Connections**: every outbound flow the command attempted, with protocol,
-  destination and whether the policy allowed it. A blocked attempt is still
-  listed: it shows what the program tried to reach.
+- **Connections**: the outbound flows the host firewall recorded, with
+  protocol, destination and whether the policy allowed it. A blocked attempt is
+  listed too: it shows what the program tried to reach. The list is best effort
+  and capped at 4,096 entries of each kind, and nothing marks a full one: a
+  program that sends to many destinations can keep later attempts out of it.
+  An absent destination does not show that it was not tried. The cap does not
+  change what the firewall lets through.
 - **Cgroup stats**: peak memory, OOM kills, CPU time, peak process count, and
   how many forks were refused by the process limit. These show whether a limit
   was hit.
