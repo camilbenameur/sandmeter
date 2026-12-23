@@ -47,6 +47,12 @@ are made on the `main` branch. Older releases get no fix: upgrade.
 
 ## What is a vulnerability
 
+The service is not built yet, and 0.1.0-alpha.1 reads no operator file,
+`/etc/sandmeter/config.toml` included. What this page says about the
+operator's ceiling and budgets, `apply` and the `sandmeter` group applies to
+the service. The commands of this release need root, and their caller chooses
+the backend and the policy.
+
 In a configuration that the documents list as guaranteed, each of these is
 one:
 
@@ -81,8 +87,10 @@ sandmeter.
   commands in sandboxes within the operator's ceiling and use the budgets
   of the operator file. That is the purpose of the group, and the group is
   a privilege to give with care.
-- **The preview backend.** The gVisor backend is a preview and is off
-  unless the operator enables it. Nothing is guaranteed about it.
+- **The preview backend.** The gVisor backend is a preview. The service will
+  keep it off unless the operator enables it; `sandmeter run` and `sandmeter
+  mcp` of this release run it for any caller that names it. Nothing is
+  guaranteed about it.
 - **Denial of service inside the documented limits.** A sandbox that uses
   the processor time, memory, tasks, disk space or wall-clock time its
   policy and the operator's budgets allow is working as configured.
