@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/vishvananda/netlink"
@@ -58,7 +60,12 @@ func Init() {
 }
 
 func initMain() error {
-	unix.CloseOnExec(errorFD)
+	// The command gets standard input, output and error, and nothing else: not
+	// errorFD, and not a directory or a file that whoever started sandmeter
+	// left open without close-on-exec, which would be a way to the host.
+	if err := closeOnExecFrom(configFD); err != nil {
+		return fmt.Errorf("init: close inherited descriptors: %w", err)
+	}
 	f := os.NewFile(configFD, "config")
 	var cfg initConfig
 	if err := json.NewDecoder(f).Decode(&cfg); err != nil {
@@ -111,6 +118,36 @@ func initMain() error {
 		return fmt.Errorf("init: no_new_privs: %w", err)
 	}
 	return fmt.Errorf("init: exec %s: %w", path, unix.Exec(path, cfg.Argv, cfg.Env))
+}
+
+// closeRangeCloexec is CLOSE_RANGE_CLOEXEC of <linux/close_range.h>, which
+// x/sys does not name.
+const closeRangeCloexec = 1 << 2
+
+// closeOnExecFrom marks every descriptor from first up close-on-exec. The
+// descriptors stay usable until the execve, which closes them.
+func closeOnExecFrom(first int) error {
+	if unix.CloseRange(uint(first), math.MaxUint32, closeRangeCloexec) == nil {
+		return nil
+	}
+	// Kernels before 5.11 have no such flag.
+	return closeOnExecListed(first)
+}
+
+// closeOnExecListed is closeOnExecFrom over the descriptors that /proc lists.
+func closeOnExecListed(first int) error {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		// The descriptor that read the directory is listed and already closed:
+		// marking it fails, and there is nothing to do about that.
+		if fd, err := strconv.Atoi(entry.Name()); err == nil && fd >= first {
+			unix.CloseOnExec(fd)
+		}
+	}
+	return nil
 }
 
 // lookPath resolves argv[0] with the sandbox's PATH, after pivot_root.
