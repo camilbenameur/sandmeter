@@ -180,8 +180,7 @@ func (s *Stack) lowers() []string {
 // options builds the mount options. index, metacopy and redirect_dir are
 // named, whatever the kernel's defaults: the diff reads the upper layer on the
 // understanding that it holds no redirect and no metadata-only copy.
-func (s *Stack) options() (string, error) {
-	lowers := s.lowers()
+func (s *Stack) options(lowers []string) (string, error) {
 	for _, l := range lowers {
 		if strings.ContainsAny(l, ",:") {
 			return "", fmt.Errorf("layers: path %q contains ',' or ':'", l)
@@ -196,7 +195,7 @@ func (s *Stack) options() (string, error) {
 }
 
 func (s *Stack) mount() error {
-	opts, err := s.options()
+	opts, err := s.options(s.lowers())
 	if err != nil {
 		return err
 	}
@@ -245,12 +244,17 @@ func (s *Stack) Snapshot() (string, error) {
 	if len(s.snaps) >= MaxSnapshots {
 		return "", fmt.Errorf("layers: at most %d snapshots", MaxSnapshots)
 	}
+	// The chain with the new layer on top has to be mountable: that is
+	// checked while the overlay is still mounted as it was.
+	id := "s" + strconv.Itoa(s.nextID+1)
+	dir := s.path("snap", id)
+	if _, err := s.options(append([]string{dir}, s.lowers()...)); err != nil {
+		return "", err
+	}
 	if err := s.unmount(); err != nil {
 		return "", err
 	}
 	s.nextID++
-	id := "s" + strconv.Itoa(s.nextID)
-	dir := s.path("snap", id)
 	if err := os.Rename(s.path("upper"), dir); err != nil {
 		return "", errors.Join(fmt.Errorf("layers: snapshot: %w", err), s.mount())
 	}
