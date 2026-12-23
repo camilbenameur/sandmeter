@@ -23,7 +23,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -331,23 +330,18 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		exec.Command(s.b.path, append(global, "delete", "--force", name)...).Run()
 	})
 
-	var timedOut atomic.Bool
 	kill := func() {
 		exec.Command(s.b.path, append(global, "kill", "--all", name, "KILL")...).Run()
+		// The group is killed too: it holds what runsc has put in it even when
+		// runsc does not know the container.
+		kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = cg.Kill(kctx)
 	}
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
-		return res, fmt.Errorf("gvisor: start runsc: %w", err)
-	}
-	var timer *time.Timer
-	if s.spec.Limits.Wall > 0 {
-		timer = time.AfterFunc(s.spec.Limits.Wall, func() { timedOut.Store(true); kill() })
-	}
-	stop := context.AfterFunc(ctx, kill)
-	waitErr := cmd.Wait()
-	stop()
-	if timer != nil {
-		timer.Stop()
+	timedOut, waitErr, err := runKillable(ctx, cmd, s.spec.Limits.Wall, kill)
+	if err != nil {
+		return res, fmt.Errorf("gvisor: %w", err)
 	}
 	res.Duration = time.Since(start)
 	res.Stdout, res.StdoutTruncated = stdout.Bytes(), stdout.Truncated()
@@ -367,7 +361,7 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		res.Stats = st
 	}
 	switch {
-	case timedOut.Load():
+	case timedOut:
 		res.Killed = "wall-timeout"
 	case res.Stats.OOMKills > 0:
 		res.Killed = "oom"
@@ -382,6 +376,46 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		res.Connections = conns
 	}
 	return res, nil
+}
+
+// killInterval is the pause between two attempts to kill a command that has
+// not ended yet.
+const killInterval = 100 * time.Millisecond
+
+// runKillable starts cmd and waits for it, unless ctx has ended already. Once
+// the wall limit passes (zero is no limit) or ctx ends, it calls kill again
+// and again until cmd has ended: a single "runsc kill" that comes before the
+// container exists does nothing. It reports whether the wall limit passed,
+// what cmd.Wait returned, and why cmd could not be started.
+func runKillable(ctx context.Context, cmd *exec.Cmd, wall time.Duration, kill func()) (timedOut bool, waitErr, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return false, nil, fmt.Errorf("start runsc: %w", err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	var limit, again <-chan time.Time
+	if wall > 0 {
+		timer := time.NewTimer(wall)
+		defer timer.Stop()
+		limit = timer.C
+	}
+	done := ctx.Done()
+	for {
+		select {
+		case waitErr = <-exited:
+			return timedOut, waitErr, nil
+		case <-limit:
+			timedOut = true
+		case <-done:
+			done = nil
+		case <-again:
+		}
+		kill()
+		again = time.After(killInterval)
+	}
 }
 
 // newNamedNetns creates a network namespace pinned at /var/run/netns/name
