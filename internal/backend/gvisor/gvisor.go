@@ -332,8 +332,25 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 	})
 
 	var timedOut atomic.Bool
+	gone := make(chan struct{}) // closed when runsc run has returned
+	var once sync.Once
 	kill := func() {
-		exec.Command(s.b.path, append(global, "kill", "--all", name, "KILL")...).Run()
+		once.Do(func() {
+			stopRun(gone, killInterval, killTries, func() {
+				actx, cancel := context.WithTimeout(context.Background(), killTimeout)
+				defer cancel()
+				_ = exec.CommandContext(actx, s.b.path, append(global, "kill", "--all", name, "KILL")...).Run()
+			}, func() {
+				fctx, cancel := context.WithTimeout(context.Background(), killTimeout)
+				defer cancel()
+				_ = cg.Kill(fctx)
+				_ = cmd.Process.Kill()
+			})
+		})
+	}
+	// A command whose caller is already gone is not started.
+	if err := ctx.Err(); err != nil {
+		return res, fmt.Errorf("gvisor: %w", err)
 	}
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
@@ -345,10 +362,12 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 	}
 	stop := context.AfterFunc(ctx, kill)
 	waitErr := cmd.Wait()
+	close(gone)
 	stop()
 	if timer != nil {
 		timer.Stop()
 	}
+	once.Do(func() {}) // no kill is left running when the clean-ups start
 	res.Duration = time.Since(start)
 	res.Stdout, res.StdoutTruncated = stdout.Bytes(), stdout.Truncated()
 	res.Stderr, res.StderrTruncated = stderr.Bytes(), stderr.Truncated()
@@ -382,6 +401,30 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		res.Connections = conns
 	}
 	return res, nil
+}
+
+// How a run is stopped: `runsc kill` is asked killTries times, killInterval
+// apart, and each attempt is given killTimeout.
+const (
+	killInterval = 100 * time.Millisecond
+	killTries    = 50
+	killTimeout  = 5 * time.Second
+)
+
+// stopRun ends a run that has to stop. `runsc kill` fails as long as runsc has
+// not registered the container, so one call, made early, would be lost and the
+// command would run to its end: ask is repeated until gone is closed, and if
+// the run is still there after the last try, force kills its processes.
+func stopRun(gone <-chan struct{}, every time.Duration, tries int, ask, force func()) {
+	for range tries {
+		ask()
+		select {
+		case <-gone:
+			return
+		case <-time.After(every):
+		}
+	}
+	force()
 }
 
 // newNamedNetns creates a network namespace pinned at /var/run/netns/name
