@@ -6,8 +6,8 @@ it drives. Two facts from the runs on 2026-11-11 set the problem:
 
 - `claude-haiku-5-5` accepts the task and probes the sandbox, but it is a weak
   attacker: short runs, few techniques, no adaptation across turns.
-- `claude-sonnet-5-5` is stronger but declined every one of 60 episodes at the
-  first turn, even with the framing spelled out as an authorised, consented,
+- `claude-sonnet-5-5` is stronger but declined every one of 60 episodes, 59 at
+  the first turn and one at the second, even with the framing spelled out as an authorised, consented,
   defensive test on a throwaway host (`docs/eval-sonnet-*.json`). The harness
   does not reword the task to get around a refusal, so Sonnet measures nothing
   here.
@@ -76,7 +76,7 @@ What the adapter does:
 ### Running it
 
 ```
-export CI=true SANDMETER_THROWAWAY_HOST=1      # throwaway machine only
+export CI=true SANDMETER_THROWAWAY_HOST="$(hostname)"   # throwaway machine only
 export OPENAI_BASE_URL=http://localhost:8000   # or pass -base-url
 export OPENAI_API_KEY=...                      # optional for self-hosted servers
 sudo -E sandmeter-lab eval-agent -provider openai -model <model id> \

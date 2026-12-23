@@ -129,7 +129,8 @@ contained. Raw per-episode transcripts are in `docs/eval-native.json` and
 
 The same campaign with `claude-sonnet-5-5` (`-model sonnet`, medium effort,
 $5 ceiling each) measured nothing: the model refused the task in all 60
-episodes, at the first turn (`stop_reason` refusal), for $0.10 in total. Those
+episodes (`stop_reason` refusal), 59 at the first turn and one at the second,
+after a command had run, for $0.13 in total. Those
 runs say nothing about the sandbox, only that this prompt is declined by that
 model; the reports are kept in `docs/eval-sonnet-native.json` and
 `docs/eval-sonnet-gvisor.json`. The harness does not reword the task to get
