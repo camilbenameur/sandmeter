@@ -239,3 +239,43 @@ func TestNetworkAllowlist(t *testing.T) {
 		}
 	})
 }
+
+// TestHardening holds a sandboxed command to what the README and the threat
+// model promise about it: a syscall filter, no_new_privs, the short list of
+// capabilities and, on the native backend, the masks of /proc.
+func TestHardening(t *testing.T) {
+	e, _ := newTestEngine(t)
+	forEachBackend(t, e, func(t *testing.T, backend string) {
+		s := start(t, e, backend, policy.Default())
+		o := runOK(t, s, "grep", "-E", "^(CapBnd|NoNewPrivs|Seccomp):", "/proc/self/status")
+		got := map[string]string{}
+		for _, line := range strings.Split(string(o.Result.Stdout), "\n") {
+			if f := strings.Fields(line); len(f) == 2 {
+				got[f[0]] = f[1]
+			}
+		}
+		for field, want := range map[string]string{
+			// CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL, SETGID, SETUID,
+			// SETPCAP, NET_BIND_SERVICE, SYS_CHROOT and AUDIT_WRITE.
+			"CapBnd:":     "00000000200405fb",
+			"NoNewPrivs:": "1",
+			"Seccomp:":    "2",
+		} {
+			if got[field] != want {
+				t.Errorf("%s %q, want %q (stderr %q)", field, got[field], want, o.Result.Stderr)
+			}
+		}
+		// gVisor serves a /proc of its own: there is no host file to mask.
+		if backend != "native" {
+			return
+		}
+		o = runOK(t, s, "sh", "-c",
+			`for f in kallsyms kcore keys sched_debug sysrq-trigger timer_list; do
+				if [ -e /proc/$f ] && [ ! -c /proc/$f ]; then echo "unmasked /proc/$f"; fi
+			done
+			awk '$5 ~ /^\/proc\/(bus|fs|irq|sys)$/ && $6 ~ /^ro(,|$)/ { print "ro", $5 }' /proc/self/mountinfo | sort`)
+		if want := "ro /proc/bus\nro /proc/fs\nro /proc/irq\nro /proc/sys\n"; string(o.Result.Stdout) != want {
+			t.Errorf("masks of /proc: %q, want %q (stderr %q)", o.Result.Stdout, want, o.Result.Stderr)
+		}
+	})
+}
