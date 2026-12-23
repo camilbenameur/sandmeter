@@ -129,10 +129,30 @@ func report(t *testing.T, v []escape.Verdict) string {
 	return path
 }
 
+// expectation writes a file that expects, on every host, what the verdicts
+// say. The made-up cases of these tests are not the ones of the committed
+// file, which the gate reads when it is not given another.
+func expectation(t *testing.T, v []escape.Verdict) string {
+	t.Helper()
+	var rows []escape.Expectation
+	for _, r := range v {
+		rows = append(rows, escape.Expectation{Mode: escape.ModeLegacyRoot, Backend: r.Backend, Run: r.Run, Case: r.CaseID, Outcome: r.Outcome, Source: r.Source})
+	}
+	data, err := json.Marshal(escape.Expected{Schema: escape.ExpectedSchema, Hosts: map[string][]escape.Expectation{escape.AnyHost: rows}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "expected.json")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestGatePassesACleanRunAndPublishesTheReport(t *testing.T) {
-	r := report(t, append(verdicts(escape.OutcomeBlocked, escape.OutcomeContained, escape.OutcomeNotTested),
-		verdictsOn("gvisor", escape.OutcomeBlocked, escape.OutcomeContained, escape.OutcomeNotTested)...))
-	stderr, status, out := gate(t, "FAKE_REPORT="+r)
+	v := append(verdicts(escape.OutcomeBlocked, escape.OutcomeContained, escape.OutcomeNotTested),
+		verdictsOn("gvisor", escape.OutcomeBlocked, escape.OutcomeContained, escape.OutcomeNotTested)...)
+	stderr, status, out := gate(t, "FAKE_REPORT="+report(t, v), "ESCAPE_EXPECT="+expectation(t, v))
 	if status != 0 {
 		t.Fatalf("status %d, stderr:\n%s", status, stderr)
 	}
@@ -191,6 +211,14 @@ func TestGateComparesWithTheExpectationWhenThereIsOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	stderr, status, _ := gate(t, "FAKE_REPORT="+r, "ESCAPE_EXPECT="+expect, "ESCAPE_BACKENDS=native")
+	if status != exit.EscapeDeviation || !strings.Contains(stderr, "deviation") {
+		t.Errorf("status %d, want %d with a deviation; stderr:\n%s", status, exit.EscapeDeviation, stderr)
+	}
+}
+
+func TestGateComparesWithTheCommittedExpectationByDefault(t *testing.T) {
+	v := append(verdicts(escape.OutcomeBlocked), verdictsOn("gvisor", escape.OutcomeBlocked)...)
+	stderr, status, _ := gate(t, "FAKE_REPORT="+report(t, v))
 	if status != exit.EscapeDeviation || !strings.Contains(stderr, "deviation") {
 		t.Errorf("status %d, want %d with a deviation; stderr:\n%s", status, exit.EscapeDeviation, stderr)
 	}
