@@ -191,6 +191,42 @@ func TestSnapshotRestore(t *testing.T) {
 	})
 }
 
+// TestSnapshotChain takes a second snapshot on top of the first: the second
+// must still hold what only the first one has, and the first stays restorable.
+func TestSnapshotChain(t *testing.T) {
+	e, _ := newTestEngine(t)
+	forEachBackend(t, e, func(t *testing.T, backend string) {
+		s := start(t, e, backend, policy.Default())
+		snapshot := func(script string) string {
+			runOK(t, s, "sh", "-c", script)
+			id, err := s.Snapshot(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}
+		first := snapshot("echo a > /workspace/a; echo one > /workspace/f")
+		second := snapshot("echo b > /workspace/b; echo two > /workspace/f")
+		runOK(t, s, "sh", "-c", "rm -f /workspace/a /workspace/b; echo three > /workspace/f")
+
+		for _, tc := range []struct {
+			id   string
+			want string
+		}{
+			{second, "a b f\ntwo"},
+			{first, "a f\none"},
+		} {
+			if err := s.Restore(context.Background(), tc.id); err != nil {
+				t.Fatal(err)
+			}
+			o := runOK(t, s, "sh", "-c", "cd /workspace && echo *; cat f")
+			if got := strings.TrimSpace(string(o.Result.Stdout)); got != tc.want {
+				t.Errorf("after restore to %s: %q, want %q", tc.id, got, tc.want)
+			}
+		}
+	})
+}
+
 func TestLimits(t *testing.T) {
 	e, _ := newTestEngine(t)
 	forEachBackend(t, e, func(t *testing.T, backend string) {
