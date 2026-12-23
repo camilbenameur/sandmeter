@@ -148,8 +148,11 @@ only.
 | native | 5.7 ms / 10.5 ms | 0.3 ms | 0.3 ms | x1.04 | 20 ok in 2.1 s |
 | gvisor | 53.6 ms / 74.5 ms | 0.8 ms | 0.5 ms | x1.21 | 20 ok in 2.9 s |
 
-Start is the host-side wall time of running `true` in a fresh sandbox
-(namespaces, cgroup, init, exec, teardown), 100 runs per backend. The CPU ratio
+Start is the backend's own duration for `true` in a session that is already
+started, 100 runs per backend: from the launch of the process (a `clone` under
+native, `runsc` under gVisor) to its exit, namespaces, init and exec included.
+It excludes the overlay mount, the creation and removal of the cgroup and the
+receipt, so it is not a cold start. The CPU ratio
 compares a shell loop against a plain `chroot` into the same image layers, which
 still pays process start but has no isolation. The I/O overhead row is not
 reported: the `chroot` baseline could not run the fsync workload, so there is no
