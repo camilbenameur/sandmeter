@@ -121,6 +121,7 @@ func (e *Engine) Start(ctx context.Context, backend, imageRef string, p policy.P
 	for _, o := range opts {
 		o(&spec)
 	}
+	spec.Env = withHome(spec.Env)
 	sb, err := b.Start(ctx, spec)
 	if err != nil {
 		return nil, err
@@ -168,6 +169,18 @@ func imageEnv(env []string) []string {
 		}
 	}
 	return append([]string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}, env...)
+}
+
+// withHome gives a command the HOME that tools expect when neither the image
+// nor the session sets one: the commands run as root. It looks after the
+// session's own variables were added, so that it never doubles one of them.
+func withHome(env []string) []string {
+	for _, e := range env {
+		if strings.HasPrefix(e, "HOME=") {
+			return env
+		}
+	}
+	return append(env[:len(env):len(env)], "HOME=/root")
 }
 
 // Output is the outcome of one Run.
