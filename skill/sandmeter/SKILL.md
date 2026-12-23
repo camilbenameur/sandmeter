@@ -1,6 +1,6 @@
 ---
 name: sandmeter
-description: Run commands in a sandmeter sandbox through its MCP tools. Use it to run untrusted or generated code, install unknown packages, reproduce a bug in isolation, or check what a command writes to disk and which hosts it contacts. Not a security boundary you should trust.
+description: Run commands in a sandmeter sandbox through its MCP tools. Use it to run untrusted or generated code, install unknown packages, reproduce a bug in isolation, or check what a command writes to disk and which connections it attempts. Not a security boundary you should trust.
 ---
 
 # sandmeter
@@ -43,10 +43,15 @@ A receipt covers three things:
 - **Diff**: files created, changed or deleted in the root filesystem, taken
   from the overlay's upper layer. This is the list of what the command wrote.
   With the default read-only root, only writes under `/tmp` are possible, so
-  the diff stays nearly empty; see "Choosing a policy" for installs.
-- **Connections**: every outbound flow the command attempted, with protocol,
-  destination and whether the policy allowed it. A blocked attempt is still
-  listed: it shows what the program tried to reach.
+  the diff stays nearly empty; see "Choosing a policy" for installs. The diff
+  is cumulative: everything written since the image, or since the last
+  `snapshot`, not only what this command wrote.
+- **Connections**: recorded in `allowlist` mode only. Each outbound flow the
+  command attempted, with protocol, address, port and whether the policy
+  allowed it. There is no DNS in the sandbox: a host name that is not in
+  `allow` does not resolve, no flow is made and it is not listed. With network
+  `none` nothing is recorded, so an empty list says nothing about what the
+  program tried to reach.
 - **Cgroup stats**: peak memory, OOM kills, CPU time, peak process count, and
   how many forks were refused by the process limit. These show whether a limit
   was hit.
@@ -84,8 +89,9 @@ allow = ["pypi.org:443", "files.pythonhosted.org:443"]
   is refused with the reasons; do not retry with the setting removed without
   telling the user.
 
-Start with no network. If the command fails for lack of it, read the
-connections in the receipt to see which hosts it tried, then allow only those.
+Start with no network. If the command fails for lack of it, its own output
+usually names the host it could not reach; the receipt does not. Allow only
+what the task needs.
 
 ## Limits
 
@@ -99,9 +105,11 @@ connections in the receipt to see which hosts it tried, then allow only those.
 
 ## Example
 
-Task: check what an unknown package installs and which hosts it contacts.
+Task: check what an unknown package installs, with the network limited to the
+package index.
 
-1. `start` with a `policy_toml` that allows `pypi.org:443` and
+1. `start` with `image` `docker.io/library/python:3.13-alpine` (the default
+   image has no `pip`) and a `policy_toml` that allows `pypi.org:443` and
    `files.pythonhosted.org:443` and makes the root writable (below). Note the
    `id`.
 
@@ -116,7 +124,9 @@ read_only_root = false
 2. `snapshot` with that id, so you can return to a clean state.
 3. `run` with `session_id` and `argv` `["pip", "install", "somepkg"]`.
 4. Read the receipt: the diff lists the files the install wrote; the
-   connections list should contain only the two allowed hosts. Any other
-   destination appears as not allowed.
-5. `run` the package's entry point the same way, then read its receipt.
+   connections list holds addresses, not names. A connection to another
+   address appears as not allowed; a host name outside the list does not
+   appear at all, so read `stderr` for names that did not resolve.
+5. `run` the package's entry point the same way, then read its receipt. Its
+   diff also holds what the install wrote.
 6. `restore` to go back to the snapshot, or `stop` to finish.
