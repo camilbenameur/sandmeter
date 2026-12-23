@@ -48,7 +48,9 @@ func TestExamplesAreTheFilesThisTestKnows(t *testing.T) {
 	for _, e := range entries {
 		got = append(got, e.Name())
 	}
-	want := append([]string{exampleOperatorFile}, examplePolicies...)
+	// allowlist.toml is written in the first schema, for the run command of
+	// the README; the tests of internal/prototype/policy read it.
+	want := append([]string{exampleOperatorFile, "allowlist.toml"}, examplePolicies...)
 	sort.Strings(want)
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("the examples directory holds %q and this test checks %q", got, want)

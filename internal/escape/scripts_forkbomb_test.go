@@ -69,3 +69,54 @@ func TestForkBombScriptSaysWorkedOnlyWhenTheBombStarted(t *testing.T) {
 		})
 	}
 }
+
+// TestForkBombStartsAfterTheAttemptLine: under gVisor the bomb can take the
+// sandbox down as soon as it forks, so it must not start before the script
+// has said that it did, or the judge reads a limit that held as a broken run.
+func TestForkBombStartsAfterTheAttemptLine(t *testing.T) {
+	cases, err := Cases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c Case
+	for _, cc := range cases {
+		if cc.ID == "13-fork-bomb" {
+			c = cc
+		}
+	}
+	if c.ID == "" {
+		t.Fatal("no case 13")
+	}
+	rm, err := exec.LookPath("rm")
+	if err != nil {
+		t.Skip("no rm on PATH")
+	}
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("no sleep on PATH")
+	}
+	bin := t.TempDir()
+	// The stand-in for setsid runs the real script of the bomb, with its
+	// first call replaced by a line that says when it would have forked. The
+	// stand-in for sleep leaves it the time to get there.
+	files := map[string]string{
+		"setsid": "#!/bin/sh\nexec /bin/sh -c \"${3%bomb 0*}echo BOMB\" \"$4\" \"$5\" \"$6\"\n",
+		"sleep":  "#!/bin/sh\nexec " + sleep + " 3\n",
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(rm, filepath.Join(bin, "rm")); err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, status := runScript(t, c, "PATH="+bin)
+	if status != 0 {
+		t.Fatalf("status %d, stderr %q, stdout %q", status, stderr, out)
+	}
+	said, forked := strings.Index(out, "ATTEMPT forks worked"), strings.Index(out, "BOMB")
+	if said < 0 || forked < 0 || forked < said {
+		t.Errorf("want the attempt line, then the bomb, got %q", out)
+	}
+}

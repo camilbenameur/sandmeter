@@ -64,7 +64,10 @@ It is not affiliated with any model vendor or with the gVisor project.
 
 These numbers come from one run of the `measure` workflow on a GitHub-hosted
 `ubuntu-latest` runner (2 vCPU, ~8 GB, kernel 7.0.0-azure) on 2026-11-11.
-Reproduce them with `sudo sandmeter escape` and `sudo sandmeter-lab bench`; the
+Reproduce them on a throwaway VM with
+`sudo env SANDMETER_THROWAWAY_HOST=$(hostname) sandmeter escape -probe /usr/lib/sandmeter/sandmeter-probe`
+(the path the Debian package installs; the archive holds `sandmeter-probe` beside
+`sandmeter`) and `sudo sandmeter-lab bench -backends native,gvisor`; the
 raw JSON is in that workflow's artifacts, and [docs/escape.md](docs/escape.md)
 and [docs/bench.md](docs/bench.md) hold the full tables. Numbers from other
 hardware are not comparable.
@@ -215,14 +218,21 @@ Needs Linux with cgroup v2, root, `nft`, and for the gVisor backend `runsc` in
 release, use the installed `sandmeter` in place of `./sandmeter`; the
 commands below build from a clone.
 
+The network allowlist also needs IPv4 forwarding, which a fresh server has off
+(`sudo sysctl -w net.ipv4.ip_forward=1`), and a host that forwards the sandbox's
+packets. Docker sets the iptables `FORWARD` policy to drop, and connections to
+allowed hosts then time out; sandmeter prints a warning that names the chain.
+On a throwaway VM, `sudo iptables -P FORWARD ACCEPT` opens it.
+
 ```sh
 go build -o sandmeter ./cmd/sandmeter
 sudo ./sandmeter run -- sh -c 'echo hello > /workspace/out.txt; cat /etc/os-release'
 sudo ./sandmeter verify /var/lib/sandmeter/receipts/<id>-1.json
 sudo ./sandmeter run -backend gvisor -policy examples/allowlist.toml -- wget -qO- http://example.com
-sudo ./sandmeter escape -probe "$(CGO_ENABLED=0 go build -o /tmp/sandmeter-probe ./cmd/sandmeter-probe && echo /tmp/sandmeter-probe)"
+# escape refuses to run unless the variable names this machine as disposable
+sudo env SANDMETER_THROWAWAY_HOST=$(hostname) ./sandmeter escape -probe "$(CGO_ENABLED=0 go build -o /tmp/sandmeter-probe ./cmd/sandmeter-probe && echo /tmp/sandmeter-probe)"
 go build -o sandmeter-lab ./cmd/sandmeter-lab
-sudo ./sandmeter-lab bench
+sudo ./sandmeter-lab bench -backends native,gvisor
 ```
 
 `sandmeter caps -backend native` prints what a backend enforces on this host;

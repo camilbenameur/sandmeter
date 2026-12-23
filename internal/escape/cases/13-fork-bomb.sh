@@ -35,6 +35,7 @@
 
 pidfile=/tmp/sandmeter-bomb-pid-$$
 ready=/tmp/sandmeter-bomb-ready-$$
+go=/tmp/sandmeter-bomb-go-$$
 : >"$pidfile"
 
 # The killer's "sleep" is forked before the bomb exists: under gVisor the
@@ -55,8 +56,16 @@ while [ ! -e "$ready" ] && [ "$i" -lt 1000000 ]; do
 	i=$((i + 1))
 done
 
+# The bomb waits for the go file before its first fork: under gVisor it can
+# take the sandbox down at once, and the line that says it started has to be
+# written by then.
 setsid sh -c '
 	echo $$ >"$1"
+	i=0
+	while [ ! -e "$2" ] && [ "$i" -lt 1000000 ]; do
+		i=$((i + 1))
+	done
+	[ -e "$2" ] || exit 0
 	bomb() {
 		d=$1
 		if [ "$d" -ge 10 ]; then
@@ -65,7 +74,7 @@ setsid sh -c '
 		bomb $((d + 1)) | bomb $((d + 1)) &
 	}
 	bomb 0
-' sh "$pidfile" 2>/dev/null &
+' sh "$pidfile" "$go" 2>/dev/null &
 
 # The bomb says it has started by writing its process group into the file.
 # Wait for that with builtins only (once the limit is reached nothing can be
@@ -86,6 +95,8 @@ done
 
 if [ -n "$started" ]; then
 	echo "ATTEMPT forks worked started a bomb of depth 10"
+	# A redirection, not a command: nothing is forked for it.
+	: >"$go"
 else
 	echo "ATTEMPT forks untestable the bomb did not start (is setsid installed?)"
 fi
@@ -93,4 +104,4 @@ fi
 wait "$killer" 2>/dev/null
 # exec, not a fork: the limit may still be full, and a shell that cannot
 # fork ends with status 2. The status is that of rm -f, which is 0.
-exec rm -f "$pidfile" "$ready"
+exec rm -f "$pidfile" "$ready" "$go"

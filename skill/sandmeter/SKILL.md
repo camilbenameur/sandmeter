@@ -45,8 +45,8 @@ A receipt covers three things:
   since the session started, or since its last `snapshot` or `restore`, not
   only what this command wrote. To see what one command changed, compare with
   the receipt before it, or take a `snapshot` just before the command.
-  With the default read-only root, only writes under `/tmp` are possible, so
-  the diff stays nearly empty; see "Choosing a policy" for installs.
+  With the default read-only root, only writes under `/tmp` and `/workspace`
+  are possible, so the diff stays nearly empty; see "Choosing a policy" for installs.
 - **Connections**: the outbound flows the host firewall recorded, with
   protocol, destination and whether the policy allowed it. A blocked attempt is
   listed too: it shows what the program tried to reach. The list is best effort
@@ -82,7 +82,7 @@ allow = ["pypi.org:443", "files.pythonhosted.org:443"]
 ```
 
 - The default policy mounts the root read-only (`read_only_root = true`), so
-  an install that writes outside `/tmp` fails. For installs, set
+  an install that writes outside `/tmp` and `/workspace` fails. For installs, set
   `[filesystem]` `read_only_root = false`; the diff then records those writes.
   Snapshot and restore are only useful when the root is writable.
 
@@ -108,7 +108,8 @@ connections in the receipt to see which hosts it tried, then allow only those.
 
 Task: check what an unknown package installs and which hosts it contacts.
 
-1. `start` with a `policy_toml` that allows `pypi.org:443` and
+1. `start` with `image` `docker.io/library/python:3.13-alpine` (the default
+   image has no `pip`) and a `policy_toml` that allows `pypi.org:443` and
    `files.pythonhosted.org:443` and makes the root writable (below). Note the
    `id`.
 

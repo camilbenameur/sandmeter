@@ -18,6 +18,11 @@ func TestDependencyUpdates(t *testing.T) {
 			}
 		}
 	}
+	// The steps of codeql-action must all be of one version, so its updates
+	// come in one pull request.
+	if len(blocks) == 2 && !strings.Contains(blocks[1], `- "github/codeql-action*"`) {
+		t.Error("the updates of codeql-action are not grouped")
+	}
 	if strings.Join(kinds, " ") != "gomod github-actions" {
 		t.Errorf("updates are configured for %v, want Go modules and workflow actions", kinds)
 	}

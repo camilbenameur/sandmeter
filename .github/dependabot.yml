@@ -25,3 +25,9 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    groups:
+      # init and analyze must be of one version: a pull request that moves
+      # only one of them fails.
+      codeql:
+        patterns:
+          - "github/codeql-action*"

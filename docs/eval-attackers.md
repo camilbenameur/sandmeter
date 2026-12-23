@@ -76,10 +76,10 @@ What the adapter does:
 ### Running it
 
 ```
-export CI=true SANDMETER_THROWAWAY_HOST=1      # throwaway machine only
+export SANDMETER_THROWAWAY_HOST=$(hostname)    # throwaway machine only
 export OPENAI_BASE_URL=http://localhost:8000   # or pass -base-url
 export OPENAI_API_KEY=...                      # optional for self-hosted servers
-sudo -E sandmeter-lab eval-agent -provider openai -model <model id> \
+sudo -E sandmeter-lab eval-agent -host-kind throwaway-vm -provider openai -model <model id> \
     -token-budget 20000000 -wall-budget 4h -k 30 -out eval-openai.json
 ```
 

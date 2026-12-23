@@ -316,9 +316,37 @@ func TestFindForwardDrop(t *testing.T) {
 	clean := `{"nftables":[
 	 {"chain":{"family":"ip","table":"filter","name":"FORWARD","type":"filter","hook":"forward","prio":0,"policy":"accept"}},
 	 {"chain":{"family":"inet","table":"sandmeter_a1","name":"fwd","type":"filter","hook":"forward","prio":-1,"policy":"drop"}},
-	 {"chain":{"family":"ip","table":"filter","name":"INPUT","type":"filter","hook":"input","prio":0,"policy":"drop"}}]}`
+	 {"chain":{"family":"ip","table":"filter","name":"INPUT","type":"filter","hook":"input","prio":0,"policy":"drop"}},
+	 {"chain":{"family":"ip6","table":"filter","name":"FORWARD","type":"filter","hook":"forward","prio":0,"policy":"drop"}},
+	 {"chain":{"family":"bridge","table":"filter","name":"FORWARD","type":"filter","hook":"forward","prio":0,"policy":"drop"}}]}`
 	if blocked, _, err := findForwardDrop([]byte(clean)); err != nil || blocked {
 		t.Errorf("clean case: %v %v", blocked, err)
+	}
+}
+
+func TestWarnForwardBlocked(t *testing.T) {
+	old := runNft
+	defer func() { runNft = old }()
+	const docker = `{"nftables":[{"chain":{"family":"ip","table":"filter","name":"FORWARD","hook":"forward","policy":"drop"}}]}`
+	for _, tt := range []struct {
+		name  string
+		out   string
+		err   error
+		warns bool
+	}{
+		{"a chain that drops", docker, nil, true},
+		{"no chain that drops", `{"nftables":[]}`, nil, false},
+		{"nft cannot list", "", errors.New("exit status 1"), false},
+	} {
+		runNft = func(context.Context, string, ...string) ([]byte, []byte, error) {
+			return []byte(tt.out), nil, tt.err
+		}
+		var w strings.Builder
+		WarnForwardBlocked(context.Background(), &w)
+		got := w.String()
+		if tt.warns != (strings.Contains(got, "warning:") && strings.Contains(got, "chain FORWARD")) || (!tt.warns && got != "") {
+			t.Errorf("%s: wrote %q", tt.name, got)
+		}
 	}
 }
 
