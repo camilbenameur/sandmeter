@@ -31,6 +31,9 @@ sandmeter has not been audited by a third party.
 - The text of an MCP `run` result gives the receipt path, stdout and stderr
   before the receipt summary, so that a long command line can no longer push
   them past the 32 KiB cap.
+- A `sandmeter` built from source reports the module version the Go tool
+  recorded, which in a clone names the commit, in `sandmeter version` and in
+  its receipts. It used to report `dev`.
 
 ### Removed
 

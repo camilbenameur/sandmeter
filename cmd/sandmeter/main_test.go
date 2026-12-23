@@ -196,6 +196,28 @@ func TestLabCommandsAreNotHere(t *testing.T) {
 	}
 }
 
+// TestBuildVersion: a receipt names the build that wrote it, also when it was
+// built from source without a stamped version.
+func TestBuildVersion(t *testing.T) {
+	info := func(v string) *debug.BuildInfo { return &debug.BuildInfo{Main: debug.Module{Version: v}} }
+	const pseudo = "v0.0.0-20261212000000-0123456789ab"
+	for name, c := range map[string]struct {
+		stamped string
+		info    *debug.BuildInfo
+		want    string
+	}{
+		"stamped":    {"0.1.0", info(pseudo), "0.1.0"},
+		"clone":      {"dev", info(pseudo), pseudo},
+		"devel":      {"dev", info("(devel)"), "dev"},
+		"no version": {"dev", info(""), "dev"},
+		"no info":    {"dev", nil, "dev"},
+	} {
+		if got := buildVersion(c.stamped, c.info); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+}
+
 // TestLinksNoModelSDK holds the reason the lab is a binary of its own: no
 // model SDK is linked into sandmeter. The module list of this test binary is
 // that of the command plus its tests, so a test that imports one fails too.
