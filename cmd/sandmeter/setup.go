@@ -43,7 +43,7 @@ func backends() map[string]sandbox.Backend {
 // newEngine builds an engine with the signing key, creating the key on first use.
 func newEngine(receiptDir string) (*engine.Engine, error) {
 	if err := os.MkdirAll(home(), 0o700); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create the state directory %s: %w; sandmeter starts sandboxes and needs root: run it as root, or set SANDMETER_HOME to a directory it may create", home(), err)
 	}
 	key, err := receipt.LoadOrCreateKey(keyPath())
 	if err != nil {

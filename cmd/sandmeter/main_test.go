@@ -146,3 +146,17 @@ func TestLinksNoProbeCode(t *testing.T) {
 		t.Fatal("go list does not report the escape harness among the packages of sandmeter: the check above would pass on nothing")
 	}
 }
+
+// TestStateDirectoryErrorSaysRootIsNeeded: an MCP client, or a run without
+// sudo, gets this error and nothing else.
+func TestStateDirectoryErrorSaysRootIsNeeded(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SANDMETER_HOME", filepath.Join(file, "home"))
+	_, err := newEngine("")
+	if err == nil || !strings.Contains(err.Error(), "needs root: run it as root, or set SANDMETER_HOME") {
+		t.Fatalf("got %v, want an error that says root is needed", err)
+	}
+}
