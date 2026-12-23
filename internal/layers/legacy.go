@@ -29,6 +29,9 @@ import (
 // layers and the mount option string is limited to one page.
 const MaxSnapshots = 64
 
+// sysMount is unix.Mount, replaced by a test that cannot mount.
+var sysMount = unix.Mount
+
 // MountPoints are directories every sandbox root needs, created in the base
 // layer so that creating them never shows up in the diff.
 var MountPoints = []string{"dev", "proc", "sys", "tmp", "workspace", "etc"}
@@ -70,7 +73,10 @@ func New(dir string, image []string, shift uint32, hosts []byte) (*Stack, error)
 		os.RemoveAll(dir)
 		return nil, err
 	}
-	for _, d := range []string{s.path("snap"), s.path("merged")} {
+	// rw holds the upper directory, which is a plain directory of the host:
+	// the nosuid of the overlay does not apply to the files read there, so no
+	// other user may reach it.
+	for _, d := range []string{s.path("rw"), s.path("snap"), s.path("merged")} {
 		if err := os.Mkdir(d, 0o700); err != nil {
 			os.RemoveAll(dir)
 			return nil, fmt.Errorf("layers: %w", err)
@@ -147,8 +153,7 @@ func (s *Stack) chownTree(root string) error {
 }
 
 func (s *Stack) freshUpper() error {
-	for _, d := range []string{"upper", "work"} {
-		p := s.path(d)
+	for _, p := range []string{s.upper(), s.work()} {
 		if err := os.RemoveAll(p); err != nil {
 			return fmt.Errorf("layers: %w", err)
 		}
@@ -157,12 +162,16 @@ func (s *Stack) freshUpper() error {
 		}
 	}
 	if s.shift != 0 {
-		if err := os.Lchown(s.path("upper"), int(s.shift), int(s.shift)); err != nil {
+		if err := os.Lchown(s.upper(), int(s.shift), int(s.shift)); err != nil {
 			return fmt.Errorf("layers: %w", err)
 		}
 	}
 	return nil
 }
+
+func (s *Stack) upper() string { return s.path("rw", "upper") }
+
+func (s *Stack) work() string { return s.path("rw", "work") }
 
 // lowers returns the read-only layers, top first, as overlayfs wants them.
 func (s *Stack) lowers() []string {
@@ -184,11 +193,13 @@ func (s *Stack) mount() error {
 		}
 	}
 	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s",
-		strings.Join(s.lowers(), ":"), s.path("upper"), s.path("work"))
+		strings.Join(s.lowers(), ":"), s.upper(), s.work())
 	if len(opts) >= unix.Getpagesize() {
 		return fmt.Errorf("layers: overlay options too long (%d bytes): too many layers", len(opts))
 	}
-	if err := unix.Mount("overlay", s.path("merged"), "overlay", unix.MS_NODEV, opts); err != nil {
+	// nosuid: a set-id file that the sandbox wrote gives nothing to a process
+	// of the host that runs it through this mount.
+	if err := sysMount("overlay", s.path("merged"), "overlay", unix.MS_NODEV|unix.MS_NOSUID, opts); err != nil {
 		return fmt.Errorf("layers: mount overlay: %w", err)
 	}
 	s.mounted = true
@@ -213,7 +224,7 @@ func (s *Stack) Merged() string { return s.path("merged") }
 func (s *Stack) Layers() (string, []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.path("upper"), s.lowers()
+	return s.upper(), s.lowers()
 }
 
 // DiffBase names the layer the upper is relative to.
@@ -239,7 +250,7 @@ func (s *Stack) Snapshot() (string, error) {
 	s.nextID++
 	id := "s" + strconv.Itoa(s.nextID)
 	dir := s.path("snap", id)
-	if err := os.Rename(s.path("upper"), dir); err != nil {
+	if err := os.Rename(s.upper(), dir); err != nil {
 		return "", errors.Join(fmt.Errorf("layers: snapshot: %w", err), s.mount())
 	}
 	s.snaps[id] = snapshot{dir: dir, parent: s.parent}

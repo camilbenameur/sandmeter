@@ -123,7 +123,7 @@ root process.
 | Layer | native | gvisor |
 |---|---|---|
 | What executes the sandboxed program's system calls | the host kernel | the gVisor Sentry, a user-space kernel; the Sentry itself makes a reduced set of host syscalls under its own seccomp filter |
-| User namespace | root inside maps to host uid 100000 (unprivileged) | gVisor's own user model; the Sentry runs as an unprivileged host user |
+| User namespace | root inside maps to host uid 100000 (unprivileged) | gVisor's own user model; no user namespace is asked of runsc, so do not count on the Sentry being unprivileged on the host: what root in the sandbox writes belongs to host root, on an overlay mounted `nosuid` |
 | Mount, PID, UTS, IPC, cgroup namespaces | yes | yes (implemented by the Sentry) |
 | Root filesystem | overlayfs on the host, `pivot_root`, read-only except `/tmp` and `/workspace` | same overlay, served to the Sentry through the gofer, read-only except `/tmp` and `/workspace` |
 | `/proc`, `/sys` | new procfs with masked files, read-only `/proc/sys` and friends, read-only sysfs | the Sentry's own procfs and sysfs |
