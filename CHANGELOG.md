@@ -62,8 +62,7 @@ party.
   provenance, after checking the files it built (static, stamped, exact
   contents) and that the tagged commit is on `main`, with a script that
   holds the commands to verify a download
-  (`packaging/verify/verify-release.sh`). Built, not yet run: no release
-  exists.
+  (`packaging/verify/verify-release.sh`).
 - **`sandmeterd`**, the program that will hold everything that runs as
   root. In this tree it is a skeleton: it answers only to the internal
   entry points the root side starts itself, each of which refuses to run
