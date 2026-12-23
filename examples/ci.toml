@@ -2,6 +2,10 @@
 # memory under a hard quota, so that a job can neither fill the runner's disk
 # nor leave anything on it.
 #
+# Schema version 2, for the sandmeter service, which is not built yet:
+# 0.1.0-alpha.1 refuses this file ("unknown keys"). For the commands of this
+# release, see allowlist.toml in this directory.
+#
 # Needs from the operator (operator-config.toml in this directory grants all
 # of it):
 #   - ceiling.limits: cpu, memory, pids, wall and disk at least as large as

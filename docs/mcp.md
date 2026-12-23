@@ -54,9 +54,11 @@ result says when that happened.
 | `report` | `receipt_path` | Verifies the receipt signature and returns a summary. Only accepts a path that `run` returned since the server started. |
 
 Defaults: backend `native`, image `docker.io/library/alpine:3.20`, and the
-default policy (see `examples/default.toml`), which has no network and mounts the root read-only: set
+default policy, which has no network and mounts the root read-only: set
 `[filesystem] read_only_root = false` in `policy_toml` for tasks that install
-or write outside `/tmp`.
+or write outside `/tmp`. `policy_toml` is schema version 1, as in
+[`examples/allowlist.toml`](../examples/allowlist.toml); the version 2 files of
+`examples/` are refused.
 
 ### `run` without a session
 

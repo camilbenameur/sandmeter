@@ -227,6 +227,11 @@ sudo ./sandmeter-lab bench
 `sandmeter caps -backend native` prints what a backend enforces on this host;
 `sandmeter check policy.toml` validates a policy without running anything.
 
+The policy these commands read is schema version 1, as in
+[`examples/allowlist.toml`](examples/allowlist.toml). The other files of
+`examples/` are version 2, for the service that is not built yet:
+0.1.0-alpha.1 refuses them.
+
 ## Layout
 
 | Path | What |
