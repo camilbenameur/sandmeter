@@ -65,3 +65,12 @@ func TestSecondSchemaIsRefusedByName(t *testing.T) {
 		}
 	}
 }
+
+// TestSecondSchemaValueIsRefusedByName: a value that only the second schema
+// has, such as "unlimited", must not hide that the version key is the reason.
+func TestSecondSchemaValueIsRefusedByName(t *testing.T) {
+	_, err := Parse([]byte("version = 2\n[limits]\ncpu = \"unlimited\"\n"))
+	if err == nil || !strings.Contains(err.Error(), `a file with a "version" key`) {
+		t.Fatalf("got %v, want a refusal that names the version key", err)
+	}
+}

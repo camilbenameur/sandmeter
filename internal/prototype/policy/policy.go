@@ -93,13 +93,15 @@ func Parse(data []byte) (Policy, error) {
 	}
 	p := Default()
 	md, err := toml.Decode(string(data), &p)
-	if err != nil {
-		return Policy{}, fmt.Errorf("policy: %w", err)
-	}
-	// A file of the second schema would otherwise be refused for a list of
-	// keys that does not say why.
+	// A file of the second schema would otherwise be refused for a value of
+	// the wrong type or a list of keys, which does not say why. This comes
+	// before err: the decoder names the keys of a file it could parse even
+	// when a value does not fit.
 	if md.IsDefined("version") {
 		return Policy{}, errors.New("policy: this command does not read a file with a \"version\" key: it reads schema version 1, which is written without one")
+	}
+	if err != nil {
+		return Policy{}, fmt.Errorf("policy: %w", err)
 	}
 	if und := md.Undecoded(); len(und) > 0 {
 		keys := make([]string, len(und))
