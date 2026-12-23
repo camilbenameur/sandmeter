@@ -52,6 +52,12 @@ func newEngine(receiptDir string) (*engine.Engine, error) {
 	if receiptDir == "" {
 		receiptDir = filepath.Join(home(), "receipts")
 	}
+	// run hands out receipt paths and report takes them back: an absolute
+	// one reads the same to both.
+	receiptDir, err = filepath.Abs(receiptDir)
+	if err != nil {
+		return nil, fmt.Errorf("receipt directory: %w", err)
+	}
 	return &engine.Engine{
 		Store:      store(),
 		Backends:   backends(),
