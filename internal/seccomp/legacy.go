@@ -13,14 +13,17 @@
 //   - on amd64, refuses x32-ABI syscall numbers;
 //   - makes a fixed list of syscalls fail with EPERM;
 //   - optionally makes clone fail with EPERM when it asks for a new namespace,
-//     and clone3 fail with ENOSYS so libc falls back to clone.
+//     and clone3 fail with ENOSYS so libc falls back to clone;
+//   - optionally makes socket and socketpair fail with EAFNOSUPPORT for the
+//     families that the profiles of this package refuse too: a network
+//     namespace does not confine AF_VSOCK or AF_ALG.
 //
 // What it does NOT do. This is a deny list: every syscall that is not named is
 // allowed, including syscalls added by kernels newer than this list. It is not
 // Docker's default profile, which is an allow list of a few hundred syscalls
 // and fails closed. It does not inspect pointer arguments (the kernel copies
 // them after the filter runs, so a filter cannot check them without races),
-// does not restrict what files, sockets or devices are reachable, and does not
+// does not restrict what files or devices are reachable, and does not
 // stop attacks that stay inside allowed syscalls (kernel bugs in ioctl, futex,
 // netfilter via netlink sockets, and so on). It reduces kernel attack surface
 // a little; it is one layer next to namespaces and cgroups, not a boundary.
@@ -48,6 +51,9 @@ type Profile struct {
 	// new namespace, and clone3 fail with ENOSYS (its flags live in a struct
 	// in user memory that BPF cannot read).
 	DenyNamespaceFlags bool
+	// LimitSocketFamilies allows socket for AF_UNIX, AF_INET, AF_INET6 and
+	// AF_NETLINK only, and socketpair for AF_UNIX only.
+	LimitSocketFamilies bool
 }
 
 // Return values and seccomp_data offsets, from <linux/seccomp.h>.
@@ -56,6 +62,7 @@ const (
 	retKillProcess = unix.SECCOMP_RET_KILL_PROCESS
 	retEPERM       = unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM)
 	retENOSYS      = unix.SECCOMP_RET_ERRNO | uint32(unix.ENOSYS)
+	retNoFamily    = unix.SECCOMP_RET_ERRNO | uint32(unix.EAFNOSUPPORT)
 
 	offNr   = 0  // int nr
 	offArch = 4  // __u32 arch
@@ -99,7 +106,7 @@ var archOptional = map[string]bool{
 // this prototype that is an accepted cost, because personality flags such as
 // ADDR_NO_RANDOMIZE and READ_IMPLIES_EXEC weaken exploit mitigations.
 func Default() Profile {
-	return Profile{Denied: append([]string(nil), defaultDenied...), DenyNamespaceFlags: true}
+	return Profile{Denied: append([]string(nil), defaultDenied...), DenyNamespaceFlags: true, LimitSocketFamilies: true}
 }
 
 var defaultDenied = []string{
@@ -210,6 +217,12 @@ func (p Profile) Build() ([]unix.SockFilter, error) {
 			stmt(opRet, retEPERM),
 		)
 	}
+	if p.LimitSocketFamilies {
+		// The numbers come from x/sys: the table of this file holds those of
+		// the calls it denies and of clone only.
+		prog = append(prog, familyChecks(unix.SYS_SOCKET, unix.AF_UNIX, unix.AF_INET, unix.AF_INET6, unix.AF_NETLINK)...)
+		prog = append(prog, familyChecks(unix.SYS_SOCKETPAIR, unix.AF_UNIX)...)
+	}
 	if p.DenyNamespaceFlags {
 		prog = append(prog, cloneChecks()...)
 	}
@@ -218,6 +231,27 @@ func (p Profile) Build() ([]unix.SockFilter, error) {
 		return nil, fmt.Errorf("seccomp: program has %d instructions, kernel limit is %d", len(prog), maxInsns)
 	}
 	return prog, nil
+}
+
+// familyChecks refuses the call numbered nr unless its first argument, the low
+// word of which is the family the kernel reads, is one of families. It needs
+// the syscall number in the accumulator and leaves it there for what follows.
+func familyChecks(nr uint32, families ...uint32) []unix.SockFilter {
+	var prog []unix.SockFilter
+	for _, family := range families {
+		prog = append(prog,
+			// Another call: skip to the load of nr.
+			jump(opJeq, nr, 0, 3),
+			stmt(opLoad, offArg0),
+			jump(opJeq, family, 0, 1),
+			stmt(opRet, retAllow),
+			stmt(opLoad, offNr),
+		)
+	}
+	return append(prog,
+		jump(opJeq, nr, 0, 1),
+		stmt(opRet, retNoFamily),
+	)
 }
 
 // cloneChecks handles clone and clone3. It runs after the plain deny list and

@@ -128,7 +128,7 @@ root process.
 | Root filesystem | overlayfs on the host, `pivot_root`, read-only except `/tmp` and `/workspace` | same overlay, served to the Sentry through the gofer, read-only except `/tmp` and `/workspace` |
 | `/proc`, `/sys` | new procfs with masked files, read-only `/proc/sys` and friends, read-only sysfs | the Sentry's own procfs and sysfs |
 | Devices | tmpfs `/dev` with null, zero, full, random, urandom, tty bind-mounted; no mknod (user namespace) | the Sentry's devices |
-| Syscall filter | hand-written seccomp-BPF deny list (`internal/seccomp`) | the same list translated to OCI and enforced by the Sentry |
+| Syscall filter | hand-written seccomp-BPF deny list (`internal/seccomp`), and `socket` for the Unix, internet and netlink families only | the deny list translated to OCI and enforced by the Sentry, which implements sockets itself |
 | Capabilities | bounding set reduced to 11 capabilities, valid only in the sandbox's user namespace | same list, enforced by the Sentry |
 | Resources | cgroup v2: cpu.max, memory.max (no swap), pids.max, OOM kills the whole group; wall-time kill | same cgroup, configured by runsc |
 | Network | own network namespace; `none` = loopback only; `allowlist` = veth pair, nftables table that accepts only listed `ip:port` (TCP), drops everything to the host itself, drops IPv6 | same namespace and nftables table; traffic leaves through gVisor's netstack |
@@ -159,6 +159,10 @@ blocked on which backend.
   vulnerability reachable through the allowed syscalls is an escape. The seccomp
   list is a deny list: any syscall not listed, including ones added by future
   kernels, is allowed. gVisor reduces this surface; it does not remove it.
+- **Socket families with the filter off.** A network namespace does not
+  confine `AF_VSOCK`, which reaches the hypervisor of a virtual machine, nor
+  `AF_ALG`. On the native backend it is the syscall filter that refuses them:
+  with `syscalls.filter = "off"`, `network.mode = "none"` does not.
 - **Side channels**: timing, cache, Spectre-class, `/proc` counters that are not
   masked, CPU frequency, power.
 - **Resource exhaustion outside the cgroup controllers**: disk space in the
