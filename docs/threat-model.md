@@ -136,8 +136,8 @@ root process.
 ## What sandmeter aims to stop (and measures)
 
 Each line is covered by at least one case of the escape suite in
-`internal/escape/cases`; the result table in the README says which cases were
-blocked on which backend.
+`internal/escape/cases`; the table in [escape.md](escape.md) says what each
+case showed on each backend.
 
 - Reading host files through `/proc/<pid>/root`, `/proc/<pid>/cwd`, file handles
   (`open_by_handle_at`), or direct paths.

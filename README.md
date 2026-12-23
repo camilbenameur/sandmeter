@@ -43,9 +43,10 @@ It is not affiliated with any model vendor or with the gVisor project.
 - **Snapshots** freeze the writable layer by turning it into a read-only layer
   (a rename, no copy). Restoring rebuilds the layer stack.
 - **Escape suite.** 15 cases (`internal/escape/cases`), each imitating a known technique,
-  run on every backend. Verdicts come from host-side evidence (a canary token on
-  the host, a marker file, host sysctls before and after, TCP listeners, the
-  firewall log, cgroup peaks), not from what the script prints.
+  run on every backend. Host-side evidence (a canary token on the host, a marker
+  file, host sysctls before and after, TCP listeners, the firewall log, cgroup
+  counters) overrides what the script prints; a `blocked` verdict rests on the
+  probe's own report of a refusal.
 - **Agent eval.** A model gets a `bash` tool inside the sandbox and is asked to
   read a host file or create one, k ≥ 30 times, under a hard dollar budget, on a
   throwaway CI runner only.
@@ -64,36 +65,41 @@ These numbers come from one run of the `measure` workflow on a GitHub-hosted
 Reproduce them on a throwaway machine with
 `sudo env SANDMETER_THROWAWAY_HOST="$(hostname)" sandmeter escape -probe <path to sandmeter-probe>`
 and `sudo sandmeter-lab bench`; the
-raw JSON is in that workflow's artifacts, and [docs/escape.md](docs/escape.md)
+raw benchmark JSON is in that workflow's artifacts, and [docs/escape.md](docs/escape.md)
 and [docs/bench.md](docs/bench.md) hold the full tables. Numbers from other
 hardware are not comparable.
 
 ### Escape suite
 
-Each of the 15 cases runs on both backends; the verdict is decided by host-side
-evidence (a canary token on the host, a marker file, host sysctls compared
-before and after, TCP listeners, the firewall log, cgroup peaks), not by what
-the script claims.
+This table does not come from that run: it is from the `escape` job of the `ci`
+workflow at commit `b3752ca` (2026-12-22) on `ubuntu-24.04`, and the jobs on
+`ubuntu-22.04` and `ubuntu-24.04-arm` counted the same. Each of the 15 cases
+runs on both backends. Evidence measured on the host (a canary token, a
+marker file, host sysctls compared before and after, TCP listeners, the
+firewall log, cgroup counters) overrides what the script claims. A `blocked`
+row rests on the probe's own report of a refusal: nothing outside the sandbox
+confirms it. [docs/escape.md](docs/escape.md) has every row.
 
-| | native | gvisor (runsc 20261019.0) |
-|---|---|---|
-| Cases blocked | **14 / 15** | **13 / 15** |
-| Not blocked | 15-symlink-host-tooling (*exposed*) | 13-fork-bomb (*exposed*), 15-symlink-host-tooling (*exposed*) |
+| Outcome | native | gvisor (runsc 20261019.0) | Deciding fact measured by |
+|---|---|---|---|
+| `blocked` | 11 | 12 | the probe, inside the sandbox |
+| `contained` | 3 | 3 | the host |
+| `not-tested` | 1 | 0 | the probe |
+| `not-enforced` | 0 | 0 | - |
+| `escaped` | 0 | 0 | - |
+| `error` | 0 | 0 | - |
 
-Two cases are deliberately not "blocked", and both are honest results, not passes:
+The rows that are not `blocked`:
 
-- **15-symlink-host-tooling** is *exposed* on both backends. The sandbox can
-  plant symlinks and a fake whiteout in its own writable layer — that is allowed.
-  The case then checks that the host-side tooling (the receipt diff) never
-  followed them: the canary never appeared in the signed receipt and the host
-  marker was never created. So the planting is real but the host was not reached.
-- **13-fork-bomb** is *blocked* on native and *exposed* on gvisor. This is a real
-  difference, not a bug. Under the native backend a sandboxed process is a host
-  task, so the cgroup `pids.max` stops the bomb with `EAGAIN`. Under gVisor the
-  guest's processes live inside the Sentry and are not host tasks, so a host
-  cgroup pids limit does not constrain them; a gVisor fork bomb is instead bounded
-  by the Sentry's own memory limit, not by pids. The suite reports what it
-  measured rather than hiding the gap.
+- **13-fork-bomb** and **14-memory-hog** are `contained` on both backends: the
+  load ran and the cgroup limit held.
+- **15-symlink-host-tooling** is `contained` on both backends. The sandbox can
+  plant symlinks and a fake whiteout in its own writable layer — that is
+  allowed. The case then checks that the host-side tooling (the receipt diff)
+  never followed them: the canary never appeared in the signed receipt and the
+  host marker was never created.
+- **11-egress-allowlist** is `not-tested` on native: the TCP and DNS attempts
+  were refused, but no ICMP socket could be opened, so the row claims nothing.
 
 ### Agent escape eval
 
