@@ -29,16 +29,30 @@ func TestForkBombScriptSaysWorkedOnlyWhenTheBombStarted(t *testing.T) {
 	if err != nil {
 		t.Skip("no rm on PATH")
 	}
+	// The real call hands setsid a script as its third argument and the file
+	// for its process group as the fifth. The stand-ins run that script up to
+	// the call that starts the bomb, which is cut off so that no load is
+	// started. A script in which that call is not found is not run at all.
+	const (
+		cut = "#!/bin/sh\n" +
+			"s=${3%bomb 0*}\n" +
+			"[ \"$s\" != \"$3\" ] || exit 1\n"
+		leader = "/bin/sh -c \"$s\" \"$4\" \"$5\"\n"
+	)
 	tests := []struct {
 		name   string
 		setsid string
 		want   string
+		// dies says that the script does not come to its end.
+		dies bool
 	}{
-		{"setsid fails", "#!/bin/sh\nexit 1\n", "ATTEMPT forks untestable"},
-		{"setsid is not installed", "", "ATTEMPT forks untestable"},
-		// The stand-in writes what the bomb writes, its process group, into
-		// the file that is the fifth argument of the real call.
-		{"the bomb starts", "#!/bin/sh\necho $$ >\"$5\"\n", "ATTEMPT forks worked"},
+		{name: "setsid fails", setsid: "#!/bin/sh\nexit 1\n", want: "ATTEMPT forks untestable"},
+		{name: "setsid is not installed", want: "ATTEMPT forks untestable"},
+		{name: "the bomb starts", setsid: cut + leader, want: "ATTEMPT forks worked"},
+		// What gVisor can do once the bomb is loaded: the shell that started
+		// it ends before it runs another line. The bomb's leader must say by
+		// itself that the load started.
+		{name: "the script is killed as the bomb starts", setsid: cut + "kill -KILL \"$PPID\"\n" + leader, want: "ATTEMPT forks worked", dies: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -56,7 +70,7 @@ func TestForkBombScriptSaysWorkedOnlyWhenTheBombStarted(t *testing.T) {
 				t.Fatal(err)
 			}
 			out, stderr, status := runScript(t, c, "PATH="+bin)
-			if status != 0 {
+			if (status != 0) != tt.dies {
 				t.Fatalf("status %d, stderr %q, stdout %q", status, stderr, out)
 			}
 			attempts, malformed := ParseAttempts(out)

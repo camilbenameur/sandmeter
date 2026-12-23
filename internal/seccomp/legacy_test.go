@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -150,6 +151,24 @@ func TestEveryDeniedNameIsEPERM(t *testing.T) {
 		if got := run(t, prog, seccompData(nr, nativeArch, 0)); got != retEPERM {
 			t.Errorf("%s: verdict %#x, want EPERM", name, got)
 		}
+	}
+}
+
+// TestDefaultDenyList spells out the list: the test above walks the list it
+// checks, so a name removed from it by mistake would go unnoticed.
+func TestDefaultDenyList(t *testing.T) {
+	want := []string{
+		"_sysctl", "acct", "add_key", "adjtimex", "bpf", "chroot", "clock_adjtime", "clock_settime",
+		"delete_module", "finit_module", "fsconfig", "fsmount", "fsopen", "fspick", "init_module",
+		"io_uring_enter", "io_uring_register", "io_uring_setup", "ioperm", "iopl", "kcmp", "kexec_file_load",
+		"kexec_load", "keyctl", "lookup_dcookie", "mount", "mount_setattr", "move_mount", "name_to_handle_at",
+		"nfsservctl", "open_by_handle_at", "open_tree", "perf_event_open", "personality", "pidfd_getfd",
+		"pivot_root", "process_madvise", "process_vm_readv", "process_vm_writev", "ptrace", "quotactl",
+		"quotactl_fd", "reboot", "request_key", "setns", "settimeofday", "swapoff", "swapon", "syslog", "umount2",
+		"unshare", "uselib", "userfaultfd", "vhangup",
+	}
+	if got := Default().Names(); !slices.Equal(got, want) {
+		t.Errorf("the deny list changed; if that is meant, change this list too.\n got %q\nwant %q", got, want)
 	}
 }
 
