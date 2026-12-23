@@ -77,6 +77,7 @@ package image
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -169,6 +170,10 @@ type Store struct {
 	root string
 }
 
+// DefaultMaxLayers is the number of layers of an image that a Store accepts
+// when its limits say nothing.
+const DefaultMaxLayers = 127
+
 // Limits bound what a pull may cost. The zero value of each field means its
 // default.
 type Limits struct {
@@ -193,7 +198,7 @@ type Limits struct {
 
 func (l Limits) withDefaults() Limits {
 	if l.MaxLayers <= 0 {
-		l.MaxLayers = 127
+		l.MaxLayers = DefaultMaxLayers
 	}
 	if l.MaxLayerBytes <= 0 {
 		l.MaxLayerBytes = 8 << 30
@@ -397,6 +402,16 @@ func (s *Store) baseDir(root string) string {
 // layerDir is where the layer with the diff id hex is, for this id base.
 func (s *Store) layerDir(root, hex string) string {
 	return filepath.Join(s.baseDir(root), "sha256", hex)
+}
+
+// LayerDirLen is the length of the path of a layer directory of this store:
+// all have the same.
+func (s *Store) LayerDirLen() (int, error) {
+	root, err := filepath.Abs(s.Root)
+	if err != nil {
+		return 0, fmt.Errorf("make the store path absolute: %w", err)
+	}
+	return len(s.layerDir(root, strings.Repeat("0", 2*sha256.Size))), nil
 }
 
 // Load returns a previously pulled image without touching the network. ref

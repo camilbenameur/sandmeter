@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/camilbenameur/sandmeter/internal/backend/gvisor"
 	"github.com/camilbenameur/sandmeter/internal/backend/native"
 	"github.com/camilbenameur/sandmeter/internal/engine"
 	"github.com/camilbenameur/sandmeter/internal/image"
+	"github.com/camilbenameur/sandmeter/internal/layers"
 	"github.com/camilbenameur/sandmeter/internal/prototype/policy"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/receipt"
@@ -19,6 +21,13 @@ import (
 // idShift is the host uid/gid of root inside every sandbox. Image layers
 // are extracted with this ownership.
 const idShift = 100000
+
+// stateDir holds the sandboxes of both backends.
+const stateDir = "/run/sandmeter"
+
+// sandboxIDLen is the length of the longest sandbox id of a backend, the name
+// of its directory under stateDir.
+const sandboxIDLen = 13
 
 func home() string {
 	if h := os.Getenv("SANDMETER_HOME"); h != "" {
@@ -30,13 +39,20 @@ func home() string {
 func keyPath() string { return filepath.Join(home(), "receipt.key") }
 
 func store() *image.Store {
-	return &image.Store{Root: filepath.Join(home(), "images"), IDShift: idShift}
+	s := &image.Store{Root: filepath.Join(home(), "images"), IDShift: idShift}
+	// An image with more layers than the mount options of an overlay can
+	// name would be downloaded and then never start: the pull refuses it.
+	if n, err := s.LayerDirLen(); err == nil {
+		fit := layers.MaxImageLayers(filepath.Join(stateDir, strings.Repeat("0", sandboxIDLen)), n)
+		s.Limits.MaxLayers = max(1, min(fit, image.DefaultMaxLayers))
+	}
+	return s
 }
 
 func backends() map[string]sandbox.Backend {
 	return map[string]sandbox.Backend{
-		"native": native.New(native.Options{IDShift: idShift}),
-		"gvisor": gvisor.New(gvisor.Options{IDShift: idShift}),
+		"native": native.New(native.Options{IDShift: idShift, StateDir: stateDir}),
+		"gvisor": gvisor.New(gvisor.Options{IDShift: idShift, StateDir: stateDir}),
 	}
 }
 

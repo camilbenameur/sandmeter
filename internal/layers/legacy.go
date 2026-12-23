@@ -177,16 +177,40 @@ func (s *Stack) lowers() []string {
 	return out
 }
 
-func (s *Stack) mount() error {
-	for _, l := range s.lowers() {
+// mountOptions returns the option string of the overlay of the stack at dir
+// over lowers, or an error when mount(2), which takes one page, would not
+// take it.
+func mountOptions(dir string, lowers []string) (string, error) {
+	for _, l := range lowers {
 		if strings.ContainsAny(l, ",:") {
-			return fmt.Errorf("layers: path %q contains ',' or ':'", l)
+			return "", fmt.Errorf("layers: path %q contains ',' or ':'", l)
 		}
 	}
-	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s",
-		strings.Join(s.lowers(), ":"), s.path("upper"), s.path("work"))
+	opts := optionString(dir, lowers)
 	if len(opts) >= unix.Getpagesize() {
-		return fmt.Errorf("layers: overlay options too long (%d bytes): too many layers", len(opts))
+		return "", fmt.Errorf("layers: overlay options too long (%d bytes): too many layers", len(opts))
+	}
+	return opts, nil
+}
+
+func optionString(dir string, lowers []string) string {
+	return fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s",
+		strings.Join(lowers, ":"), filepath.Join(dir, "upper"), filepath.Join(dir, "work"))
+}
+
+// MaxImageLayers is the largest number of image layers that a new stack at dir
+// can mount, when the path of each layer is n bytes long.
+func MaxImageLayers(dir string, n int) int {
+	fixed := len(optionString(dir, []string{filepath.Join(dir, "base")}))
+	// Each image layer adds its path and a colon; the page also holds the
+	// terminating zero byte.
+	return max((unix.Getpagesize()-1-fixed)/(n+1), 0)
+}
+
+func (s *Stack) mount() error {
+	opts, err := mountOptions(s.dir, s.lowers())
+	if err != nil {
+		return err
 	}
 	if err := unix.Mount("overlay", s.path("merged"), "overlay", unix.MS_NODEV, opts); err != nil {
 		return fmt.Errorf("layers: mount overlay: %w", err)
@@ -233,12 +257,17 @@ func (s *Stack) Snapshot() (string, error) {
 	if len(s.snaps) >= MaxSnapshots {
 		return "", fmt.Errorf("layers: at most %d snapshots", MaxSnapshots)
 	}
+	id := "s" + strconv.Itoa(s.nextID+1)
+	dir := s.path("snap", id)
+	// Refused while still mounted: a chain that cannot be mounted would
+	// leave the sandbox without a root filesystem.
+	if _, err := mountOptions(s.dir, append([]string{dir}, s.lowers()...)); err != nil {
+		return "", err
+	}
 	if err := s.unmount(); err != nil {
 		return "", err
 	}
 	s.nextID++
-	id := "s" + strconv.Itoa(s.nextID)
-	dir := s.path("snap", id)
 	if err := os.Rename(s.path("upper"), dir); err != nil {
 		return "", errors.Join(fmt.Errorf("layers: snapshot: %w", err), s.mount())
 	}
