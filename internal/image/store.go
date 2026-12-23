@@ -170,16 +170,16 @@ type Store struct {
 	root string
 }
 
-// DefaultMaxLayers is the number of layers of an image that a Store accepts
-// when its limits say nothing.
-const DefaultMaxLayers = 127
-
 // Limits bound what a pull may cost. The zero value of each field means its
 // default.
 type Limits struct {
 	// MaxLayers is the number of layers of an image: 127, the most that an
 	// overlay of the kernel is asked for.
 	MaxLayers int
+	// MaxStackedLayers is the number of distinct layers of an image, those
+	// an overlay has to name: a layer that the image stacks twice is mounted
+	// once. Zero means no bound beyond MaxLayers.
+	MaxStackedLayers int
 	// MaxLayerBytes is the file content of one layer: 8 GiB.
 	MaxLayerBytes int64
 	// MaxImageBytes is the file content that one pull writes: 16 GiB.
@@ -198,7 +198,7 @@ type Limits struct {
 
 func (l Limits) withDefaults() Limits {
 	if l.MaxLayers <= 0 {
-		l.MaxLayers = DefaultMaxLayers
+		l.MaxLayers = 127
 	}
 	if l.MaxLayerBytes <= 0 {
 		l.MaxLayerBytes = 8 << 30

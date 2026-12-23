@@ -343,6 +343,10 @@ func (p *pull) run(ctx context.Context) (Image, error) {
 		return Image{}, err
 	}
 
+	if n, most := len(topmost(v.diffIDs)), p.lim.MaxStackedLayers; most > 0 && n > most {
+		return Image{}, fmt.Errorf("the image has %d distinct layers; at most %d can be mounted", n, most)
+	}
+
 	diffHex := make([]string, len(v.diffIDs))
 	dirs := make([]string, len(v.diffIDs))
 	for i, d := range v.diffIDs {

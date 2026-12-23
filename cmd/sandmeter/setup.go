@@ -40,11 +40,12 @@ func keyPath() string { return filepath.Join(home(), "receipt.key") }
 
 func store() *image.Store {
 	s := &image.Store{Root: filepath.Join(home(), "images"), IDShift: idShift}
-	// An image with more layers than the mount options of an overlay can
-	// name would be downloaded and then never start: the pull refuses it.
+	// An image with more distinct layers than the mount options of an
+	// overlay can name would be downloaded and then never start: the pull
+	// refuses it.
 	if n, err := s.LayerDirLen(); err == nil {
 		fit := layers.MaxImageLayers(filepath.Join(stateDir, strings.Repeat("0", sandboxIDLen)), n)
-		s.Limits.MaxLayers = max(1, min(fit, image.DefaultMaxLayers))
+		s.Limits.MaxStackedLayers = max(1, fit)
 	}
 	return s
 }
