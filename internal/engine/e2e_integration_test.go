@@ -249,6 +249,18 @@ func TestLimits(t *testing.T) {
 		if o.Result.Stats.MemoryPeakBytes > 64<<20*105/100 {
 			t.Fatalf("memory peak %d over the limit", o.Result.Stats.MemoryPeakBytes)
 		}
+
+		p = policy.Default()
+		p.Limits.CPU = 0.2
+		p.Limits.Wall = "5s"
+		s = start(t, e, backend, p)
+		// A loop that never waits takes a whole CPU where nothing holds it
+		// back: at a fifth of one it stays well under half of the run.
+		o = runOK(t, s, "sh", "-c", "while :; do :; done")
+		used := time.Duration(o.Result.Stats.CPUUsageUsec) * time.Microsecond
+		if o.Result.Killed != "wall-timeout" || used <= 0 || used > o.Result.Duration/2 {
+			t.Fatalf("busy loop: killed %q, %v of CPU in %v", o.Result.Killed, used, o.Result.Duration)
+		}
 	})
 }
 
