@@ -17,7 +17,7 @@ func TestDiffUpperDepthBound(t *testing.T) {
 	if !d.Truncated || len(d.Entries) != 129 {
 		t.Fatalf("truncated %v, %d entries, want 129", d.Truncated, len(d.Entries))
 	}
-	if last := d.Entries[128]; last.Skipped != "too_deep" || strings.Count(last.Path, "/") != 128 {
+	if last := d.Entries[128]; last.Skipped != "too_large" || strings.Count(last.Path, "/") != 128 {
 		t.Errorf("deepest entry = %+v", last)
 	}
 }

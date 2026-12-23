@@ -854,7 +854,7 @@ Its diff has one `truncated` flag for every way of being incomplete. Read a v1 r
 | `target` | string | A symlink target, verbatim. |
 | `path_escaped` | boolean | True when `path` holds the quoted form of a name that was not valid UTF-8. Absent when false. |
 | `target_escaped` | boolean | The same for `target`. Absent when false. |
-| `skipped` | string | `unreadable`, `too_large` or `too_deep` (a directory that was not entered) when the entry was recorded without content. Absent otherwise. |
+| `skipped` | string | `unreadable` or `too_large` when the entry was recorded without content; `too_large` also marks a directory too deep to be entered. Absent otherwise. |
 
 <!-- members: ConnectionV1 -->
 | Member | Type | Meaning |

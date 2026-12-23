@@ -148,9 +148,10 @@ type Entry struct {
 
 	// Skipped is empty for a normal entry. Otherwise the entry is recorded
 	// without content: "unreadable" (permission error, type swapped during
-	// the walk, I/O error) or "too_large" (over the hashing budget). A
-	// hostile program must not be able to suppress the diff by making one
-	// entry hard to read, so such entries are listed instead of failing.
+	// the walk, I/O error) or "too_large" (over the hashing budget, or a
+	// directory too deep to be entered). A hostile program must not be able
+	// to suppress the diff by making one entry hard to read, so such entries
+	// are listed instead of failing.
 	Skipped string `json:"skipped,omitempty"`
 }
 

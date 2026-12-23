@@ -89,7 +89,8 @@ type differ struct {
 // when their paths reach maxPathBytes together, and sets Truncated; the kept
 // set is the first entries in name order, so it is deterministic. A limit <= 0
 // means no limit on the number. A directory deeper than maxDepth is listed as
-// "too_deep", not entered, and sets Truncated too.
+// "too_large", not entered, and sets Truncated too. Schema v1 is frozen: it
+// takes no value of its own for this.
 func DiffUpper(upper string, lowers []string, limit int) (receipt.Diff, error) {
 	return DiffUpperContext(context.Background(), upper, lowers, limit)
 }
@@ -275,7 +276,7 @@ func (d *differ) visitWhiteout(p string, mode uint32) error {
 func (d *differ) visitDir(p string, e receipt.Entry, lowerInfo fs.FileInfo) error {
 	if strings.Count(p, "/")+1 > maxDepth {
 		// Listed even when a lower holds it: what is inside was not seen.
-		e.Skipped, d.truncated = receipt.SkipTooDeep, true
+		e.Skipped, d.truncated = receipt.SkipTooLarge, true
 		return d.emit(e)
 	}
 	names, rerr := d.readDir(p)
