@@ -1,3 +1,5 @@
+table inet sandmeter_b2 {}
+delete table inet sandmeter_b2
 table inet sandmeter_b2 {
 	set allow4 {
 		type ipv4_addr . inet_proto . inet_service
