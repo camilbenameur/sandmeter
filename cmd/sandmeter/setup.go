@@ -33,7 +33,9 @@ func store() *image.Store {
 	return &image.Store{Root: filepath.Join(home(), "images"), IDShift: idShift}
 }
 
-func backends() map[string]sandbox.Backend {
+// backends is a variable so that the tests of the commands can put a stand-in,
+// which needs no root, in the place of the real ones.
+var backends = func() map[string]sandbox.Backend {
 	return map[string]sandbox.Backend{
 		"native": native.New(native.Options{IDShift: idShift}),
 		"gvisor": gvisor.New(gvisor.Options{IDShift: idShift}),

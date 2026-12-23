@@ -135,6 +135,24 @@ func TestEchoAndReceipt(t *testing.T) {
 	})
 }
 
+func TestExitStatus(t *testing.T) {
+	e, pub := newTestEngine(t)
+	forEachBackend(t, e, func(t *testing.T, backend string) {
+		s := start(t, e, backend, policy.Default())
+		o := runOK(t, s, "sh", "-c", "exit 7")
+		if o.Result.ExitCode != 7 {
+			t.Fatalf("exit %d, want 7; stderr %q", o.Result.ExitCode, o.Result.Stderr)
+		}
+		rec, err := receipt.Verify(o.Envelope, pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.ExitCode != 7 {
+			t.Errorf("the receipt says exit %d, want 7", rec.ExitCode)
+		}
+	})
+}
+
 func TestReadOnlyRoot(t *testing.T) {
 	e, _ := newTestEngine(t)
 	forEachBackend(t, e, func(t *testing.T, backend string) {
