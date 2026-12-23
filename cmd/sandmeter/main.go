@@ -98,7 +98,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return 1
 }
 
-// exitError carries the sandboxed command's exit code out of "run".
+// exitError ends a command with a status and no message: the sandboxed
+// command's own out of "run", or a result the command has already printed.
 type exitError struct{ code int }
 
 func (e exitError) Error() string { return fmt.Sprintf("exit status %d", e.code) }

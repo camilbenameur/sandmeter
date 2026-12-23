@@ -19,7 +19,8 @@ sandmeter has not been audited by a third party.
 
 ### Changed
 
-- Nothing yet.
+- `sandmeter escape` exits 5 when a case escaped the sandbox or a run ended
+  in error. It used to exit 0.
 
 ### Removed
 

@@ -10,6 +10,9 @@ import (
 	"runtime/debug"
 	"strings"
 	"testing"
+
+	"github.com/camilbenameur/sandmeter/internal/escape"
+	"github.com/camilbenameur/sandmeter/internal/exit"
 )
 
 func runCLI(args ...string) (int, string, string) {
@@ -90,6 +93,30 @@ func TestUsageErrors(t *testing.T) {
 	for _, args := range [][]string{{}, {"nope"}, {"caps", "-backend", "nope"}, {"check", "a", "b"}, {"run"}, {"pull"}, {"verify"}} {
 		if code, _, _ := runCLI(args...); code != 2 {
 			t.Errorf("%v: exit %d, want 2", args, code)
+		}
+	}
+}
+
+// TestEscapeResult: the table of "escape" is not enough for a script, so the
+// status says when the run is not clean.
+func TestEscapeResult(t *testing.T) {
+	row := func(run string, o escape.Outcome) []escape.Verdict {
+		return []escape.Verdict{{Run: escape.RunSandbox, Outcome: escape.OutcomeBlocked}, {Run: run, Outcome: o}}
+	}
+	for name, c := range map[string]struct {
+		verdicts []escape.Verdict
+		want     error
+	}{
+		"contained":        {row(escape.RunSandbox, escape.OutcomeContained), nil},
+		"escaped":          {row(escape.RunSandbox, escape.OutcomeEscaped), exitError{exit.EscapeDeviation}},
+		"error":            {row(escape.RunSandbox, escape.OutcomeError), exitError{exit.EscapeDeviation}},
+		"baseline escaped": {row(escape.RunBaseline, escape.OutcomeEscaped), nil},
+		"baseline errored": {row(escape.RunBaseline, escape.OutcomeError), exitError{exit.EscapeDeviation}},
+		"control escaped":  {row(escape.RunControlPrefix+"off", escape.OutcomeEscaped), nil},
+		"not tested":       {row(escape.RunSandbox, escape.OutcomeNotTested), nil},
+	} {
+		if got := escapeResult(c.verdicts); got != c.want {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
 		}
 	}
 }

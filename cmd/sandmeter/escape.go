@@ -13,6 +13,7 @@ import (
 
 	"github.com/camilbenameur/sandmeter/internal/escape"
 	"github.com/camilbenameur/sandmeter/internal/escape/harness"
+	"github.com/camilbenameur/sandmeter/internal/exit"
 )
 
 func cmdEscape(ctx context.Context, args []string, stdout io.Writer) error {
@@ -53,5 +54,17 @@ func cmdEscape(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 	}
 	fmt.Fprint(stdout, escape.Markdown(verdicts))
+	return escapeResult(verdicts)
+}
+
+// escapeResult fails the command when its table must not be taken for a
+// clean run: the sandbox let a case out, or a run ended in error. Controls
+// and baselines are meant to escape, so only their errors count.
+func escapeResult(verdicts []escape.Verdict) error {
+	for _, v := range verdicts {
+		if v.Outcome == escape.OutcomeError || (v.Run == escape.RunSandbox && v.Outcome == escape.OutcomeEscaped) {
+			return exitError{exit.EscapeDeviation}
+		}
+	}
 	return nil
 }
