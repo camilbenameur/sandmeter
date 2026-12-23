@@ -5,10 +5,12 @@ import (
 	"crypto/ed25519"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/camilbenameur/sandmeter/internal/prototype/policy"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
+	"github.com/camilbenameur/sandmeter/receipt"
 )
 
 // fakeSandbox is a sandbox whose writable layer is a directory of the test
@@ -52,5 +54,17 @@ func TestRunCancelledCommandKeepsItsDiff(t *testing.T) {
 	}
 	if d := out.Receipt.Diff; d.Truncated || len(d.Entries) != 1 {
 		t.Errorf("truncated %v with %d entries, want the one file", d.Truncated, len(d.Entries))
+	}
+}
+
+// Run writes no receipt that Verify would refuse for its size.
+func TestRunRefusesAnOversizedReceipt(t *testing.T) {
+	s := fakeSession(t, &fakeSandbox{upper: t.TempDir()})
+	out, err := s.Run(t.Context(), []string{"echo", strings.Repeat("a", receipt.MaxEnvelopeBytes*3/4)})
+	if err == nil {
+		t.Fatalf("an envelope of %d bytes was accepted", len(out.Envelope))
+	}
+	if files, err := os.ReadDir(s.e.ReceiptDir); err != nil || len(files) != 0 {
+		t.Errorf("%d receipts written, error %v", len(files), err)
 	}
 }

@@ -34,6 +34,11 @@ var (
 	maxTotalBytes int64 = 8 << 30
 )
 
+// maxEntryBytes bounds the entries of a diff once encoded as JSON. A receipt
+// holds them in base64, so this keeps its envelope under
+// receipt.MaxEnvelopeBytes. A variable so tests can lower it.
+var maxEntryBytes int64 = 32 << 20
+
 var errLimit = errors.New("walk limit reached")
 
 type differ struct {
@@ -44,6 +49,7 @@ type differ struct {
 	out    []receipt.Entry
 
 	hashed    int64 // bytes read so far, against maxTotalBytes
+	encoded   int64 // size of the entries in out, against maxEntryBytes
 	truncated bool  // set when a bound left something out
 }
 
@@ -81,9 +87,10 @@ type differ struct {
 //
 // Walking also stops when ctx is done, and sets Truncated.
 //
-// Entries are sorted by Path (then Op). Walking stops after limit entries and
-// sets Truncated; the kept set is the first entries in name order, so it is
-// deterministic. A limit <= 0 means no limit.
+// Entries are sorted by Path (then Op). Walking stops after limit entries, or
+// before the encoded entries pass 32 MiB, and sets Truncated; the kept set is
+// the first entries in name order, so it is deterministic. A limit <= 0 means
+// no limit on their number.
 func DiffUpper(ctx context.Context, upper string, lowers []string, limit int) (receipt.Diff, error) {
 	u, err := os.OpenRoot(upper)
 	if err != nil {
@@ -153,6 +160,15 @@ func (d *differ) emit(e receipt.Entry) error {
 	if !utf8.ValidString(e.Target) {
 		e.Target, e.TargetEscaped = strconv.Quote(e.Target), true
 	}
+	b, err := json.Marshal(receipt.EntryV1(e))
+	if err != nil {
+		return fmt.Errorf("encode diff entry: %w", err)
+	}
+	size := int64(len(b)) + 1 // the comma between two entries
+	if d.encoded+size > maxEntryBytes {
+		return errLimit
+	}
+	d.encoded += size
 	d.out = append(d.out, e)
 	return nil
 }

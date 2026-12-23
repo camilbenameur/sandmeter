@@ -2,6 +2,8 @@ package differ
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"golang.org/x/sys/unix"
 	"os"
 	"path/filepath"
@@ -327,5 +329,24 @@ func TestDiffUpperCancelled(t *testing.T) {
 	}
 	if !d.Truncated || len(d.Entries) != 0 {
 		t.Errorf("truncated %v with %d entries, want true with none", d.Truncated, len(d.Entries))
+	}
+}
+
+// The number of entries does not bound a receipt: their names do the rest.
+func TestDiffUpperByteBudget(t *testing.T) {
+	upper := t.TempDir()
+	for i := range 50 {
+		write(t, upper, fmt.Sprintf("%02d%s", i, strings.Repeat("n", 200)), "x")
+	}
+	defer func(v int64) { maxEntryBytes = v }(maxEntryBytes)
+	maxEntryBytes = 2000
+	d, err := DiffUpper(t.Context(), upper, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(d.Entries)
+	must(t, err)
+	if !d.Truncated || len(d.Entries) == 0 || int64(len(encoded)) > maxEntryBytes {
+		t.Errorf("truncated %v, %d entries, %d bytes encoded, want truncated within %d bytes", d.Truncated, len(d.Entries), len(encoded), maxEntryBytes)
 	}
 }
