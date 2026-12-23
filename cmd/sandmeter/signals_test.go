@@ -36,7 +36,13 @@ func runSignalHelper(t *testing.T, helper string) {
 // A broken pipe and a hangup must leave the process alive to stop its
 // sandbox, and a command run under nohup must stay immune to the hangup.
 func TestSignalsLetTheSandboxBeStopped(t *testing.T) {
-	for _, helper := range []string{"broken-pipe", "hangup", "nohup", "child"} {
+	helpers := []string{"broken-pipe", "nohup", "child"}
+	// Tests run under nohup pass the ignored hangup on to the helpers, where
+	// it rightly cancels nothing.
+	if !signal.Ignored(syscall.SIGHUP) {
+		helpers = append(helpers, "hangup")
+	}
+	for _, helper := range helpers {
 		runSignalHelper(t, helper)
 	}
 }

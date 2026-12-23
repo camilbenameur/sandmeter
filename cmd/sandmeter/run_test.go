@@ -28,7 +28,7 @@ func TestRunThenStopReportsAFailedStop(t *testing.T) {
 		s := &stubRun{runErr: runErr, stopErr: errors.New("device busy")}
 		var stderr strings.Builder
 		_, err := runThenStop(context.Background(), s, []string{"true"}, &stderr)
-		if err != runErr || s.stops != 1 {
+		if !errors.Is(err, runErr) || s.stops != 1 {
 			t.Errorf("err %v (want %v), %d stops", err, runErr, s.stops)
 		}
 		if !strings.Contains(stderr.String(), "stop sandbox: device busy") {
