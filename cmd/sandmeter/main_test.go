@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -132,7 +133,7 @@ func TestRunStatus(t *testing.T) {
 		{137, "cancelled", exitError{137}},
 		{137, "wall-timeout", exitError{exit.Timeout}},
 	} {
-		if got := runStatus(c.code, c.killed, nil, io.Discard); got != c.want {
+		if got := runStatus(c.code, c.killed, nil, io.Discard); !errors.Is(got, c.want) {
 			t.Errorf("runStatus(%d, %q) = %v, want %v", c.code, c.killed, got, c.want)
 		}
 	}
@@ -156,7 +157,7 @@ func TestEscapeResult(t *testing.T) {
 		"control escaped":  {row(escape.RunControlPrefix+"off", escape.OutcomeEscaped), nil},
 		"not tested":       {row(escape.RunSandbox, escape.OutcomeNotTested), nil},
 	} {
-		if got := escapeResult(c.verdicts); got != c.want {
+		if got := escapeResult(c.verdicts); !errors.Is(got, c.want) {
 			t.Errorf("%s: %v, want %v", name, got, c.want)
 		}
 	}
