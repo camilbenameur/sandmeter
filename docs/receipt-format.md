@@ -839,7 +839,7 @@ Its diff has one `truncated` flag for every way of being incomplete. Read a v1 r
 | Member | Type | Meaning |
 |---|---|---|
 | `sha256` | string | SHA-256 of the JSON encoding of `entries`, an empty list being `[]`. |
-| `truncated` | boolean | True when the entry limit or a hashing budget was reached: the list is incomplete or holds entries without a content hash. |
+| `truncated` | boolean | True when a budget (entries, path bytes, depth or hashing) was reached or the walk was cancelled: the list is incomplete or holds entries without a content hash. |
 | `entries` | list of objects | The changed paths. |
 
 <!-- members: EntryV1 -->
@@ -854,7 +854,7 @@ Its diff has one `truncated` flag for every way of being incomplete. Read a v1 r
 | `target` | string | A symlink target, verbatim. |
 | `path_escaped` | boolean | True when `path` holds the quoted form of a name that was not valid UTF-8. Absent when false. |
 | `target_escaped` | boolean | The same for `target`. Absent when false. |
-| `skipped` | string | `unreadable` or `too_large` when the entry was recorded without content. Absent otherwise. |
+| `skipped` | string | `unreadable`, `too_large` or `too_deep` (a directory that was not entered) when the entry was recorded without content. Absent otherwise. |
 
 <!-- members: ConnectionV1 -->
 | Member | Type | Meaning |

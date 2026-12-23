@@ -16,12 +16,16 @@ import (
 // Stop removes as the backends do.
 type fakeSandbox struct {
 	upper   string
+	exec    func() // called while the command runs
 	layers  func() // called when the engine asks for the layers, before the diff
 	stopped chan struct{}
 }
 
 func (f *fakeSandbox) ID() string { return "fake" }
 func (f *fakeSandbox) Exec(context.Context, []string) (sandbox.Result, error) {
+	if f.exec != nil {
+		f.exec()
+	}
 	return sandbox.Result{}, nil
 }
 func (f *fakeSandbox) Snapshot(context.Context) (sandbox.SnapshotID, error) { return "", nil }
@@ -76,5 +80,31 @@ func TestStopWaitsForTheReceiptOfARun(t *testing.T) {
 	}
 	if err := <-stopErr; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestCancelAndTheDiff: a cancel that arrives once the diff has started cuts
+// it, and one that ended the command does not.
+func TestCancelAndTheDiff(t *testing.T) {
+	for _, duringDiff := range []bool{true, false} {
+		sb := &fakeSandbox{upper: t.TempDir(), stopped: make(chan struct{})}
+		if err := os.WriteFile(filepath.Join(sb.upper, "change"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if duringDiff {
+			sb.layers = cancel
+		} else {
+			sb.exec = cancel
+		}
+		out, err := fakeSession(t, sb).Run(ctx, []string{"true"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := out.Receipt.Diff
+		if d.Truncated != duringDiff || (len(d.Entries) == 1) == duringDiff {
+			t.Errorf("cancel during the diff %v: truncated %v, %d entries", duringDiff, d.Truncated, len(d.Entries))
+		}
 	}
 }

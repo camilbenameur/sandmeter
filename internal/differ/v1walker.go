@@ -1,6 +1,7 @@
 package differ
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -33,16 +34,27 @@ var (
 	maxTotalBytes int64 = 8 << 30
 )
 
-var errLimit = errors.New("entry limit reached")
+// Walking budgets beside the entry limit. The walk resolves every path from
+// the root and every entry keeps its full path, so an unbounded depth costs
+// time and memory that grow with its square. Variables so tests can lower them.
+var (
+	maxDepth     = 128      // the deepest directory level entered
+	maxPathBytes = 16 << 20 // the paths of all entries together
+)
+
+// errLimit ends the walk early: a budget was reached, or the context ended.
+var errLimit = errors.New("walk limit reached")
 
 type differ struct {
+	ctx    context.Context
 	upper  *os.Root
 	lowers []*os.Root
 	limit  int
 	out    []receipt.Entry
 
 	hashed    int64 // bytes read so far, against maxTotalBytes
-	truncated bool  // set when a hashing budget was exceeded
+	truncated bool  // set when a hashing or depth budget was exceeded
+	pathBytes int   // bytes of the paths listed so far, against maxPathBytes
 }
 
 // DiffUpper lists what an overlayfs upper directory changes over its lowers.
@@ -73,17 +85,26 @@ type differ struct {
 //     error. Names or targets that are not valid UTF-8 are stored quoted, with
 //     PathEscaped/TargetEscaped set.
 //
-// Entries are sorted by Path (then Op). Walking stops after limit entries and
-// sets Truncated; the kept set is the first entries in name order, so it is
-// deterministic. A limit <= 0 means no limit.
+// Entries are sorted by Path (then Op). Walking stops after limit entries, or
+// when their paths reach maxPathBytes together, and sets Truncated; the kept
+// set is the first entries in name order, so it is deterministic. A limit <= 0
+// means no limit on the number. A directory deeper than maxDepth is listed as
+// "too_deep", not entered, and sets Truncated too.
 func DiffUpper(upper string, lowers []string, limit int) (receipt.Diff, error) {
+	return DiffUpperContext(context.Background(), upper, lowers, limit)
+}
+
+// DiffUpperContext is DiffUpper with a walk that stops when ctx ends. The
+// diff it then returns holds what was listed so far and is marked Truncated;
+// that is not an error.
+func DiffUpperContext(ctx context.Context, upper string, lowers []string, limit int) (receipt.Diff, error) {
 	u, err := os.OpenRoot(upper)
 	if err != nil {
 		return receipt.Diff{}, fmt.Errorf("open upper %q: %w", upper, err)
 	}
 	defer u.Close()
 
-	d := &differ{upper: u, limit: limit}
+	d := &differ{ctx: ctx, upper: u, limit: limit}
 	for _, l := range lowers {
 		r, err := os.OpenRoot(l)
 		if err != nil {
@@ -139,6 +160,10 @@ func (d *differ) emit(e receipt.Entry) error {
 	if d.limit > 0 && len(d.out) >= d.limit {
 		return errLimit
 	}
+	if d.pathBytes+len(e.Path) > maxPathBytes {
+		return errLimit
+	}
+	d.pathBytes += len(e.Path)
 	if !utf8.ValidString(e.Path) {
 		e.Path, e.PathEscaped = strconv.Quote(e.Path), true
 	}
@@ -192,6 +217,9 @@ func (d *differ) readDir(dir string) ([]string, error) {
 }
 
 func (d *differ) visit(p string) error {
+	if d.ctx.Err() != nil {
+		return errLimit
+	}
 	info, err := d.upper.Lstat(p)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -229,6 +257,9 @@ func (d *differ) visit(p string) error {
 		e.Target = t
 	case "file":
 		e.Size, e.SHA256, e.Skipped = d.hashFile(p)
+		if d.ctx.Err() != nil {
+			return errLimit // stopped in the middle of the file
+		}
 	}
 	return d.emit(e)
 }
@@ -242,6 +273,11 @@ func (d *differ) visitWhiteout(p string, mode uint32) error {
 }
 
 func (d *differ) visitDir(p string, e receipt.Entry, lowerInfo fs.FileInfo) error {
+	if strings.Count(p, "/")+1 > maxDepth {
+		// Listed even when a lower holds it: what is inside was not seen.
+		e.Skipped, d.truncated = receipt.SkipTooDeep, true
+		return d.emit(e)
+	}
 	names, rerr := d.readDir(p)
 	if rerr != nil {
 		// Always list a directory we could not enter, even one that exists
@@ -344,7 +380,7 @@ func (d *differ) hashFile(p string) (int64, string, string) {
 	}
 	h := sha256.New()
 	// One extra byte detects a file that grew past the budget while reading.
-	n, err := io.Copy(h, io.LimitReader(f, room+1))
+	n, err := io.Copy(h, io.LimitReader(ctxReader{d.ctx, f}, room+1))
 	d.hashed += n
 	if err != nil {
 		return 0, "", "unreadable"
@@ -354,6 +390,19 @@ func (d *differ) hashFile(p string) (int64, string, string) {
 		return fi.Size(), "", "too_large"
 	}
 	return n, hex.EncodeToString(h.Sum(nil)), ""
+}
+
+// ctxReader stops a long read once the context ends.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 func typeOf(m fs.FileMode) string {
