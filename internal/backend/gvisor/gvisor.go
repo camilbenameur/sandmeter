@@ -331,15 +331,21 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 	})
 
 	kill := func() {
-		exec.Command(s.b.path, append(global, "kill", "--all", name, "KILL")...).Run()
-		// The group is killed too: it holds what runsc has put in it even when
-		// runsc does not know the container.
+		// Bounded: the caller waits for this call before it looks at the
+		// command again.
+		kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		exec.CommandContext(kctx, s.b.path, append(global, "kill", "--all", name, "KILL")...).Run()
+	}
+	// The group holds what runsc has put in it even when runsc does not know
+	// the container.
+	killGroup := func() {
 		kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = cg.Kill(kctx)
 	}
 	start := time.Now()
-	timedOut, waitErr, err := runKillable(ctx, cmd, s.spec.Limits.Wall, kill)
+	timedOut, waitErr, err := runKillable(ctx, cmd, s.spec.Limits.Wall, kill, killGroup)
 	if err != nil {
 		return res, fmt.Errorf("gvisor: %w", err)
 	}
@@ -382,12 +388,19 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 // not ended yet.
 const killInterval = 100 * time.Millisecond
 
+// killGrace is how long "runsc kill" is given to end the command before the
+// control group is killed as well. Killing the group at once can take the
+// Sentry down before runsc has read the command's exit status from it, so it
+// is the fallback. A variable so tests can change it.
+var killGrace = 2 * time.Second
+
 // runKillable starts cmd and waits for it, unless ctx has ended already. Once
 // the wall limit passes (zero is no limit) or ctx ends, it calls kill again
 // and again until cmd has ended: a single "runsc kill" that comes before the
-// container exists does nothing. It reports whether the wall limit passed,
+// container exists does nothing. If cmd is still there killGrace after the
+// first call, it calls force too. It reports whether the wall limit passed,
 // what cmd.Wait returned, and why cmd could not be started.
-func runKillable(ctx context.Context, cmd *exec.Cmd, wall time.Duration, kill func()) (timedOut bool, waitErr, err error) {
+func runKillable(ctx context.Context, cmd *exec.Cmd, wall time.Duration, kill, force func()) (timedOut bool, waitErr, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, nil, err
 	}
@@ -403,6 +416,7 @@ func runKillable(ctx context.Context, cmd *exec.Cmd, wall time.Duration, kill fu
 		limit = timer.C
 	}
 	done := ctx.Done()
+	var forceAt time.Time
 	for {
 		select {
 		case waitErr = <-exited:
@@ -414,6 +428,12 @@ func runKillable(ctx context.Context, cmd *exec.Cmd, wall time.Duration, kill fu
 		case <-again:
 		}
 		kill()
+		switch {
+		case forceAt.IsZero():
+			forceAt = time.Now().Add(killGrace)
+		case !time.Now().Before(forceAt):
+			force()
+		}
 		again = time.After(killInterval)
 	}
 }
