@@ -96,6 +96,11 @@ func Parse(data []byte) (Policy, error) {
 	if err != nil {
 		return Policy{}, fmt.Errorf("policy: %w", err)
 	}
+	// A file of the second schema would otherwise be refused for a list of
+	// keys that does not say why.
+	if md.IsDefined("version") {
+		return Policy{}, errors.New("policy: this command does not read a file with a \"version\" key: it reads schema version 1, which is written without one")
+	}
 	if und := md.Undecoded(); len(und) > 0 {
 		keys := make([]string, len(und))
 		for i, k := range und {

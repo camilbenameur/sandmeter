@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
@@ -51,5 +52,16 @@ func TestAllowlistExample(t *testing.T) {
 	}
 	if spec.Network != sandbox.NetworkAllowlist {
 		t.Fatalf("network mode %q, want %q", spec.Network, sandbox.NetworkAllowlist)
+	}
+}
+
+// TestSecondSchemaIsRefusedByName: the other example policies have a version
+// key, and the refusal has to say that this is what is not read.
+func TestSecondSchemaIsRefusedByName(t *testing.T) {
+	for _, name := range []string{"default.toml", "ci.toml", "proxy.toml"} {
+		_, err := Load("../../../examples/" + name)
+		if err == nil || !strings.Contains(err.Error(), `a file with a "version" key`) {
+			t.Errorf("%s: got %v, want a refusal that names the version key", name, err)
+		}
 	}
 }
