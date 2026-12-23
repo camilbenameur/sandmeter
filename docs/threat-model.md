@@ -163,6 +163,12 @@ blocked on which backend.
   confine `AF_VSOCK`, which reaches the hypervisor of a virtual machine, nor
   `AF_ALG`. On the native backend it is the syscall filter that refuses them:
   with `syscalls.filter = "off"`, `network.mode = "none"` does not.
+- **The core handler of the host.** The native backend sets the core file
+  limit to 0, which the kernel does not apply when `kernel.core_pattern`
+  pipes to a program (core(5)). A command that makes itself crash then starts
+  that program, `apport` or `systemd-coredump` for example, outside the
+  sandbox, as root, on a process the sandbox controlled. On a host that runs
+  untrusted commands, set `kernel.core_pattern` to a file name.
 - **Side channels**: timing, cache, Spectre-class, `/proc` counters that are not
   masked, CPU frequency, power.
 - **Resource exhaustion outside the cgroup controllers**: disk space in the
