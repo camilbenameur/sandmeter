@@ -127,6 +127,9 @@ func (b *Backend) Capabilities() sandbox.Capabilities {
 	if os.Geteuid() != 0 {
 		c.Notes = append(c.Notes, "not running as root: the gvisor backend cannot start")
 	}
+	if n := cgroup.SwapCaveat("/sys/fs/cgroup"); n != "" {
+		c.Notes = append(c.Notes, n)
+	}
 	return c
 }
 

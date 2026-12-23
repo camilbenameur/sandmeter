@@ -102,8 +102,7 @@ party.
   are kept as test fixtures, and `replay` checks the policy hash on the
   bytes that were signed.
 - **A host without the cpu, memory or pids controller cannot run a
-  backend.** The report names the controller to enable. Before, such a host
-  ran sessions without that limit.
+  backend.** The report names the controller to enable.
 - **The Go toolchain is pinned** (1.27.5), so that local builds, CI and
   releases use the same compiler.
 

@@ -8,6 +8,10 @@
 #   docker.io/library/node:22-alpine       for npm
 #   docker.io/library/golang:1.27-alpine   for go
 #
+# Schema version 2, for the sandmeter service, which is not built yet:
+# 0.1.0-alpha.1 refuses this file ("unknown keys"). For the commands of this
+# release, see allowlist.toml in this directory.
+#
 # Needs from the operator (operator-config.toml in this directory grants all
 # of it):
 #   - ceiling.network: mode = "proxy" and these destinations in allow;

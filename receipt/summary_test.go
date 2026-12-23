@@ -66,6 +66,24 @@ func TestSummaryV1(t *testing.T) {
 	}
 }
 
+// TestSummaryV1NetworkNone: a session without a network has nothing that
+// records connections, so its summary gives no count, which would read as
+// "the command contacted no host".
+func TestSummaryV1NetworkNone(t *testing.T) {
+	r := sample()
+	r.Policy = []byte(`{"network":{"mode":"none"}}`)
+	r.Connections = nil
+	want := "network:  mode none; nothing recorded connections, so the empty list is not evidence\n"
+	if s := Summary(r); !strings.Contains(s, want) {
+		t.Errorf("the summary lacks %q:\n%s", want, s)
+	}
+	// With a network that records, an empty list is a count.
+	r.Policy = []byte(`{"network":{"mode":"allowlist","allow":["a.example.org:443"]}}`)
+	if s := Summary(r); !strings.Contains(s, "network:  0 allowed, 0 denied\n") {
+		t.Errorf("an empty list of a recorded network is not counted:\n%s", s)
+	}
+}
+
 // TestSummaryTellsCommandsApart: one argument that holds spaces and several
 // arguments do not print the same line. Before, both printed
 // "sh -c rm -rf /workspace".

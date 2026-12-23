@@ -238,7 +238,13 @@ func renderV1(r ReceiptV1, keyID string, origin KeyOrigin) string {
 			denied++
 		}
 	}
-	p.line("network", "%d allowed, %d denied", allowed, denied)
+	// Without a network there is nothing that records connections: a count of
+	// zero would read as a measurement.
+	if pol, err := DecodePolicyV1(r.Policy); err == nil && pol.Network.Mode == "none" && len(r.Connections) == 0 {
+		p.line("network", "mode none; nothing recorded connections, so the empty list is not evidence")
+	} else {
+		p.line("network", "%d allowed, %d denied", allowed, denied)
+	}
 	listed := 0
 	for _, c := range r.Connections {
 		if c.Allowed {

@@ -292,9 +292,19 @@ func cmdCheck(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if _, err := p.Validate(b.Capabilities()); err != nil {
+	caps := b.Capabilities()
+	if _, err := p.Validate(caps); err != nil {
 		return fmt.Errorf("policy refused by backend %q:\n%w", *name, err)
 	}
-	fmt.Fprintf(stdout, "ok: backend %q can enforce this policy (sha256 %s)\n", *name, p.Hash())
+	// The policy was compared with what the backend declares, which is not
+	// read from the host: what the host lacks is in the notes.
+	if len(caps.Notes) == 0 {
+		fmt.Fprintf(stdout, "ok: backend %q can enforce this policy (sha256 %s)\n", *name, p.Hash())
+		return nil
+	}
+	fmt.Fprintf(stdout, "ok: backend %q accepts this policy (sha256 %s); notes on this host:\n", *name, p.Hash())
+	for _, n := range caps.Notes {
+		fmt.Fprintf(stdout, "  %s\n", n)
+	}
 	return nil
 }

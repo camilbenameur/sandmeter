@@ -1,6 +1,9 @@
 # Outbound TCP to the listed destinations only. Names are resolved once on
 # the host when the sandbox starts and written to the sandbox's /etc/hosts;
 # there is no DNS inside the sandbox.
+#
+# Schema version 1: what "sandmeter run", "check" and "mcp" of 0.1.0-alpha.1
+# read. The other files of this directory are version 2.
 
 [network]
 mode = "allowlist"

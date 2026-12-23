@@ -38,7 +38,7 @@ Because the server runs as root and executes commands chosen by an agent, run
 it on a VM you can delete, not on a workstation that holds your credentials or
 a browser session. If the sandbox has a flaw, the process that hosts it has
 full privileges on that machine. Use `sandmeter caps` to see what the backend
-can enforce on a given host.
+declares, and its notes on what a given host lacks.
 
 ## Tools
 
@@ -60,9 +60,10 @@ result says when that happened.
 Defaults: backend `native`, image `docker.io/library/alpine:3.20`, and the
 default policy, which has no network and mounts the root read-only: set
 `[filesystem] read_only_root = false` in `policy_toml` for tasks that install
-or write outside `/tmp` and `/workspace`. `policy_toml` is written like
-`examples/allowlist.toml`, without a `version` key: the server does not read
-`default.toml`, `ci.toml` or `proxy.toml` of that directory.
+or write outside `/tmp` and `/workspace`. `policy_toml` is schema version 1,
+written without a `version` key, as in
+[`examples/allowlist.toml`](../examples/allowlist.toml); the version 2 files of
+`examples/` (`default.toml`, `ci.toml`, `proxy.toml`) are refused.
 
 ### `run` without a session
 

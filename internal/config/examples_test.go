@@ -19,6 +19,10 @@ var examplePolicies = []string{"default.toml", "proxy.toml", "ci.toml"}
 
 const exampleOperatorFile = "operator-config.toml"
 
+// exampleFirstSchema is the policy for the commands of this release, which
+// read the first schema. The tests of cmd/sandmeter hold it to their parser.
+const exampleFirstSchema = "allowlist.toml"
+
 func readExample(t *testing.T, name string) []byte {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(examples, name))
@@ -48,9 +52,7 @@ func TestExamplesAreTheFilesThisTestKnows(t *testing.T) {
 	for _, e := range entries {
 		got = append(got, e.Name())
 	}
-	// allowlist.toml is written in the first schema, for the run command of
-	// the README; the tests of internal/prototype/policy read it.
-	want := append([]string{exampleOperatorFile, "allowlist.toml"}, examplePolicies...)
+	want := append([]string{exampleOperatorFile, exampleFirstSchema}, examplePolicies...)
 	sort.Strings(want)
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("the examples directory holds %q and this test checks %q", got, want)

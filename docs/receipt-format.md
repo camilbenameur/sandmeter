@@ -4,6 +4,10 @@ This page specifies the signed records that sandmeter writes, closely enough to 
 the envelope, the bytes that are signed, the keys, every member of every record, the chain that ties the records
 of a session together, and what a valid signature does and does not prove.
 
+**Status:** 0.1.0-alpha.1 writes and verifies schema v1 only. Schema v2 is specified here and nothing writes it
+yet: `sandmeter verify` rejects a v2 record, the test vectors of this page included. To read a receipt this
+release wrote, see [schema v1](#schema-v1).
+
 Three things ship with it and are checked against each other by the tests of the `receipt` package:
 
 - this page;
