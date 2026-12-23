@@ -189,13 +189,26 @@ func (s *Session) Run(ctx context.Context, argv []string) (Output, error) {
 	if err != nil {
 		return Output{Result: res}, err
 	}
-	rec, err := s.receipt(argv, res, started, finished)
+	// A command the caller cancelled is still recorded with its diff, which
+	// the bounds of the walk keep finite. A cancellation that arrives during
+	// the walk stops it.
+	if ctx.Err() != nil {
+		ctx = context.WithoutCancel(ctx)
+	}
+	rec, err := s.receipt(ctx, argv, res, started, finished)
 	if err != nil {
 		return Output{Result: res}, err
 	}
 	env, err := receipt.Sign(rec, s.e.Key)
 	if err != nil {
 		return Output{Result: res}, err
+	}
+	// A receipt that verify refuses is no receipt. The budget of the diff
+	// keeps its entries at about two thirds of this once in base64. The
+	// command line and the connections are not counted in that budget: this
+	// check covers them.
+	if len(env) > receipt.MaxEnvelopeBytes {
+		return Output{Result: res}, fmt.Errorf("sign receipt: the envelope is %d bytes, more than the %d a receipt may be", len(env), receipt.MaxEnvelopeBytes)
 	}
 	out := Output{Result: res, Receipt: rec, Envelope: env}
 	if s.e.ReceiptDir != "" {
@@ -223,7 +236,7 @@ func writeNewFile(path string, data []byte) error {
 	return errors.Join(err, f.Close())
 }
 
-func (s *Session) receipt(argv []string, res sandbox.Result, started, finished time.Time) (receipt.Receipt, error) {
+func (s *Session) receipt(ctx context.Context, argv []string, res sandbox.Result, started, finished time.Time) (receipt.Receipt, error) {
 	// The policy is signed in its frozen v1 form, and its hash below is
 	// taken over those very bytes. What a v1 receipt says about its policy
 	// then stays readable and checkable whatever policy.Policy becomes.
@@ -234,7 +247,7 @@ func (s *Session) receipt(argv []string, res sandbox.Result, started, finished t
 	var diff receipt.Diff
 	if l, ok := s.sb.(sandbox.Layered); ok {
 		upper, lowers := l.Layers()
-		diff, err = differ.DiffUpper(upper, lowers, DiffLimit)
+		diff, err = differ.DiffUpper(ctx, upper, lowers, DiffLimit)
 		if err != nil {
 			return receipt.Receipt{}, fmt.Errorf("diff: %w", err)
 		}

@@ -39,7 +39,10 @@ It is not affiliated with any model vendor or with the gVisor project.
   outbound flow the firewall saw (allowed or not) and the cgroup counters, and
   signs the result with ed25519 in a DSSE envelope. `sandmeter verify` checks it
   offline; `sandmeter replay` runs the command again on the same image digest
-  and compares exit code, stdout hash and diff hash.
+  and compares exit code, stdout hash and diff hash. The walk reads and hashes
+  every file of the writable layer again after each command, even `true`: that
+  time grows with what the session holds, and the duration in the receipt does
+  not include it.
 - **Snapshots** freeze the writable layer by turning it into a read-only layer
   (a rename, no copy). Restoring rebuilds the layer stack.
 - **Escape suite.** 15 cases (`internal/escape/cases`), each imitating a known technique,

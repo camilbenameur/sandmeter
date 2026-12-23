@@ -738,6 +738,32 @@ func TestLimitsStopAPull(t *testing.T) {
 	}
 }
 
+// The bound on distinct layers is that of what gets mounted: a layer that an
+// image stacks twice counts once, and a refused image costs no layer.
+func TestStackedLayersAreCountedOnce(t *testing.T) {
+	tr := newRegistry(t)
+	a := tarLayer(t, fileE("a", "a", 0o644))
+	ref := tr.push(t, "test/stacked", "v1", makeImage(t, a, tarLayer(t, fileE("b", "b", 0o644)), a))
+
+	s, _ := newTestStore(t)
+	s.Limits.MaxStackedLayers = 1
+	if _, err := s.Pull(context.Background(), ref); err == nil || !strings.Contains(err.Error(), "2 distinct layers") {
+		t.Fatalf("Pull = %v, want the image refused for its 2 distinct layers", err)
+	}
+	if n := tr.totalBlobs(); n != 1 {
+		t.Errorf("%d blobs were downloaded, want the configuration only", n)
+	}
+
+	s.Limits.MaxStackedLayers = 2
+	img, err := s.Pull(context.Background(), ref)
+	if err != nil {
+		t.Fatalf("3 layers, 2 of them distinct: %v", err)
+	}
+	if len(img.Layers) != 2 {
+		t.Errorf("%d layers to mount, want 2", len(img.Layers))
+	}
+}
+
 func TestTheSpaceIsCheckedBeforeAnythingIsDownloaded(t *testing.T) {
 	tr := newRegistry(t)
 	ref := tr.push(t, "test/space", "v1", makeImage(t, tarLayer(t, fileE("a", "a", 0o644))))

@@ -9,8 +9,7 @@ import (
 	"testing"
 )
 
-// A receipt is read whole by verify, and the MCP server returns it in one
-// message: a command that fills a writable directory with links to long
+// A receipt is read whole by verify: a command that fills a writable directory with links to long
 // targets must not decide how large it is. Control characters take six bytes
 // each in JSON.
 func TestDiffUpperBoundsTheBytesOfTheEntries(t *testing.T) {
@@ -21,7 +20,7 @@ func TestDiffUpperBoundsTheBytesOfTheEntries(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	d, err := DiffUpper(upper, nil, 100000)
+	d, err := DiffUpper(t.Context(), upper, nil, 100000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,8 +28,8 @@ func TestDiffUpperBoundsTheBytesOfTheEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(b) > 8<<20 || !d.Truncated {
-		t.Errorf("%d entries, %d bytes of JSON, truncated=%v: want at most 8 MiB, truncated", len(d.Entries), len(b), d.Truncated)
+	if int64(len(b)) > maxEntryBytes || !d.Truncated {
+		t.Errorf("%d entries, %d bytes of JSON, truncated=%v: want at most %d bytes, truncated", len(d.Entries), len(b), d.Truncated, maxEntryBytes)
 	}
 	if len(d.Entries) == 0 || d.Entries[0].Path != "l0000" {
 		t.Errorf("the entries kept are not the first in name order: %d of them", len(d.Entries))

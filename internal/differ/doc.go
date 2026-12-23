@@ -6,9 +6,10 @@
 // on what it finds, or fails because one entry is hard to read.
 //
 // There are two walkers. DiffUpper is the walker of the first receipt
-// schema, kept as it was so that receipts of that schema keep being produced
-// byte for byte until their writer is removed. Diff is the walker of schema
-// v2, and the rest of this comment is about it.
+// schema, kept so that receipts of that schema keep being produced until
+// their writer is removed: the same bytes for a tree within its bounds, and
+// a truncated diff past them. Diff is the walker of schema v2, and the rest
+// of this comment is about it.
 //
 // # How the tree is reached
 //

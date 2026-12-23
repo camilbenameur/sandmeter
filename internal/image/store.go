@@ -77,6 +77,7 @@ package image
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -175,6 +176,10 @@ type Limits struct {
 	// MaxLayers is the number of layers of an image: 127, the most that an
 	// overlay of the kernel is asked for.
 	MaxLayers int
+	// MaxStackedLayers is the number of distinct layers of an image, those
+	// an overlay has to name: a layer that the image stacks twice is mounted
+	// once. Zero means no bound beyond MaxLayers.
+	MaxStackedLayers int
 	// MaxLayerBytes is the file content of one layer: 8 GiB.
 	MaxLayerBytes int64
 	// MaxImageBytes is the file content that one pull writes: 16 GiB.
@@ -397,6 +402,16 @@ func (s *Store) baseDir(root string) string {
 // layerDir is where the layer with the diff id hex is, for this id base.
 func (s *Store) layerDir(root, hex string) string {
 	return filepath.Join(s.baseDir(root), "sha256", hex)
+}
+
+// LayerDirLen is the length of the path of a layer directory of this store:
+// all have the same.
+func (s *Store) LayerDirLen() (int, error) {
+	root, err := filepath.Abs(s.Root)
+	if err != nil {
+		return 0, fmt.Errorf("make the store path absolute: %w", err)
+	}
+	return len(s.layerDir(root, strings.Repeat("0", 2*sha256.Size))), nil
 }
 
 // Load returns a previously pulled image without touching the network. ref

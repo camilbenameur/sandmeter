@@ -126,7 +126,7 @@ func (m *mcpService) Report(ctx context.Context, path string) (string, error) {
 	}
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() > 16<<20 {
+	if err != nil || !st.Mode().IsRegular() || st.Size() > receipt.MaxEnvelopeBytes {
 		return "", errors.New("report: not a receipt file")
 	}
 	data := make([]byte, st.Size())

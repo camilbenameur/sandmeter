@@ -1,6 +1,7 @@
 package differ
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -33,24 +34,23 @@ var (
 	maxTotalBytes int64 = 8 << 30
 )
 
-// maxEntryBytes bounds the JSON form of the entries. Names and link targets
-// are chosen by the sandboxed program and are up to six times longer once
-// encoded: without a bound a few thousand links make a receipt that no
-// verifier reads, and more of them exhaust the host. Under it the envelope,
-// in base64, stays below the 16 MiB of one MCP message.
-const maxEntryBytes = 8 << 20
+// maxEntryBytes bounds the entries of a diff once encoded as JSON. A receipt
+// holds them in base64, so this keeps its envelope under
+// receipt.MaxEnvelopeBytes. A variable so tests can lower it.
+var maxEntryBytes int64 = 32 << 20
 
-var errLimit = errors.New("entry limit reached")
+var errLimit = errors.New("walk limit reached")
 
 type differ struct {
+	ctx    context.Context
 	upper  *os.Root
 	lowers []*os.Root
 	limit  int
 	out    []receipt.Entry
 
 	hashed    int64 // bytes read so far, against maxTotalBytes
-	encoded   int   // bytes of the entries in JSON, against maxEntryBytes
-	truncated bool  // set when a hashing budget was exceeded
+	encoded   int64 // size of the entries in out, against maxEntryBytes
+	truncated bool  // set when a bound left something out
 }
 
 // DiffUpper lists what an overlayfs upper directory changes over its lowers.
@@ -80,19 +80,25 @@ type differ struct {
 //     produce an entry with Skipped set; only failing to open the roots is an
 //     error. Names or targets that are not valid UTF-8 are stored quoted, with
 //     PathEscaped/TargetEscaped set.
+//   - A directory deeper than DefaultBudget().Depth, or whose path is longer
+//     than DefaultBudget().PathBytes, is listed with Skipped set and is not
+//     entered: every level costs its whole path again, in time and in memory.
+//     Truncated is set.
+//
+// Walking also stops when ctx is done, and sets Truncated.
 //
 // Entries are sorted by Path (then Op). Walking stops after limit entries, or
-// when their JSON form would pass maxEntryBytes, and sets Truncated; the kept
-// set is the first entries in name order, so it is deterministic. A limit <= 0
-// means no limit on the number.
-func DiffUpper(upper string, lowers []string, limit int) (receipt.Diff, error) {
+// before the encoded entries pass 32 MiB, and sets Truncated; the kept set is
+// the first entries in name order, so it is deterministic. A limit <= 0 means
+// no limit on their number.
+func DiffUpper(ctx context.Context, upper string, lowers []string, limit int) (receipt.Diff, error) {
 	u, err := os.OpenRoot(upper)
 	if err != nil {
 		return receipt.Diff{}, fmt.Errorf("open upper %q: %w", upper, err)
 	}
 	defer u.Close()
 
-	d := &differ{upper: u, limit: limit}
+	d := &differ{ctx: ctx, upper: u, limit: limit}
 	for _, l := range lowers {
 		r, err := os.OpenRoot(l)
 		if err != nil {
@@ -158,11 +164,11 @@ func (d *differ) emit(e receipt.Entry) error {
 	if err != nil {
 		return fmt.Errorf("encode diff entry: %w", err)
 	}
-	// One byte more for the comma between two entries.
-	if d.encoded+len(b)+1 > maxEntryBytes {
+	size := int64(len(b)) + 1 // the comma between two entries
+	if d.encoded+size > maxEntryBytes {
 		return errLimit
 	}
-	d.encoded += len(b) + 1
+	d.encoded += size
 	d.out = append(d.out, e)
 	return nil
 }
@@ -210,6 +216,9 @@ func (d *differ) readDir(dir string) ([]string, error) {
 }
 
 func (d *differ) visit(p string) error {
+	if d.ctx.Err() != nil {
+		return errLimit
+	}
 	info, err := d.upper.Lstat(p)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -259,7 +268,25 @@ func (d *differ) visitWhiteout(p string, mode uint32) error {
 	return d.emit(receipt.Entry{Path: p, Op: "delete", Type: t, Mode: mode})
 }
 
+// outOfBounds says why the directory at p is not entered, or "".
+func outOfBounds(p string) string {
+	b := DefaultBudget()
+	switch {
+	case len(p) > b.PathBytes:
+		return receipt.SkipPathTooLong
+	case strings.Count(p, "/")+1 > b.Depth:
+		return receipt.SkipTooDeep
+	}
+	return ""
+}
+
 func (d *differ) visitDir(p string, e receipt.Entry, lowerInfo fs.FileInfo) error {
+	if reason := outOfBounds(p); reason != "" {
+		// Listed even when a lower holds it: what is inside was not seen.
+		e.Skipped = reason
+		d.truncated = true
+		return d.emit(e)
+	}
 	names, rerr := d.readDir(p)
 	if rerr != nil {
 		// Always list a directory we could not enter, even one that exists
