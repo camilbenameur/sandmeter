@@ -381,6 +381,22 @@ func TestServiceErrorBecomesToolError(t *testing.T) {
 	}
 }
 
+// TestToolErrorHasNoStructuredContent: a typed zero output next to an error
+// reads as a command that ran and exited with status 0.
+func TestToolErrorHasNoStructuredContent(t *testing.T) {
+	cs := connect(t, &fakeService{runErr: errors.New("session s9 not found"), startErr: errors.New("needs root")})
+	for name, args := range map[string]map[string]any{
+		"session run":   {"session_id": "s9", "argv": []string{"ls"}},
+		"throwaway run": {"argv": []string{"ls"}},
+		"refused argv":  {"argv": []string{}},
+	} {
+		res := call(t, cs, "run", args)
+		if !res.IsError || res.StructuredContent != nil {
+			t.Errorf("%s: isError %v, structured content %v", name, res.IsError, res.StructuredContent)
+		}
+	}
+}
+
 func TestTextIsCapped(t *testing.T) {
 	big := strings.Repeat("é", 40<<10)
 	text40 := strings.Repeat("é", 20<<10) // 40 KiB of header-free body via summary

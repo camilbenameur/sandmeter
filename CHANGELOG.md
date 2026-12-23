@@ -24,6 +24,8 @@ sandmeter has not been audited by a third party.
 - `sandmeter run` exits 125 when sandmeter fails rather than the command (an
   unknown backend, a refused policy, no root), and 124 when the command was
   killed at its time limit. It used to exit 1 and 137.
+- An error result of an MCP tool carries its message only. It used to carry a
+  structured content of zero values too, with `exit_code: 0` for `run`.
 
 ### Removed
 

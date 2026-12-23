@@ -362,12 +362,9 @@ func cutUTF8(s string, n int) string {
 }
 
 // toolError turns err into a tool error result, so the agent sees the message
-// instead of a protocol failure.
+// instead of a protocol failure. The error is returned to the SDK, which then
+// attaches no structured content: a zero output would read as "exit_code 0".
 func toolError[Out any](err error) (*mcp.CallToolResult, Out, error) {
 	var zero Out
-	res := &mcp.CallToolResult{
-		IsError: true,
-		Content: []mcp.Content{&mcp.TextContent{Text: capText(err.Error())}},
-	}
-	return res, zero, nil
+	return nil, zero, errors.New(capText(err.Error()))
 }
