@@ -11,14 +11,17 @@ import (
 	"github.com/camilbenameur/sandmeter/internal/backend/native"
 	"github.com/camilbenameur/sandmeter/internal/engine"
 	"github.com/camilbenameur/sandmeter/internal/image"
+	"github.com/camilbenameur/sandmeter/internal/layout"
 	"github.com/camilbenameur/sandmeter/internal/prototype/policy"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/receipt"
 )
 
 // idShift is the host uid/gid of root inside every sandbox. Image layers
-// are extracted with this ownership.
-const idShift = 100000
+// are extracted with this ownership. It is the base of the operator file, in a
+// range that no account holds: the first account of a host usually has 100000
+// and up as its subordinate ids, and can act as any of them.
+const idShift = layout.DefaultIDBase
 
 func home() string {
 	if h := os.Getenv("SANDMETER_HOME"); h != "" {

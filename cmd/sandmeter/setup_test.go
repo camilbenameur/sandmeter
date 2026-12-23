@@ -4,7 +4,17 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/camilbenameur/sandmeter/internal/layout"
 )
+
+// The first account of a host usually holds 100000-165535 as its subordinate
+// ids and can act as any of them: sandboxes must not live there.
+func TestIDBaseIsTheReservedOne(t *testing.T) {
+	if idShift != layout.DefaultIDBase {
+		t.Errorf("idShift = %d, want %d", idShift, layout.DefaultIDBase)
+	}
+}
 
 func TestReceiptFlagWritesThroughNoLink(t *testing.T) {
 	dir := t.TempDir()

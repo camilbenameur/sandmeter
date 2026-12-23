@@ -33,6 +33,7 @@ import (
 	"github.com/camilbenameur/sandmeter/internal/cgroup"
 	"github.com/camilbenameur/sandmeter/internal/iox"
 	"github.com/camilbenameur/sandmeter/internal/layers"
+	"github.com/camilbenameur/sandmeter/internal/layout"
 	"github.com/camilbenameur/sandmeter/internal/netpolicy"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/internal/vnet"
@@ -46,7 +47,7 @@ type Options struct {
 	CgroupParent string
 	// IDShift is the host uid/gid that root inside the sandbox maps to; 65536
 	// ids starting there are mapped. It must match the ownership of the image
-	// layers. Default 100000.
+	// layers. Default layout.DefaultIDBase.
 	IDShift uint32
 	// OutputLimit caps captured stdout and stderr, each. Default 1 MiB.
 	OutputLimit int
@@ -60,7 +61,7 @@ func (o *Options) defaults() {
 		o.CgroupParent = cgroup.DefaultParent
 	}
 	if o.IDShift == 0 {
-		o.IDShift = 100000
+		o.IDShift = layout.DefaultIDBase
 	}
 	if o.OutputLimit == 0 {
 		o.OutputLimit = 1 << 20
@@ -343,7 +344,7 @@ func (r *run) exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 			// The parent is host root (kuid 0), which the map above leaves out:
 			// without a setuid the child would be "nobody" in its namespace and
 			// lose every capability at execve. Become uid/gid 0 of the namespace
-			// (host 100000) and drop the supplementary groups inherited from the
+			// (the id base on the host) and drop the supplementary groups inherited from the
 			// host, which would otherwise include host gid 0.
 			Credential:                 &syscall.Credential{Uid: 0, Gid: 0, Groups: []uint32{}},
 			GidMappingsEnableSetgroups: true,
