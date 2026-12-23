@@ -199,7 +199,7 @@ func cmdKeygen(ctx context.Context, args []string, stdout io.Writer) error {
 	return nil
 }
 
-func cmdMCP(ctx context.Context, args []string, stdout io.Writer) error {
+func cmdMCP(ctx context.Context, args []string, stdout io.Writer) (err error) {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	dir := fs.String("receipt-dir", "", "receipt directory (default $SANDMETER_HOME/receipts)")
 	if err := parse(fs, args); err != nil {
@@ -209,7 +209,8 @@ func cmdMCP(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = e.StopAll(context.Background()) }()
+	// A sandbox that could not be released is reported, not dropped.
+	defer func() { err = errors.Join(err, e.StopAll(context.Background())) }()
 	return mcpserver.Serve(ctx, &mcpService{e: e}, version)
 }
 

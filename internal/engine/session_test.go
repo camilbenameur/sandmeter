@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -19,6 +20,7 @@ type fakeSandbox struct {
 	exec    func() // called while the command runs
 	layers  func() // called when the engine asks for the layers, before the diff
 	stopped chan struct{}
+	busy    int // how many calls of Stop fail before one succeeds
 }
 
 func (f *fakeSandbox) ID() string { return "fake" }
@@ -31,6 +33,10 @@ func (f *fakeSandbox) Exec(context.Context, []string) (sandbox.Result, error) {
 func (f *fakeSandbox) Snapshot(context.Context) (sandbox.SnapshotID, error) { return "", nil }
 func (f *fakeSandbox) Restore(context.Context, sandbox.SnapshotID) error    { return nil }
 func (f *fakeSandbox) Stop(context.Context) error {
+	if f.busy > 0 {
+		f.busy--
+		return errors.New("device busy")
+	}
 	err := os.RemoveAll(f.upper)
 	close(f.stopped)
 	return err
@@ -106,5 +112,23 @@ func TestCancelAndTheDiff(t *testing.T) {
 		if d.Truncated != duringDiff || (len(d.Entries) == 1) == duringDiff {
 			t.Errorf("cancel during the diff %v: truncated %v, %d entries", duringDiff, d.Truncated, len(d.Entries))
 		}
+	}
+}
+
+func TestAFailedStopCanBeRetried(t *testing.T) {
+	sb := &fakeSandbox{upper: t.TempDir(), stopped: make(chan struct{}), busy: 1}
+	s := fakeSession(t, sb)
+	if err := s.Stop(context.Background()); err == nil {
+		t.Fatal("the failure of the sandbox was not reported")
+	}
+	again, err := s.e.Session(s.ID)
+	if err != nil {
+		t.Fatalf("the session is gone after a failed stop: %v", err)
+	}
+	if err := again.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.e.Session(s.ID); err == nil {
+		t.Error("the session is still known after it was stopped")
 	}
 }

@@ -289,14 +289,18 @@ func (s *Session) Restore(ctx context.Context, id string) error {
 
 // Stop releases the sandbox. It waits for a run in progress, its diff and
 // receipt included: releasing the writable layer while it is being read
-// would sign a diff with part of the changes missing.
+// would sign a diff with part of the changes missing. A session whose sandbox
+// could not be released stays known to the engine, so Stop can be retried.
 func (s *Session) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.sb.Stop(ctx); err != nil {
+		return err
+	}
 	s.e.mu.Lock()
 	delete(s.e.sessions, s.ID)
 	s.e.mu.Unlock()
-	return s.sb.Stop(ctx)
+	return nil
 }
 
 func sha(b []byte) string {
