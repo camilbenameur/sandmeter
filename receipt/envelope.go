@@ -104,6 +104,10 @@ func seal(payload []byte, key ed25519.PrivateKey) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode envelope: %w", err)
 	}
+	// Nothing is signed that open would refuse for its size.
+	if len(out) > MaxEnvelopeBytes {
+		return nil, fmt.Errorf("sign receipt: the envelope would be %d bytes, more than the %d a receipt may be", len(out), MaxEnvelopeBytes)
+	}
 	return out, nil
 }
 

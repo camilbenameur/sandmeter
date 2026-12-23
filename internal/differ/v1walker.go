@@ -33,7 +33,19 @@ var (
 	maxTotalBytes int64 = 8 << 30
 )
 
-var errLimit = errors.New("entry limit reached")
+// Shape budgets. A program chooses the names it creates and how deep it nests
+// them, and the path text of a chain of directories grows with the square of
+// its depth. maxDepth is the deepest level that is entered, the root being
+// level 0: a directory at level maxDepth+1 is listed, not entered. It is the
+// default depth of Walk. maxEntryBytes is what the entries may take together
+// once encoded; it keeps a signed envelope below receipt.MaxEnvelopeBytes.
+// Variables so tests can lower them.
+var (
+	maxDepth      = 128
+	maxEntryBytes = 40 << 20
+)
+
+var errLimit = errors.New("entry budget reached")
 
 type differ struct {
 	upper  *os.Root
@@ -42,7 +54,8 @@ type differ struct {
 	out    []receipt.Entry
 
 	hashed    int64 // bytes read so far, against maxTotalBytes
-	truncated bool  // set when a hashing budget was exceeded
+	encoded   int   // bytes of the entries kept so far, against maxEntryBytes
+	truncated bool  // set when a hashing budget or the depth was exceeded
 }
 
 // DiffUpper lists what an overlayfs upper directory changes over its lowers.
@@ -73,9 +86,11 @@ type differ struct {
 //     error. Names or targets that are not valid UTF-8 are stored quoted, with
 //     PathEscaped/TargetEscaped set.
 //
-// Entries are sorted by Path (then Op). Walking stops after limit entries and
-// sets Truncated; the kept set is the first entries in name order, so it is
-// deterministic. A limit <= 0 means no limit.
+// Entries are sorted by Path (then Op). Walking stops after limit entries, or
+// before the entries take more than maxEntryBytes once encoded, and sets
+// Truncated; the kept set is the first entries in name order, so it is
+// deterministic. A limit <= 0 means no limit on the number of entries.
+// Nothing below maxDepth is entered; a tree that goes deeper sets Truncated.
 func DiffUpper(upper string, lowers []string, limit int) (receipt.Diff, error) {
 	u, err := os.OpenRoot(upper)
 	if err != nil {
@@ -145,6 +160,14 @@ func (d *differ) emit(e receipt.Entry) error {
 	if !utf8.ValidString(e.Target) {
 		e.Target, e.TargetEscaped = strconv.Quote(e.Target), true
 	}
+	b, err := json.Marshal(receipt.EntryV1(e))
+	if err != nil {
+		return fmt.Errorf("encode diff entry: %w", err)
+	}
+	if d.encoded+len(b) > maxEntryBytes {
+		return errLimit
+	}
+	d.encoded += len(b)
 	d.out = append(d.out, e)
 	return nil
 }
@@ -260,6 +283,10 @@ func (d *differ) visitDir(p string, e receipt.Entry, lowerInfo fs.FileInfo) erro
 		if err := d.emit(op); err != nil {
 			return err
 		}
+	}
+	if strings.Count(p, "/")+1 > maxDepth {
+		d.truncated = d.truncated || len(names) > 0
+		return nil
 	}
 	return d.walk(p, names)
 }
