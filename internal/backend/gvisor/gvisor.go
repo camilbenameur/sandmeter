@@ -387,6 +387,8 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		res.Killed = "wall-timeout"
 	case res.Stats.OOMKills > 0:
 		res.Killed = "oom"
+	case ctx.Err() != nil:
+		res.Killed = "cancelled"
 	}
 	if pair != nil {
 		conns, err := netpolicy.Attempts(context.Background(), pair.Table)
