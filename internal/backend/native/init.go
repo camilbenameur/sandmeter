@@ -17,6 +17,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
+	"github.com/camilbenameur/sandmeter/internal/layers"
 	"github.com/camilbenameur/sandmeter/internal/seccomp"
 )
 
@@ -170,8 +171,11 @@ func lookPath(name string, env []string) (string, error) {
 	return "", fmt.Errorf("init: %s: %w", name, exec.ErrNotFound)
 }
 
+// sysMount is unix.Mount, replaced by a test that cannot mount.
+var sysMount = unix.Mount
+
 func mount(src, dst, fstype string, flags uintptr, data string) error {
-	if err := unix.Mount(src, dst, fstype, flags, data); err != nil {
+	if err := sysMount(src, dst, fstype, flags, data); err != nil {
 		return fmt.Errorf("init: mount %s on %s (%s): %w", src, dst, fstype, err)
 	}
 	return nil
@@ -196,7 +200,8 @@ func setupRoot(cfg initConfig) error {
 			}
 		}
 		// Only the top mount becomes read-only; the binds above stay writable.
-		if err := mount(root, root, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NODEV, ""); err != nil {
+		// The flags of the overlay are locked here: the remount repeats them.
+		if err := mount(root, root, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|layers.OverlayFlags, ""); err != nil {
 			return err
 		}
 	}

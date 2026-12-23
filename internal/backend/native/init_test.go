@@ -4,10 +4,41 @@ package native
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/camilbenameur/sandmeter/internal/layers"
 )
+
+// The init runs in a user namespace, where the kernel locks the flags of the
+// overlay it inherits: a remount that leaves one out fails with EPERM, and no
+// sandbox with a read-only root starts.
+func TestRemountOfTheRootKeepsTheFlagsOfTheOverlay(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"proc", "dev"} {
+		if err := os.Mkdir(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var remount uintptr
+	real := sysMount
+	sysMount = func(_, target, _ string, flags uintptr, _ string) error {
+		if target == root && flags&unix.MS_REMOUNT != 0 {
+			remount = flags
+		}
+		return nil
+	}
+	t.Cleanup(func() { sysMount = real })
+
+	if err := setupRoot(initConfig{Root: root, ReadOnlyRoot: true}); err != nil {
+		t.Fatal(err)
+	}
+	if remount&layers.OverlayFlags != layers.OverlayFlags {
+		t.Errorf("the root is remounted with flags %#x: they leave out some of %#x", remount, layers.OverlayFlags)
+	}
+}
 
 // A launcher may hold a directory or a writable file open without
 // close-on-exec: the command must not get it.

@@ -29,6 +29,11 @@ import (
 // layers and the mount option string is limited to one page.
 const MaxSnapshots = 64
 
+// OverlayFlags are the flags of the overlay of a Stack. A process in a user
+// namespace of its own may not drop them when it remounts that overlay: the
+// kernel locks them and answers EPERM.
+const OverlayFlags uintptr = unix.MS_NODEV | unix.MS_NOSUID
+
 // sysMount is unix.Mount, replaced by a test that cannot mount.
 var sysMount = unix.Mount
 
@@ -199,7 +204,7 @@ func (s *Stack) mount() error {
 	}
 	// nosuid: a set-id file that the sandbox wrote gives nothing to a process
 	// of the host that runs it through this mount.
-	if err := sysMount("overlay", s.path("merged"), "overlay", unix.MS_NODEV|unix.MS_NOSUID, opts); err != nil {
+	if err := sysMount("overlay", s.path("merged"), "overlay", OverlayFlags, opts); err != nil {
 		return fmt.Errorf("layers: mount overlay: %w", err)
 	}
 	s.mounted = true
