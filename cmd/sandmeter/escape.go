@@ -25,6 +25,9 @@ func cmdEscape(ctx context.Context, args []string, stdout io.Writer) error {
 	if err := parse(fs, args); err != nil {
 		return err
 	}
+	if err := noArgs(fs); err != nil {
+		return err
+	}
 	if *probe == "" {
 		return usageError{errors.New("escape: -probe is required")}
 	}

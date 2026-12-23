@@ -26,6 +26,8 @@ sandmeter has not been audited by a third party.
   killed at its time limit. It used to exit 1 and 137.
 - An error result of an MCP tool carries its message only. It used to carry a
   structured content of zero values too, with `exit_code: 0` for `run`.
+- `sandmeter caps`, `keygen`, `mcp` and `escape` refuse an argument they do
+  not take, with status 2. It used to be ignored, with every flag after it.
 
 ### Removed
 

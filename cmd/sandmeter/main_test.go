@@ -161,6 +161,30 @@ func TestEscapeResult(t *testing.T) {
 	}
 }
 
+// TestExtraArgumentsAreRefused: an argument that is dropped in silence also
+// drops every flag after it, so "escape ... gvisor -out r.json" would run
+// both backends and write no report.
+func TestExtraArgumentsAreRefused(t *testing.T) {
+	state := t.TempDir()
+	if err := os.Chmod(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SANDMETER_HOME", state)
+	// Should "escape" get as far as the suite, the harness refuses to run.
+	t.Setenv("SANDMETER_THROWAWAY_HOST", "")
+	for _, args := range [][]string{
+		{"caps", "gvisor"},
+		{"keygen", "junk"},
+		{"mcp", "junk"},
+		{"escape", "-probe", "p", "gvisor", "-out", filepath.Join(state, "r.json")},
+	} {
+		code, out, stderr := runCLI(args...)
+		if code != 2 || out != "" || !strings.Contains(stderr, "unexpected argument") {
+			t.Errorf("%v: exit %d, want 2; stdout %q, stderr %q", args, code, out, stderr)
+		}
+	}
+}
+
 // TestLabCommandsAreNotHere checks the split: the benchmark and the agent
 // eval belong to sandmeter-lab, and the usage text says where they went.
 func TestLabCommandsAreNotHere(t *testing.T) {

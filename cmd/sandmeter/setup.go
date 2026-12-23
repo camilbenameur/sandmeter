@@ -85,3 +85,12 @@ func parse(fs *flag.FlagSet, args []string) error {
 	}
 	return nil
 }
+
+// noArgs refuses the arguments of a command that takes none. Flag parsing
+// stops at the first of them, so every flag after it would be dropped too.
+func noArgs(fs *flag.FlagSet) error {
+	if fs.NArg() > 0 {
+		return usageError{fmt.Errorf("%s: unexpected argument %q", fs.Name(), fs.Arg(0))}
+	}
+	return nil
+}

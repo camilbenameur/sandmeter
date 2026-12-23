@@ -192,6 +192,9 @@ func cmdKeygen(ctx context.Context, args []string, stdout io.Writer) error {
 	if err := parse(fs, args); err != nil {
 		return err
 	}
+	if err := noArgs(fs); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(home(), 0o700); err != nil {
 		return err
 	}
@@ -209,6 +212,9 @@ func cmdMCP(ctx context.Context, args []string, stdout io.Writer) error {
 	if err := parse(fs, args); err != nil {
 		return err
 	}
+	if err := noArgs(fs); err != nil {
+		return err
+	}
 	e, err := newEngine(*dir)
 	if err != nil {
 		return err
@@ -221,6 +227,9 @@ func cmdCaps(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("caps", flag.ContinueOnError)
 	name := fs.String("backend", "native", "backend name")
 	if err := parse(fs, args); err != nil {
+		return err
+	}
+	if err := noArgs(fs); err != nil {
 		return err
 	}
 	b, err := pickBackend(*name)
