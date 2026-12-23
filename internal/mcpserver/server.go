@@ -307,14 +307,16 @@ func runText(out RunOutput) string {
 		fmt.Fprintf(&b, ", killed: %s", out.Killed)
 	}
 	b.WriteString("\n")
-	if out.Summary != "" {
-		b.WriteString(out.Summary + "\n")
-	}
 	if out.ReceiptPath != "" {
 		b.WriteString("receipt: " + out.ReceiptPath + "\n")
 	}
 	appendStream(&b, "stdout", out.Stdout, out.StdoutTruncated)
 	appendStream(&b, "stderr", out.Stderr, out.StderrTruncated)
+	// Last, so that the cap of the text cuts it first: it quotes the whole
+	// command line and can be longer than the cap by itself.
+	if out.Summary != "" {
+		b.WriteString("--- summary ---\n" + out.Summary + "\n")
+	}
 	return b.String()
 }
 

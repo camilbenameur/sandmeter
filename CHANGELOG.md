@@ -28,6 +28,9 @@ sandmeter has not been audited by a third party.
   structured content of zero values too, with `exit_code: 0` for `run`.
 - `sandmeter caps`, `keygen`, `mcp` and `escape` refuse an argument they do
   not take, with status 2. It used to be ignored, with every flag after it.
+- The text of an MCP `run` result gives the receipt path, stdout and stderr
+  before the receipt summary, so that a long command line can no longer push
+  them past the 32 KiB cap.
 
 ### Removed
 

@@ -428,6 +428,24 @@ func TestCapTextKeepsRuneBoundary(t *testing.T) {
 	}
 }
 
+// TestLongSummaryKeepsTheResult: a summary quotes the whole command line, so
+// a long one must be what the cap cuts, not the receipt path or the streams.
+func TestLongSummaryKeepsTheResult(t *testing.T) {
+	svc := &fakeService{runRes: RunResult{
+		Stdout:      "OUT-MARKER\n" + strings.Repeat("o", 64<<10),
+		Stderr:      "ERR-MARKER\n" + strings.Repeat("e", 64<<10),
+		Summary:     "command:  " + strings.Repeat("s", 40<<10),
+		ReceiptPath: "/var/lib/sandmeter/receipts/r1.json",
+	}}
+	cs := connect(t, svc)
+	got := text(t, call(t, cs, "run", map[string]any{"session_id": "s1", "argv": []string{"x"}}))
+	for _, want := range []string{"receipt: /var/lib/sandmeter/receipts/r1.json", "OUT-MARKER", "ERR-MARKER", "--- summary ---\ncommand:", "text truncated at 32 KiB"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q is not in the text (%d bytes)", want, len(got))
+		}
+	}
+}
+
 func TestStderrSurvivesLargeStdout(t *testing.T) {
 	svc := &fakeService{runRes: RunResult{
 		Stdout: strings.Repeat("o", 64<<10),
