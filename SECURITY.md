@@ -50,8 +50,8 @@ are made on the `main` branch. Older releases get no fix: upgrade.
 The service is not built yet, and 0.1.0-alpha.1 reads no operator file,
 `/etc/sandmeter/config.toml` included. What this page says about the
 operator's ceiling and budgets, `apply` and the `sandmeter` group applies to
-the service. The commands of this release need root, and their caller chooses
-the backend and the policy.
+the service. In this release, the commands that start a sandbox need root, and
+their caller chooses the backend and the policy.
 
 In a configuration that the documents list as guaranteed, each of these is
 one:
