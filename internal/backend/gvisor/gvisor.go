@@ -23,7 +23,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -248,6 +247,58 @@ func (s *Sandbox) Stop(ctx context.Context) error {
 	return nil
 }
 
+// runsc finds a container by the state file that "run" writes during start-up,
+// so a kill sent before that fails: it is sent again every killRetry, and after
+// killGrace the runsc process itself is killed.
+const (
+	killRetry = 100 * time.Millisecond
+	killGrace = 5 * time.Second
+)
+
+// watch kills a command when its wall limit passes or ctx ends, until done is
+// closed, which says that the command has ended. kill asks runsc; force is the
+// last resort after grace. It returns the reason a receipt gives for the kill,
+// or "" when none took effect.
+func watch(ctx context.Context, wall time.Duration, done <-chan struct{}, kill, force func() error, retry, grace time.Duration) string {
+	var limit <-chan time.Time
+	if wall > 0 {
+		t := time.NewTimer(wall)
+		defer t.Stop()
+		limit = t.C
+	}
+	var reason string
+	select {
+	case <-done:
+		return ""
+	case <-limit:
+		reason = "wall-timeout"
+	case <-ctx.Done():
+		reason = "cancelled"
+	}
+	giveUp := time.After(grace)
+	killed := ""
+	for {
+		select {
+		case <-done:
+			return killed
+		case <-giveUp:
+			if force() == nil {
+				killed = reason
+			}
+			return killed
+		default:
+		}
+		if kill() == nil {
+			killed = reason
+		}
+		select {
+		case <-done:
+			return killed
+		case <-time.After(retry):
+		}
+	}
+}
+
 // Exec runs argv in a new runsc sandbox on top of the filesystem.
 func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, err error) {
 	s.mu.Lock()
@@ -257,6 +308,10 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 	}
 	if len(argv) == 0 {
 		return res, errors.New("gvisor: empty argv")
+	}
+	// A call cancelled while it waited for its turn starts nothing.
+	if err := ctx.Err(); err != nil {
+		return res, fmt.Errorf("gvisor: not started: %w", err)
 	}
 	s.execs++
 	name := fmt.Sprintf("%s-%d", s.id, s.execs)
@@ -338,24 +393,31 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		exec.Command(s.b.path, append(global, "delete", "--force", name)...).Run()
 	})
 
-	var timedOut atomic.Bool
-	kill := func() {
-		exec.Command(s.b.path, append(global, "kill", "--all", name, "KILL")...).Run()
+	kill := func() error {
+		kctx, cancel := context.WithTimeout(context.Background(), killGrace)
+		defer cancel()
+		return exec.CommandContext(kctx, s.b.path, append(global, "kill", "--all", name, "KILL")...).Run()
 	}
+	force := func() error {
+		kctx, cancel := context.WithTimeout(context.Background(), killGrace)
+		defer cancel()
+		_ = cg.Kill(kctx) // the Sentry, once it has joined the group
+		return cmd.Process.Kill()
+	}
+	// A Sentry that outlived runsc would hold the output pipes open.
+	cmd.WaitDelay = killGrace
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		return res, fmt.Errorf("gvisor: start runsc: %w", err)
 	}
-	var timer *time.Timer
-	if s.spec.Limits.Wall > 0 {
-		timer = time.AfterFunc(s.spec.Limits.Wall, func() { timedOut.Store(true); kill() })
-	}
-	stop := context.AfterFunc(ctx, kill)
+	done := make(chan struct{})
+	watched := make(chan string, 1)
+	go func() {
+		watched <- watch(ctx, s.spec.Limits.Wall, done, kill, force, killRetry, killGrace)
+	}()
 	waitErr := cmd.Wait()
-	stop()
-	if timer != nil {
-		timer.Stop()
-	}
+	close(done)
+	killed := <-watched
 	res.Duration = time.Since(start)
 	res.Stdout, res.StdoutTruncated = stdout.Bytes(), stdout.Truncated()
 	res.Stderr, res.StderrTruncated = stderr.Bytes(), stderr.Truncated()
@@ -373,13 +435,9 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 	if st, err := cg.Stats(); err == nil {
 		res.Stats = st
 	}
-	switch {
-	case timedOut.Load():
-		res.Killed = "wall-timeout"
-	case res.Stats.OOMKills > 0:
+	res.Killed = killed
+	if killed != "wall-timeout" && res.Stats.OOMKills > 0 {
 		res.Killed = "oom"
-	case ctx.Err() != nil:
-		res.Killed = "cancelled"
 	}
 	if pair != nil {
 		conns, err := netpolicy.Attempts(context.Background(), pair.Table)

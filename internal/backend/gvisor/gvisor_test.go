@@ -4,6 +4,7 @@ package gvisor
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -34,5 +35,14 @@ func TestAFailedStopCanBeRetried(t *testing.T) {
 	}
 	if err := s.Stop(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestExecDoesNotStartACancelledCommand(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s := &Sandbox{b: &Backend{}, dir: filepath.Join(t.TempDir(), "missing"), stack: &layers.Stack{}}
+	if _, err := s.Exec(ctx, []string{"true"}); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled", err)
 	}
 }
