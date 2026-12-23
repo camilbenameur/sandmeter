@@ -23,7 +23,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -332,43 +331,25 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		exec.Command(s.b.path, append(global, "delete", "--force", name)...).Run()
 	})
 
-	var timedOut atomic.Bool
-	gone := make(chan struct{}) // closed when runsc run has returned
-	var once sync.Once
 	kill := func() {
-		once.Do(func() {
-			stopRun(gone, killInterval, killTries, func() {
-				actx, cancel := context.WithTimeout(context.Background(), killTimeout)
-				defer cancel()
-				_ = exec.CommandContext(actx, s.b.path, append(global, "kill", "--all", name, "KILL")...).Run()
-			}, func() {
-				fctx, cancel := context.WithTimeout(context.Background(), killTimeout)
-				defer cancel()
-				_ = cg.Kill(fctx)
-				_ = cmd.Process.Kill()
-			})
-		})
+		// Bounded: the caller waits for this call before it looks at the
+		// command again.
+		kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		exec.CommandContext(kctx, s.b.path, append(global, "kill", "--all", name, "KILL")...).Run()
 	}
-	// A command whose caller is already gone is not started.
-	if err := ctx.Err(); err != nil {
-		return res, fmt.Errorf("gvisor: %w", err)
+	// The group holds what runsc has put in it even when runsc does not know
+	// the container.
+	killGroup := func() {
+		kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = cg.Kill(kctx)
 	}
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
-		return res, fmt.Errorf("gvisor: start runsc: %w", err)
+	timedOut, waitErr, err := runKillable(ctx, cmd, s.spec.Limits.Wall, kill, killGroup)
+	if err != nil {
+		return res, fmt.Errorf("gvisor: %w", err)
 	}
-	var timer *time.Timer
-	if s.spec.Limits.Wall > 0 {
-		timer = time.AfterFunc(s.spec.Limits.Wall, func() { timedOut.Store(true); kill() })
-	}
-	stop := context.AfterFunc(ctx, kill)
-	waitErr := cmd.Wait()
-	close(gone)
-	stop()
-	if timer != nil {
-		timer.Stop()
-	}
-	once.Do(func() {}) // no kill is left running when the clean-ups start
 	res.Duration = time.Since(start)
 	res.Stdout, res.StdoutTruncated = stdout.Bytes(), stdout.Truncated()
 	res.Stderr, res.StderrTruncated = stderr.Bytes(), stderr.Truncated()
@@ -387,7 +368,7 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		res.Stats = st
 	}
 	switch {
-	case timedOut.Load():
+	case timedOut:
 		res.Killed = "wall-timeout"
 	case res.Stats.OOMKills > 0:
 		res.Killed = "oom"
@@ -404,28 +385,67 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 	return res, nil
 }
 
-// How a run is stopped: `runsc kill` is asked killTries times, killInterval
-// apart, and each attempt is given killTimeout.
-const (
-	killInterval = 100 * time.Millisecond
-	killTries    = 50
-	killTimeout  = 5 * time.Second
-)
+// killInterval is the pause between two attempts to kill a command that has
+// not ended yet.
+const killInterval = 100 * time.Millisecond
 
-// stopRun ends a run that has to stop. `runsc kill` fails as long as runsc has
-// not registered the container, so one call, made early, would be lost and the
-// command would run to its end: ask is repeated until gone is closed, and if
-// the run is still there after the last try, force kills its processes.
-func stopRun(gone <-chan struct{}, every time.Duration, tries int, ask, force func()) {
-	for range tries {
-		ask()
-		select {
-		case <-gone:
-			return
-		case <-time.After(every):
-		}
+// killGrace is how long "runsc kill" is given to end the command before the
+// control group is killed as well. Killing the group at once can take the
+// Sentry down before runsc has read the command's exit status from it, so it
+// is the fallback. A variable so tests can change it.
+var killGrace = 2 * time.Second
+
+// waitDelay is how long the output pipes may stay open once runsc has exited.
+const waitDelay = 5 * time.Second
+
+// runKillable starts cmd and waits for it, unless ctx has ended already. Once
+// the wall limit passes (zero is no limit) or ctx ends, it calls kill again
+// and again until cmd has ended: a single "runsc kill" that comes before the
+// container exists does nothing. If cmd is still there killGrace after the
+// first call, it calls force too, and after killGrace more it also kills cmd,
+// which the control group does not hold. It reports whether the wall limit
+// passed, what cmd.Wait returned, and why cmd could not be started.
+func runKillable(ctx context.Context, cmd *exec.Cmd, wall time.Duration, kill, force func()) (timedOut bool, waitErr, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, nil, err
 	}
-	force()
+	// A Sentry that outlived runsc would hold the output pipes open.
+	cmd.WaitDelay = waitDelay
+	if err := cmd.Start(); err != nil {
+		return false, nil, fmt.Errorf("start runsc: %w", err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	var limit, again <-chan time.Time
+	if wall > 0 {
+		timer := time.NewTimer(wall)
+		defer timer.Stop()
+		limit = timer.C
+	}
+	done := ctx.Done()
+	var forceAt time.Time
+	for {
+		select {
+		case waitErr = <-exited:
+			return timedOut, waitErr, nil
+		case <-limit:
+			timedOut = true
+		case <-done:
+			done = nil
+		case <-again:
+		}
+		kill()
+		switch {
+		case forceAt.IsZero():
+			forceAt = time.Now().Add(killGrace)
+		case !time.Now().Before(forceAt):
+			force()
+			if !time.Now().Before(forceAt.Add(killGrace)) {
+				_ = cmd.Process.Kill()
+			}
+		}
+		again = time.After(killInterval)
+	}
 }
 
 // newNamedNetns creates a network namespace pinned at /var/run/netns/name

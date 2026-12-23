@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/camilbenameur/sandmeter/internal/mcpserver"
+	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/receipt"
 )
 
@@ -26,6 +27,7 @@ func cmdRun(ctx context.Context, args []string, stdout io.Writer) error {
 	quiet := fs.Bool("q", false, "do not print the receipt summary on stderr")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "usage: sandmeter run [flags] -- command [args...]")
+		fmt.Fprintln(fs.Output(), "The first 1 MiB of the command's stdout, and of its stderr, is kept and printed.")
 		fs.PrintDefaults()
 	}
 	if err := parse(fs, args); err != nil {
@@ -52,8 +54,7 @@ func cmdRun(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	stdout.Write(o.Result.Stdout)
-	os.Stderr.Write(o.Result.Stderr)
+	outErr := writeOutput(stdout, os.Stderr, o.Result)
 	if *out != "" {
 		if err := writeReceiptFile(*out, o.Envelope); err != nil {
 			return err
@@ -62,8 +63,28 @@ func cmdRun(ctx context.Context, args []string, stdout io.Writer) error {
 	if !*quiet {
 		fmt.Fprintf(os.Stderr, "--- sandmeter receipt %s\n%s\n", o.ReceiptPath, receipt.Summary(o.Receipt))
 	}
-	if o.Result.ExitCode != 0 {
-		return exitError{o.Result.ExitCode}
+	return runStatus(o.Result.ExitCode, outErr, os.Stderr)
+}
+
+// writeOutput copies what a command printed to the caller's streams. A stream
+// the backend cut is said on stderr, even with -q: the copy is incomplete.
+func writeOutput(stdout, stderr io.Writer, res sandbox.Result) error {
+	_, outErr := stdout.Write(res.Stdout)
+	_, errErr := stderr.Write(res.Stderr)
+	for _, s := range []struct {
+		name string
+		kept int
+		cut  bool
+	}{
+		{"stdout", len(res.Stdout), res.StdoutTruncated},
+		{"stderr", len(res.Stderr), res.StderrTruncated},
+	} {
+		if s.cut {
+			fmt.Fprintf(stderr, "sandmeter: %s was cut: only its first %d bytes were kept\n", s.name, s.kept)
+		}
+	}
+	if err := errors.Join(outErr, errErr); err != nil {
+		return fmt.Errorf("write the command's output: %w", err)
 	}
 	return nil
 }
@@ -78,6 +99,18 @@ func writeReceiptFile(path string, data []byte) error {
 	}
 	_, err = f.Write(data)
 	return errors.Join(err, f.Close())
+}
+
+// runStatus is what run returns: the command's exit status when it failed,
+// otherwise the failure to hand its output over.
+func runStatus(code int, outErr error, stderr io.Writer) error {
+	if code == 0 {
+		return outErr
+	}
+	if outErr != nil {
+		fmt.Fprintln(stderr, "sandmeter:", outErr)
+	}
+	return exitError{code}
 }
 
 func cmdPull(ctx context.Context, args []string, stdout io.Writer) error {

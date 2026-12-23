@@ -12,14 +12,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/camilbenameur/sandmeter/internal/agenteval"
 	"github.com/camilbenameur/sandmeter/internal/bench"
 	"github.com/camilbenameur/sandmeter/internal/exit"
 	"github.com/camilbenameur/sandmeter/internal/hidden"
+	"github.com/camilbenameur/sandmeter/internal/interrupt"
 )
 
 var version = "dev"
@@ -30,7 +29,7 @@ func main() {
 	// runs.
 	hidden.DispatchLegacy(os.Args)
 	bench.BaselineMain()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := interrupt.Context()
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
