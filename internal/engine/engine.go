@@ -282,8 +282,12 @@ func (s *Session) Restore(ctx context.Context, id string) error {
 	return s.sb.Restore(ctx, sandbox.SnapshotID(id))
 }
 
-// Stop releases the sandbox.
+// Stop releases the sandbox. It waits for a run in progress, its diff and
+// receipt included: releasing the writable layer while it is being read
+// would sign a diff with part of the changes missing.
 func (s *Session) Stop(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.e.mu.Lock()
 	delete(s.e.sessions, s.ID)
 	s.e.mu.Unlock()
