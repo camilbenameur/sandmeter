@@ -177,16 +177,28 @@ func (s *Stack) lowers() []string {
 	return out
 }
 
-func (s *Stack) mount() error {
-	for _, l := range s.lowers() {
+// options builds the mount options. index, metacopy and redirect_dir are
+// named, whatever the kernel's defaults: the diff reads the upper layer on the
+// understanding that it holds no redirect and no metadata-only copy.
+func (s *Stack) options() (string, error) {
+	lowers := s.lowers()
+	for _, l := range lowers {
 		if strings.ContainsAny(l, ",:") {
-			return fmt.Errorf("layers: path %q contains ',' or ':'", l)
+			return "", fmt.Errorf("layers: path %q contains ',' or ':'", l)
 		}
 	}
-	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s",
-		strings.Join(s.lowers(), ":"), s.path("upper"), s.path("work"))
+	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s,index=off,metacopy=off,redirect_dir=nofollow",
+		strings.Join(lowers, ":"), s.path("upper"), s.path("work"))
 	if len(opts) >= unix.Getpagesize() {
-		return fmt.Errorf("layers: overlay options too long (%d bytes): too many layers", len(opts))
+		return "", fmt.Errorf("layers: overlay options too long (%d bytes): too many layers", len(opts))
+	}
+	return opts, nil
+}
+
+func (s *Stack) mount() error {
+	opts, err := s.options()
+	if err != nil {
+		return err
 	}
 	if err := unix.Mount("overlay", s.path("merged"), "overlay", unix.MS_NODEV, opts); err != nil {
 		return fmt.Errorf("layers: mount overlay: %w", err)
