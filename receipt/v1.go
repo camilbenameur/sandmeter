@@ -157,8 +157,8 @@ type EntryV1 struct {
 	TargetEscaped bool `json:"target_escaped,omitempty"`
 
 	// Skipped is empty for a normal entry. Otherwise the entry was recorded
-	// without content: "unreadable" or "too_large", or, for a directory that
-	// was not entered, "too_deep" or "path_too_long".
+	// without content: "unreadable" or "too_large". The latter also marks a
+	// directory that was not entered, being too deep or its path too long.
 	Skipped string `json:"skipped,omitempty"`
 }
 

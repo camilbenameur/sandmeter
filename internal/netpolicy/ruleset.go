@@ -67,6 +67,11 @@ const flowType = "ipv4_addr . inet_proto . inet_service"
 // Ruleset renders the nft script for a plan. The output is deterministic:
 // the allowlist is sorted and deduplicated.
 //
+// The script replaces the table: nft would otherwise merge it into one left
+// over from an earlier sandbox, and keep that one's destinations allowed. The
+// empty declaration lets the delete pass when there is none, and the whole
+// script is one transaction.
+//
 // Recording uses two kinds of dynamic set. tcp and udp flows are keyed by
 // address, protocol and port. Other protocols (icmp, ...) have no port, and
 // "th dport" on them would read payload bytes that are not a port, so they go
@@ -90,6 +95,7 @@ func Ruleset(p Plan) (string, error) {
 	var b strings.Builder
 	w := func(format string, args ...any) { fmt.Fprintf(&b, format, args...) }
 
+	w("table inet %s {}\ndelete table inet %s\n", p.Table, p.Table)
 	w("table inet %s {\n", p.Table)
 	w("\tset allow4 {\n\t\ttype %s\n", flowType)
 	if len(allow) > 0 {

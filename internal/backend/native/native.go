@@ -193,19 +193,30 @@ func newID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
+// filesystem is what a sandbox needs of its layers.Stack.
+type filesystem interface {
+	Layers() (string, []string)
+	Merged() string
+	DiffBase() string
+	Snapshot() (string, error)
+	Restore(id string) error
+	Close() error
+}
+
 // Sandbox is one native sandbox.
 type Sandbox struct {
 	b     *Backend
 	id    string
 	spec  sandbox.Spec
 	dir   string
-	stack *layers.Stack
+	stack filesystem
 	dests []netpolicy.Dest
 	hosts []netpolicy.HostEntry
 
 	mu      sync.Mutex // serialises Exec, Snapshot, Restore, Stop
 	execs   int
-	stopped bool
+	closing bool // Stop was called: nothing runs on the filesystem again
+	closed  bool // the filesystem was released
 }
 
 // ID returns the sandbox ID.
@@ -224,7 +235,7 @@ func (s *Sandbox) DiffBase() string { return s.stack.DiffBase() }
 func (s *Sandbox) Snapshot(ctx context.Context) (sandbox.SnapshotID, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if s.closing {
 		return "", errors.New("native: sandbox stopped")
 	}
 	id, err := s.stack.Snapshot()
@@ -235,29 +246,33 @@ func (s *Sandbox) Snapshot(ctx context.Context) (sandbox.SnapshotID, error) {
 func (s *Sandbox) Restore(ctx context.Context, id sandbox.SnapshotID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if s.closing {
 		return errors.New("native: sandbox stopped")
 	}
 	return s.stack.Restore(string(id))
 }
 
 // Stop releases the filesystem. Nothing runs between Execs, so there is no
-// process to kill.
+// process to kill. A call that failed can be made again.
 func (s *Sandbox) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if s.closed {
 		return nil
 	}
-	s.stopped = true
-	return s.stack.Close()
+	s.closing = true
+	if err := s.stack.Close(); err != nil {
+		return err
+	}
+	s.closed = true
+	return nil
 }
 
 // Exec runs argv in fresh namespaces on top of the sandbox filesystem.
 func (s *Sandbox) Exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if s.closing {
 		return sandbox.Result{}, errors.New("native: sandbox stopped")
 	}
 	if len(argv) == 0 {

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/camilbenameur/sandmeter/internal/engine"
 	"github.com/camilbenameur/sandmeter/internal/mcpserver"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/receipt"
@@ -49,8 +50,7 @@ func cmdRun(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = s.Stop(context.Background()) }()
-	o, err := s.Run(ctx, argv)
+	o, err := runThenStop(ctx, s, argv, os.Stderr)
 	if err != nil {
 		return err
 	}
@@ -111,6 +111,24 @@ func runStatus(code int, outErr error, stderr io.Writer) error {
 		fmt.Fprintln(stderr, "sandmeter:", outErr)
 	}
 	return exitError{code}
+}
+
+// oneRun is a session that runs a single command.
+type oneRun interface {
+	Run(ctx context.Context, argv []string) (engine.Output, error)
+	Stop(ctx context.Context) error
+}
+
+// runThenStop runs argv and releases the sandbox before the caller prints
+// anything: a write can block, or end the process. A failed stop is reported
+// on stderr and leaves the result of the run as it is.
+func runThenStop(ctx context.Context, s oneRun, argv []string, stderr io.Writer) (engine.Output, error) {
+	defer func() {
+		if err := s.Stop(context.Background()); err != nil {
+			fmt.Fprintln(stderr, "sandmeter: stop sandbox:", err)
+		}
+	}()
+	return s.Run(ctx, argv)
 }
 
 func cmdPull(ctx context.Context, args []string, stdout io.Writer) error {
@@ -227,7 +245,7 @@ func cmdKeygen(ctx context.Context, args []string, stdout io.Writer) error {
 	return nil
 }
 
-func cmdMCP(ctx context.Context, args []string, stdout io.Writer) error {
+func cmdMCP(ctx context.Context, args []string, stdout io.Writer) (err error) {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	dir := fs.String("receipt-dir", "", "receipt directory (default $SANDMETER_HOME/receipts)")
 	if err := parse(fs, args); err != nil {
@@ -237,7 +255,8 @@ func cmdMCP(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = e.StopAll(context.Background()) }()
+	// A sandbox that could not be released is reported, not dropped.
+	defer func() { err = errors.Join(err, e.StopAll(context.Background())) }()
 	return mcpserver.Serve(ctx, &mcpService{e: e}, version)
 }
 

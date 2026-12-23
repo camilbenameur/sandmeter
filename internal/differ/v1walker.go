@@ -83,7 +83,8 @@ type differ struct {
 //   - A directory deeper than DefaultBudget().Depth, or whose path is longer
 //     than DefaultBudget().PathBytes, is listed with Skipped set and is not
 //     entered: every level costs its whole path again, in time and in memory.
-//     Truncated is set.
+//     Truncated is set. Such an entry is marked "too_large": schema v1 is
+//     frozen and takes no value of its own for this.
 //
 // Walking also stops when ctx is done, and sets Truncated.
 //
@@ -256,6 +257,9 @@ func (d *differ) visit(p string) error {
 		e.Target = t
 	case "file":
 		e.Size, e.SHA256, e.Skipped = d.hashFile(p)
+		if d.ctx.Err() != nil {
+			return errLimit // stopped in the middle of the file
+		}
 	}
 	return d.emit(e)
 }
@@ -268,14 +272,15 @@ func (d *differ) visitWhiteout(p string, mode uint32) error {
 	return d.emit(receipt.Entry{Path: p, Op: "delete", Type: t, Mode: mode})
 }
 
-// outOfBounds says why the directory at p is not entered, or "".
+// outOfBounds returns the skip mark of a directory at p that is not entered,
+// or "".
 func outOfBounds(p string) string {
 	b := DefaultBudget()
 	switch {
 	case len(p) > b.PathBytes:
-		return receipt.SkipPathTooLong
+		return receipt.SkipTooLarge
 	case strings.Count(p, "/")+1 > b.Depth:
-		return receipt.SkipTooDeep
+		return receipt.SkipTooLarge
 	}
 	return ""
 }
@@ -389,7 +394,7 @@ func (d *differ) hashFile(p string) (int64, string, string) {
 	}
 	h := sha256.New()
 	// One extra byte detects a file that grew past the budget while reading.
-	n, err := io.Copy(h, io.LimitReader(f, room+1))
+	n, err := io.Copy(h, io.LimitReader(ctxReader{d.ctx, f}, room+1))
 	d.hashed += n
 	if err != nil {
 		return 0, "", "unreadable"
@@ -399,6 +404,19 @@ func (d *differ) hashFile(p string) (int64, string, string) {
 		return fi.Size(), "", "too_large"
 	}
 	return n, hex.EncodeToString(h.Sum(nil)), ""
+}
+
+// ctxReader stops a long read once the context ends.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 func typeOf(m fs.FileMode) string {

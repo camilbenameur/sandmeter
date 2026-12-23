@@ -297,9 +297,9 @@ func TestDiffUpperNestedDirectories(t *testing.T) {
 		entries int
 		skipped string
 	}{
-		{"depth", "d", 200, DefaultBudget().Depth + 1, receipt.SkipTooDeep},
+		{"depth", "d", 200, DefaultBudget().Depth + 1, receipt.SkipTooLarge},
 		// 16 names of 250 bytes fit in 4,096 bytes, the 17th does not.
-		{"path", strings.Repeat("d", 250), 40, 17, receipt.SkipPathTooLong},
+		{"path", strings.Repeat("d", 250), 40, 17, receipt.SkipTooLarge},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upper := t.TempDir()

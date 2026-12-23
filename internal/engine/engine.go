@@ -202,12 +202,6 @@ func (s *Session) Run(ctx context.Context, argv []string) (Output, error) {
 	if err != nil {
 		return Output{Result: res}, err
 	}
-	// A command the caller cancelled is still recorded with its diff, which
-	// the bounds of the walk keep finite. A cancellation that arrives during
-	// the walk stops it.
-	if ctx.Err() != nil {
-		ctx = context.WithoutCancel(ctx)
-	}
 	rec, err := s.receipt(ctx, argv, res, started, finished)
 	if err != nil {
 		return Output{Result: res}, err
@@ -258,6 +252,11 @@ func (s *Session) receipt(ctx context.Context, argv []string, res sandbox.Result
 		return receipt.Receipt{}, err
 	}
 	var diff receipt.Diff
+	// A command that was cancelled still has its changes listed, within the
+	// walker's budgets: a cancel cuts the diff only when it comes later.
+	if ctx.Err() != nil {
+		ctx = context.WithoutCancel(ctx)
+	}
 	if l, ok := s.sb.(sandbox.Layered); ok {
 		upper, lowers := l.Layers()
 		diff, err = differ.DiffUpper(ctx, upper, lowers, DiffLimit)
@@ -321,12 +320,20 @@ func (s *Session) Restore(ctx context.Context, id string) error {
 	return s.sb.Restore(ctx, sandbox.SnapshotID(id))
 }
 
-// Stop releases the sandbox.
+// Stop releases the sandbox. It waits for a run in progress, its diff and
+// receipt included: releasing the writable layer while it is being read
+// would sign a diff with part of the changes missing. A session whose sandbox
+// could not be released stays known to the engine, so Stop can be retried.
 func (s *Session) Stop(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.sb.Stop(ctx); err != nil {
+		return err
+	}
 	s.e.mu.Lock()
 	delete(s.e.sessions, s.ID)
 	s.e.mu.Unlock()
-	return s.sb.Stop(ctx)
+	return nil
 }
 
 func sha(b []byte) string {
