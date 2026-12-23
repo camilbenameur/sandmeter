@@ -74,10 +74,30 @@ func New(svc Service, version string) *mcp.Server {
 
 // Serve runs the server on stdin/stdout until the client disconnects or ctx ends.
 func Serve(ctx context.Context, svc Service, version string) error {
-	if err := New(svc, version).Run(ctx, &mcp.StdioTransport{}); err != nil {
+	return serve(ctx, svc, version, &mcp.StdioTransport{})
+}
+
+func serve(ctx context.Context, svc Service, version string, t mcp.Transport) error {
+	s := New(svc, version)
+	s.AddReceivingMiddleware(cancelWith(ctx))
+	if err := s.Run(ctx, t); err != nil {
 		return fmt.Errorf("mcp server: %w", err)
 	}
 	return nil
+}
+
+// cancelWith cancels the context of every request when serving ends. The SDK
+// waits for the calls in flight before it returns, and on stdio their context
+// does not follow the one the server runs under.
+func cancelWith(serving context.Context) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			defer context.AfterFunc(serving, cancel)()
+			return next(ctx, method, req)
+		}
+	}
 }
 
 type handlers struct {
