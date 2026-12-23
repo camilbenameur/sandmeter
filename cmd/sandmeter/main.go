@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/camilbenameur/sandmeter/internal/exit"
 	"github.com/camilbenameur/sandmeter/internal/hidden"
 )
 
@@ -47,6 +48,9 @@ The benchmark and the agent eval are in sandmeter-lab.
 `
 
 type usageError struct{ error }
+
+// failureError is a failure of sandmeter itself in "run".
+type failureError struct{ error }
 
 type command func(ctx context.Context, args []string, stdout io.Writer) error
 
@@ -91,6 +95,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return ex.code
 	}
 	fmt.Fprintln(stderr, "sandmeter:", err)
+	var f failureError
+	if errors.As(err, &f) {
+		return exit.Failure
+	}
 	var u usageError
 	if errors.As(err, &u) {
 		return 2

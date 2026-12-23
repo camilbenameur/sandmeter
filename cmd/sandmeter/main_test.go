@@ -97,6 +97,46 @@ func TestUsageErrors(t *testing.T) {
 	}
 }
 
+// TestRunExitsAsAFailureOfItsOwn: a status of 1 is what a failing test suite
+// ends with, so "run" must not use it when sandmeter is what failed.
+func TestRunExitsAsAFailureOfItsOwn(t *testing.T) {
+	state := t.TempDir()
+	// The signing key is refused in a directory others can write to.
+	if err := os.Chmod(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SANDMETER_HOME", state)
+	for _, args := range [][]string{
+		{"run", "-backend", "nope", "--", "true"},
+		{"run", "-policy", filepath.Join(t.TempDir(), "missing.toml"), "--", "true"},
+	} {
+		code, _, stderr := runCLI(args...)
+		if code != exit.Failure || !strings.Contains(stderr, "sandmeter:") {
+			t.Errorf("%v: exit %d, want %d with a message; stderr:\n%s", args, code, exit.Failure, stderr)
+		}
+	}
+}
+
+// TestRunStatus: the command's own status, except for one the sandbox killed
+// at its time limit, which must not read like one killed for its memory.
+func TestRunStatus(t *testing.T) {
+	for _, c := range []struct {
+		code   int
+		killed string
+		want   error
+	}{
+		{0, "", nil},
+		{1, "", exitError{1}},
+		{137, "oom", exitError{137}},
+		{137, "cancelled", exitError{137}},
+		{137, "wall-timeout", exitError{exit.Timeout}},
+	} {
+		if got := runStatus(c.code, c.killed); got != c.want {
+			t.Errorf("runStatus(%d, %q) = %v, want %v", c.code, c.killed, got, c.want)
+		}
+	}
+}
+
 // TestEscapeResult: the table of "escape" is not enough for a script, so the
 // status says when the run is not clean.
 func TestEscapeResult(t *testing.T) {

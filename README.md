@@ -222,6 +222,10 @@ go build -o sandmeter-lab ./cmd/sandmeter-lab
 sudo ./sandmeter-lab bench
 ```
 
+`sandmeter run` exits with the command's status, 124 when the command was
+killed at its time limit, 125 when sandmeter failed rather than the command,
+and 2 for a wrong command line.
+
 `sandmeter caps -backend native` prints what a backend enforces on this host;
 `sandmeter check policy.toml` validates a policy without running anything.
 

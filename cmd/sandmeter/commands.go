@@ -11,11 +11,36 @@ import (
 	"os"
 	"strings"
 
+	"github.com/camilbenameur/sandmeter/internal/exit"
 	"github.com/camilbenameur/sandmeter/internal/mcpserver"
 	"github.com/camilbenameur/sandmeter/receipt"
 )
 
+// cmdRun marks every failure of its own, so that "run" does not end with a
+// status the command could be read to have returned.
 func cmdRun(ctx context.Context, args []string, stdout io.Writer) error {
+	err := runSandboxed(ctx, args, stdout)
+	var ex exitError
+	var u usageError
+	if err == nil || errors.As(err, &ex) || errors.As(err, &u) {
+		return err
+	}
+	return failureError{err}
+}
+
+// runStatus is how "run" ends once the command has: with the command's status,
+// or exit.Timeout when the sandbox killed it at its time limit.
+func runStatus(code int, killed string) error {
+	if killed == receipt.KillWallTimeout {
+		return exitError{exit.Timeout}
+	}
+	if code != 0 {
+		return exitError{code}
+	}
+	return nil
+}
+
+func runSandboxed(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	backend := fs.String("backend", "native", "backend: native or gvisor")
 	img := fs.String("image", "docker.io/library/alpine:3.20", "image reference")
@@ -61,10 +86,7 @@ func cmdRun(ctx context.Context, args []string, stdout io.Writer) error {
 	if !*quiet {
 		fmt.Fprintf(os.Stderr, "--- sandmeter receipt %s\n%s\n", o.ReceiptPath, receipt.Summary(o.Receipt))
 	}
-	if o.Result.ExitCode != 0 {
-		return exitError{o.Result.ExitCode}
-	}
-	return nil
+	return runStatus(o.Result.ExitCode, o.Result.Killed)
 }
 
 func cmdPull(ctx context.Context, args []string, stdout io.Writer) error {

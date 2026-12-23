@@ -21,6 +21,9 @@ sandmeter has not been audited by a third party.
 
 - `sandmeter escape` exits 5 when a case escaped the sandbox or a run ended
   in error. It used to exit 0.
+- `sandmeter run` exits 125 when sandmeter fails rather than the command (an
+  unknown backend, a refused policy, no root), and 124 when the command was
+  killed at its time limit. It used to exit 1 and 137.
 
 ### Removed
 
