@@ -169,6 +169,13 @@ blocked on which backend.
   that program, `apport` or `systemd-coredump` for example, outside the
   sandbox, as root, on a process the sandbox controlled. On a host that runs
   untrusted commands, set `kernel.core_pattern` to a file name.
+- **A firewall reload during a command.** The egress rules live in an
+  nftables table of the host. `nft flush ruleset`, which some firewalls run
+  to reload their rules, removes it: until the command ends, the sandbox
+  reaches the services of the host that listen on its gateway address and
+  sends to whatever the host forwards, and the run then ends with an error
+  and no receipt. Do not reload the firewall of the host while a command with
+  an allowlist runs.
 - **Side channels**: timing, cache, Spectre-class, `/proc` counters that are not
   masked, CPU frequency, power.
 - **Resource exhaustion outside the cgroup controllers**: disk space in the
