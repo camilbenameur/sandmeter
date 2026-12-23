@@ -839,7 +839,7 @@ Its diff has one `truncated` flag for every way of being incomplete. Read a v1 r
 | Member | Type | Meaning |
 |---|---|---|
 | `sha256` | string | SHA-256 of the JSON encoding of `entries`, an empty list being `[]`. |
-| `truncated` | boolean | True when the entry limit or a hashing budget was reached: the list is incomplete or holds entries without a content hash. |
+| `truncated` | boolean | True when the limit on the number or on the encoded size of the entries, or a hashing budget, was reached: the list is incomplete or holds entries without a content hash. |
 | `entries` | list of objects | The changed paths. |
 
 <!-- members: EntryV1 -->

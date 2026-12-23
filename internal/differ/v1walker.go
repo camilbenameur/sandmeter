@@ -33,7 +33,14 @@ var (
 	maxTotalBytes int64 = 8 << 30
 )
 
-var errLimit = errors.New("entry limit reached")
+// maxEntryBytes bounds the list of entries once encoded as it is signed. A
+// sandbox chooses its names, up to thousands of bytes of path each, so the
+// entry limit alone does not keep a receipt under receipt.MaxEnvelopeBytes.
+// The envelope carries the payload in base64, a third larger, and the payload
+// holds more than the diff: half the envelope is left to the entries.
+var maxEntryBytes = receipt.MaxEnvelopeBytes / 2
+
+var errLimit = errors.New("limit of the entry list reached")
 
 type differ struct {
 	upper  *os.Root
@@ -41,6 +48,7 @@ type differ struct {
 	limit  int
 	out    []receipt.Entry
 
+	encoded   int   // size of out as it is signed, against maxEntryBytes
 	hashed    int64 // bytes read so far, against maxTotalBytes
 	truncated bool  // set when a hashing budget was exceeded
 }
@@ -73,9 +81,10 @@ type differ struct {
 //     error. Names or targets that are not valid UTF-8 are stored quoted, with
 //     PathEscaped/TargetEscaped set.
 //
-// Entries are sorted by Path (then Op). Walking stops after limit entries and
-// sets Truncated; the kept set is the first entries in name order, so it is
-// deterministic. A limit <= 0 means no limit.
+// Entries are sorted by Path (then Op). Walking stops after limit entries, or
+// before the encoded list would pass maxEntryBytes, and sets Truncated; the
+// kept set is the first entries in name order, so it is deterministic. A limit
+// <= 0 means no limit on the number of entries.
 func DiffUpper(upper string, lowers []string, limit int) (receipt.Diff, error) {
 	u, err := os.OpenRoot(upper)
 	if err != nil {
@@ -145,6 +154,14 @@ func (d *differ) emit(e receipt.Entry) error {
 	if !utf8.ValidString(e.Target) {
 		e.Target, e.TargetEscaped = strconv.Quote(e.Target), true
 	}
+	b, err := json.Marshal(receipt.EntryV1(e))
+	if err != nil {
+		return fmt.Errorf("encode diff entry: %w", err)
+	}
+	if d.encoded+len(b)+1 > maxEntryBytes { // 1 for the comma
+		return errLimit
+	}
+	d.encoded += len(b) + 1
 	d.out = append(d.out, e)
 	return nil
 }

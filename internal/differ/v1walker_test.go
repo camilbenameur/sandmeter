@@ -1,9 +1,11 @@
 package differ
 
 import (
+	"encoding/json"
 	"golang.org/x/sys/unix"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -279,5 +281,28 @@ func TestDiffUpperHashBudget(t *testing.T) {
 	}
 	if m["c|add"].Size != 13 || !d.Truncated {
 		t.Errorf("size/truncated: %+v", d)
+	}
+}
+
+// The sandbox chooses the names, so the list is also bounded by the size it
+// has in the receipt: what is kept is a prefix in name order, and says that it
+// is one.
+func TestDiffUpperEncodedSizeBudget(t *testing.T) {
+	upper := t.TempDir()
+	for _, n := range []string{"a", "b", "c", "d"} {
+		// A control character takes six bytes once encoded.
+		write(t, upper, n+strings.Repeat("\x01", 100), n)
+	}
+	full, err := DiffUpper(upper, nil, 0)
+	must(t, err)
+	one, err := json.Marshal(receipt.EntryV1(full.Entries[0]))
+	must(t, err)
+	defer func(old int) { maxEntryBytes = old }(maxEntryBytes)
+	maxEntryBytes = 2*(len(one)+1) + 1
+
+	d, err := DiffUpper(upper, nil, 0)
+	must(t, err)
+	if !d.Truncated || len(d.Entries) != 2 || d.Entries[0].Path != full.Entries[0].Path || d.Entries[1].Path != full.Entries[1].Path {
+		t.Errorf("truncated=%v, %d entries, want the first 2", d.Truncated, len(d.Entries))
 	}
 }
