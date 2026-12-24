@@ -91,8 +91,9 @@ sandmeter has not been audited by a third party.
   A limit that is not a finite number is refused.
 - The native sandbox inherited the descriptors that its launcher had left open
   without close-on-exec. The command now gets the three standard ones only.
-- Native backend: with `network.mode = "none"`, `AF_VSOCK` and `AF_ALG` sockets
-  could still be opened. The syscall filter refuses them.
+- Native backend: a command could open `AF_VSOCK` and `AF_ALG` sockets, which
+  no network namespace confines, even with `network.mode = "none"`. The syscall
+  filter now refuses them.
 - A name of the allow list could resolve to a reserved address range that the
   DNS answer filter did not know.
 - A receipt could be written through a symbolic link planted in the receipt
