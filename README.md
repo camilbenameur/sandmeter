@@ -78,8 +78,8 @@ hardware are not comparable.
 ### Escape suite
 
 This table does not come from that run: it is from the `escape` job of the `ci`
-workflow at commit `b3752ca` (2026-12-22) on `ubuntu-24.04`, and the jobs on
-`ubuntu-22.04` and `ubuntu-24.04-arm` counted the same. Each of the 15 cases
+workflow, run on 2026-12-22 at commit `b3752ca` on `ubuntu-24.04`, and the jobs
+on `ubuntu-22.04` and `ubuntu-24.04-arm` counted the same. Each of the 15 cases
 runs on both backends. Evidence measured on the host (a canary token, a
 marker file, host sysctls compared before and after, TCP listeners, the
 firewall log, cgroup counters) overrides what the script claims. A `blocked`
