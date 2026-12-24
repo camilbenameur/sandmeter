@@ -35,11 +35,11 @@ type Lookuper interface {
 // timeout, and each A record gives a Dest and a HostEntry. IPv6 is dropped
 // entirely because the sandbox has no IPv6, so an IPv6 literal is an error and
 // AAAA records are never asked for. The results are deduplicated and sorted.
-// Addresses in DNS answers that are loopback, link-local, multicast,
-// unspecified or private are dropped: a name must not be able to open a path to
-// the host's local network or a cloud metadata service. Only an explicit IP
-// literal can allow such an address. A name left with no usable address is an
-// error.
+// Addresses in DNS answers that lie in a special-purpose block (those the
+// egress proxy refuses: loopback, private, link-local, multicast, carrier NAT
+// and the rest) are dropped: a name must not be able to open a path to the
+// host's local network or a cloud metadata service. Only an explicit IP literal
+// can allow such an address. A name left with no usable address is an error.
 // A nil r means net.DefaultResolver.
 func Resolve(ctx context.Context, allow []string, r Lookuper) ([]Dest, []HostEntry, error) {
 	if r == nil {

@@ -44,7 +44,7 @@ func TestReceiptFlagWritesThroughNoLink(t *testing.T) {
 	}
 }
 
-// With the default directories the mount options of an overlay name 35 image
+// With the default directories the mount options of an overlay name 33 image
 // layers: a pull refuses more distinct ones.
 func TestPullRefusesImagesThatCannotStart(t *testing.T) {
 	t.Setenv("SANDMETER_HOME", "")
