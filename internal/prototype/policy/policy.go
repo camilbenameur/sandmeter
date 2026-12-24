@@ -16,6 +16,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net"
 	"os"
 	"strconv"
@@ -75,31 +77,53 @@ func Default() Policy {
 
 // Load reads a TOML policy. Fields missing from the file keep their Default value.
 func Load(path string) (Policy, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return Policy{}, err
+	}
+	defer f.Close()
+	// One byte more than Parse takes, so that it refuses a longer file.
+	data, err := io.ReadAll(io.LimitReader(f, publicpolicy.MaxFileBytes+1))
 	if err != nil {
 		return Policy{}, err
 	}
 	return Parse(data)
 }
 
+// maxUnknownKeys is the most unknown keys that the error of Parse names.
+const maxUnknownKeys = 8
+
 // Parse decodes a TOML policy on top of Default and rejects unknown keys,
 // so a typo cannot silently disable a restriction.
 func Parse(data []byte) (Policy, error) {
+	if len(data) > publicpolicy.MaxFileBytes {
+		return Policy{}, fmt.Errorf("policy: more than %d bytes long", publicpolicy.MaxFileBytes)
+	}
 	// The decoder spends memory quadratic in the nesting and in the number of
-	// parts of a key, so a file that nests too deep is refused before it is
-	// decoded.
+	// parts of a key, and keeps the name of a table once for every key under
+	// it, so CheckNesting refuses such a file before it is decoded.
 	if err := publicpolicy.CheckNesting(data); err != nil {
 		return Policy{}, fmt.Errorf("policy: %w", err)
 	}
 	p := Default()
 	md, err := toml.Decode(string(data), &p)
+	// A file of the second schema would otherwise be refused for a value of
+	// the wrong type or a list of keys, which does not say why. This comes
+	// before err: the decoder names the keys of a file it could parse even
+	// when a value does not fit.
+	if md.IsDefined("version") {
+		return Policy{}, errors.New("policy: this command does not read a file with a \"version\" key: it reads schema version 1, which is written without one")
+	}
 	if err != nil {
 		return Policy{}, fmt.Errorf("policy: %w", err)
 	}
 	if und := md.Undecoded(); len(und) > 0 {
-		keys := make([]string, len(und))
-		for i, k := range und {
-			keys[i] = k.String()
+		keys := make([]string, 0, maxUnknownKeys+1)
+		for _, k := range und[:min(len(und), maxUnknownKeys)] {
+			keys = append(keys, k.String())
+		}
+		if more := len(und) - maxUnknownKeys; more > 0 {
+			keys = append(keys, fmt.Sprintf("and %d more", more))
 		}
 		return Policy{}, fmt.Errorf("policy: unknown keys: %s", strings.Join(keys, ", "))
 	}
@@ -125,7 +149,12 @@ func (p Policy) Validate(caps sandbox.Capabilities) (sandbox.Spec, error) {
 	var spec sandbox.Spec
 
 	// Limits.
-	if p.Limits.CPU < 0 {
+	// TOML writes nan and inf. A NaN is neither below nor above zero, so it
+	// would set no limit, and no receipt could encode the policy after the
+	// command had run.
+	if math.IsNaN(p.Limits.CPU) || math.IsInf(p.Limits.CPU, 0) {
+		bad("limits.cpu", "must be a finite number, got %v", p.Limits.CPU)
+	} else if p.Limits.CPU < 0 {
 		bad("limits.cpu", "must be >= 0, got %v", p.Limits.CPU)
 	} else if p.Limits.CPU > 0 {
 		spec.Limits.CPU = p.Limits.CPU

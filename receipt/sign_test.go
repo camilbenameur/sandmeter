@@ -222,3 +222,17 @@ func TestSummary(t *testing.T) {
 		}
 	}
 }
+
+// Sign never returns an envelope that Verify would refuse for its size.
+func TestSignRefusesAnEnvelopeOverTheLimit(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := sample()
+	r.Argv = []string{strings.Repeat("a", MaxEnvelopeBytes/4*3)}
+	env, err := Sign(r, priv)
+	if err == nil || env != nil || !strings.Contains(err.Error(), "bytes") {
+		t.Errorf("an envelope of %d bytes and err = %v, want a refusal", len(env), err)
+	}
+}

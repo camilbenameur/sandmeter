@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -61,6 +62,8 @@ func seccompData(nr uint32, arch uint32, arg0 uint64) []byte {
 
 const sigchld = 17 // exit signal in the low byte of clone flags
 
+const noFamily = unix.SECCOMP_RET_ERRNO | uint32(unix.EAFNOSUPPORT)
+
 func buildDefault(t *testing.T) []unix.SockFilter {
 	t.Helper()
 	prog, err := Default().Build()
@@ -105,6 +108,20 @@ func TestVerdicts(t *testing.T) {
 		// A bit in the high word must not be mistaken for a namespace flag.
 		{"clone high word ignored", unix.SYS_CLONE, nativeArch, 1<<40 | sigchld, retAllow},
 		{"clone3", unix.SYS_CLONE3, nativeArch, 0, retENOSYS},
+		// A network namespace does not confine these families.
+		{"socket vsock", unix.SYS_SOCKET, nativeArch, unix.AF_VSOCK, noFamily},
+		{"socket alg", unix.SYS_SOCKET, nativeArch, unix.AF_ALG, noFamily},
+		{"socket packet", unix.SYS_SOCKET, nativeArch, unix.AF_PACKET, noFamily},
+		{"socket unspecified", unix.SYS_SOCKET, nativeArch, 0, noFamily},
+		{"socket unix", unix.SYS_SOCKET, nativeArch, unix.AF_UNIX, retAllow},
+		{"socket inet", unix.SYS_SOCKET, nativeArch, unix.AF_INET, retAllow},
+		{"socket inet6", unix.SYS_SOCKET, nativeArch, unix.AF_INET6, retAllow},
+		{"socket netlink", unix.SYS_SOCKET, nativeArch, unix.AF_NETLINK, retAllow},
+		// The kernel reads the low word of the family.
+		{"socket vsock high word", unix.SYS_SOCKET, nativeArch, 1<<32 | unix.AF_VSOCK, noFamily},
+		{"socketpair unix", unix.SYS_SOCKETPAIR, nativeArch, unix.AF_UNIX, retAllow},
+		{"socketpair vsock", unix.SYS_SOCKETPAIR, nativeArch, unix.AF_VSOCK, noFamily},
+		{"socketpair inet", unix.SYS_SOCKETPAIR, nativeArch, unix.AF_INET, noFamily},
 		{"wrong arch", unix.SYS_READ, nativeArch ^ 0x40000000, 0, retKillProcess},
 		{"arch zero", unix.SYS_READ, 0, 0, retKillProcess},
 	}
@@ -134,6 +151,24 @@ func TestEveryDeniedNameIsEPERM(t *testing.T) {
 		if got := run(t, prog, seccompData(nr, nativeArch, 0)); got != retEPERM {
 			t.Errorf("%s: verdict %#x, want EPERM", name, got)
 		}
+	}
+}
+
+// TestDefaultDenyList spells out the list: the test above walks the list it
+// checks, so a name removed from it by mistake would go unnoticed.
+func TestDefaultDenyList(t *testing.T) {
+	want := []string{
+		"_sysctl", "acct", "add_key", "adjtimex", "bpf", "chroot", "clock_adjtime", "clock_settime",
+		"delete_module", "finit_module", "fsconfig", "fsmount", "fsopen", "fspick", "init_module",
+		"io_uring_enter", "io_uring_register", "io_uring_setup", "ioperm", "iopl", "kcmp", "kexec_file_load",
+		"kexec_load", "keyctl", "lookup_dcookie", "mount", "mount_setattr", "move_mount", "name_to_handle_at",
+		"nfsservctl", "open_by_handle_at", "open_tree", "perf_event_open", "personality", "pidfd_getfd",
+		"pivot_root", "process_madvise", "process_vm_readv", "process_vm_writev", "ptrace", "quotactl",
+		"quotactl_fd", "reboot", "request_key", "setns", "settimeofday", "swapoff", "swapon", "syslog", "umount2",
+		"unshare", "uselib", "userfaultfd", "vhangup",
+	}
+	if got := Default().Names(); !slices.Equal(got, want) {
+		t.Errorf("the deny list changed; if that is meant, change this list too.\n got %q\nwant %q", got, want)
 	}
 }
 

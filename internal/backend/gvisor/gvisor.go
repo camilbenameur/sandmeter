@@ -23,7 +23,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -33,6 +32,7 @@ import (
 	"github.com/camilbenameur/sandmeter/internal/cgroup"
 	"github.com/camilbenameur/sandmeter/internal/iox"
 	"github.com/camilbenameur/sandmeter/internal/layers"
+	"github.com/camilbenameur/sandmeter/internal/layout"
 	"github.com/camilbenameur/sandmeter/internal/netpolicy"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/internal/seccomp"
@@ -70,7 +70,7 @@ func (o *Options) defaults() {
 		o.CgroupParent = cgroup.DefaultParent
 	}
 	if o.IDShift == 0 {
-		o.IDShift = 100000
+		o.IDShift = layout.DefaultIDBase
 	}
 	if o.OutputLimit == 0 {
 		o.OutputLimit = 1 << 20
@@ -127,6 +127,9 @@ func (b *Backend) Capabilities() sandbox.Capabilities {
 	if os.Geteuid() != 0 {
 		c.Notes = append(c.Notes, "not running as root: the gvisor backend cannot start")
 	}
+	if n := cgroup.SwapCaveat("/sys/fs/cgroup"); n != "" {
+		c.Notes = append(c.Notes, n)
+	}
 	return c
 }
 
@@ -156,6 +159,7 @@ func (b *Backend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox
 		}
 		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
+		netpolicy.WarnForwardBlocked(rctx, os.Stderr)
 		var err error
 		s.dests, s.hosts, err = netpolicy.Resolve(rctx, spec.Allow, nil)
 		if err != nil {
@@ -187,7 +191,8 @@ type Sandbox struct {
 
 	mu      sync.Mutex
 	execs   int
-	stopped bool
+	closing bool // Stop was called: nothing runs on the filesystem again
+	closed  bool // the filesystem was released
 }
 
 // ID returns the sandbox ID.
@@ -206,7 +211,7 @@ func (s *Sandbox) DiffBase() string { return s.stack.DiffBase() }
 func (s *Sandbox) Snapshot(ctx context.Context) (sandbox.SnapshotID, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if s.closing {
 		return "", errors.New("gvisor: sandbox stopped")
 	}
 	id, err := s.stack.Snapshot()
@@ -217,39 +222,49 @@ func (s *Sandbox) Snapshot(ctx context.Context) (sandbox.SnapshotID, error) {
 func (s *Sandbox) Restore(ctx context.Context, id sandbox.SnapshotID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if s.closing {
 		return errors.New("gvisor: sandbox stopped")
 	}
 	return s.stack.Restore(string(id))
 }
 
-// Stop releases the filesystem.
+// Stop releases the filesystem. A call that failed can be made again.
 func (s *Sandbox) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if s.closed {
 		return nil
 	}
-	s.stopped = true
+	s.closing = true
 	// With --network none, runsc bind-mounts an empty netns at
 	// <root>/null-netns and leaves it mounted after delete. Detach it so the
 	// state directory can be removed; ignore "not mounted".
 	nullNetns := filepath.Join(s.b.opts.StateDir, "runsc", "null-netns")
+	var unmountErr error
 	if err := unix.Unmount(nullNetns, unix.MNT_DETACH); err != nil && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOENT) {
-		return fmt.Errorf("gvisor: unmount %s: %w", nullNetns, err)
+		unmountErr = fmt.Errorf("gvisor: unmount %s: %w", nullNetns, err)
 	}
-	return s.stack.Close()
+	// The overlay is released whatever became of the netns.
+	if err := errors.Join(unmountErr, s.stack.Close()); err != nil {
+		return err
+	}
+	s.closed = true
+	return nil
 }
 
 // Exec runs argv in a new runsc sandbox on top of the filesystem.
 func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if s.closing {
 		return res, errors.New("gvisor: sandbox stopped")
 	}
 	if len(argv) == 0 {
 		return res, errors.New("gvisor: empty argv")
+	}
+	// A call cancelled while it waited for its turn starts nothing.
+	if err := ctx.Err(); err != nil {
+		return res, fmt.Errorf("gvisor: not started: %w", err)
 	}
 	s.execs++
 	name := fmt.Sprintf("%s-%d", s.id, s.execs)
@@ -331,23 +346,24 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		exec.Command(s.b.path, append(global, "delete", "--force", name)...).Run()
 	})
 
-	var timedOut atomic.Bool
 	kill := func() {
-		exec.Command(s.b.path, append(global, "kill", "--all", name, "KILL")...).Run()
+		// Bounded: the caller waits for this call before it looks at the
+		// command again.
+		kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		exec.CommandContext(kctx, s.b.path, append(global, "kill", "--all", name, "KILL")...).Run()
+	}
+	// The group holds what runsc has put in it even when runsc does not know
+	// the container.
+	killGroup := func() {
+		kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = cg.Kill(kctx)
 	}
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
-		return res, fmt.Errorf("gvisor: start runsc: %w", err)
-	}
-	var timer *time.Timer
-	if s.spec.Limits.Wall > 0 {
-		timer = time.AfterFunc(s.spec.Limits.Wall, func() { timedOut.Store(true); kill() })
-	}
-	stop := context.AfterFunc(ctx, kill)
-	waitErr := cmd.Wait()
-	stop()
-	if timer != nil {
-		timer.Stop()
+	timedOut, waitErr, err := runKillable(ctx, cmd, s.spec.Limits.Wall, kill, killGroup)
+	if err != nil {
+		return res, fmt.Errorf("gvisor: %w", err)
 	}
 	res.Duration = time.Since(start)
 	res.Stdout, res.StdoutTruncated = stdout.Bytes(), stdout.Truncated()
@@ -367,7 +383,7 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		res.Stats = st
 	}
 	switch {
-	case timedOut.Load():
+	case timedOut:
 		res.Killed = "wall-timeout"
 	case res.Stats.OOMKills > 0:
 		res.Killed = "oom"
@@ -382,6 +398,69 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		res.Connections = conns
 	}
 	return res, nil
+}
+
+// killInterval is the pause between two attempts to kill a command that has
+// not ended yet.
+const killInterval = 100 * time.Millisecond
+
+// killGrace is how long "runsc kill" is given to end the command before the
+// control group is killed as well. Killing the group at once can take the
+// Sentry down before runsc has read the command's exit status from it, so it
+// is the fallback. A variable so tests can change it.
+var killGrace = 2 * time.Second
+
+// waitDelay is how long the output pipes may stay open once runsc has exited.
+const waitDelay = 5 * time.Second
+
+// runKillable starts cmd and waits for it, unless ctx has ended already. Once
+// the wall limit passes (zero is no limit) or ctx ends, it calls kill again
+// and again until cmd has ended: a single "runsc kill" that comes before the
+// container exists does nothing. If cmd is still there killGrace after the
+// first call, it calls force too, and after killGrace more it also kills cmd,
+// which the control group does not hold. It reports whether the wall limit
+// passed, what cmd.Wait returned, and why cmd could not be started.
+func runKillable(ctx context.Context, cmd *exec.Cmd, wall time.Duration, kill, force func()) (timedOut bool, waitErr, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, nil, err
+	}
+	// A Sentry that outlived runsc would hold the output pipes open.
+	cmd.WaitDelay = waitDelay
+	if err := cmd.Start(); err != nil {
+		return false, nil, fmt.Errorf("start runsc: %w", err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	var limit, again <-chan time.Time
+	if wall > 0 {
+		timer := time.NewTimer(wall)
+		defer timer.Stop()
+		limit = timer.C
+	}
+	done := ctx.Done()
+	var forceAt time.Time
+	for {
+		select {
+		case waitErr = <-exited:
+			return timedOut, waitErr, nil
+		case <-limit:
+			timedOut = true
+		case <-done:
+			done = nil
+		case <-again:
+		}
+		kill()
+		switch {
+		case forceAt.IsZero():
+			forceAt = time.Now().Add(killGrace)
+		case !time.Now().Before(forceAt):
+			force()
+			if !time.Now().Before(forceAt.Add(killGrace)) {
+				_ = cmd.Process.Kill()
+			}
+		}
+		again = time.After(killInterval)
+	}
 }
 
 // newNamedNetns creates a network namespace pinned at /var/run/netns/name

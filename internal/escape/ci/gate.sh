@@ -90,8 +90,14 @@ report=$work/escape.json
 
 # The harness insists that the variable holds the machine's own name.
 host=$(hostname)
+suite=0
 sudo env SANDMETER_THROWAWAY_HOST="$host" SANDMETER_HOME="$state" \
-	"$sandmeter" escape -probe "$probe" -backends "$backends" -out "$report"
+	"$sandmeter" escape -probe "$probe" -backends "$backends" -out "$report" || suite=$?
+# 5 says the suite ran and a case escaped or ended in error: the report is
+# written, and it is the evidence, so it is published and checked like any.
+if [ "$suite" -ne 0 ] && [ "$suite" -ne 5 ]; then
+	exit "$suite"
+fi
 
 if [ ! -s "$report" ]; then
 	echo "escape gate: the suite wrote no report" >&2
@@ -108,5 +114,9 @@ if [ -n "$expect" ]; then
 	"$work/check" -backends "$backends" -expect "$expect" "$report" || status=$?
 else
 	"$work/check" -backends "$backends" "$report" || status=$?
+fi
+# A checker that finds nothing does not clear what the suite found.
+if [ "$status" -eq 0 ]; then
+	status=$suite
 fi
 exit "$status"

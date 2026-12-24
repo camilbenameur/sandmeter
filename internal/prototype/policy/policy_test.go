@@ -2,6 +2,10 @@ package policy
 
 import (
 	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -109,6 +113,10 @@ func TestValidateRejectsBadValues(t *testing.T) {
 		field string
 	}{
 		{"negative cpu", func(p *Policy) { p.Limits.CPU = -1 }, "limits.cpu"},
+		// TOML writes these nan and inf. A NaN is neither below nor above
+		// zero, and a receipt cannot encode either of them.
+		{"cpu not a number", func(p *Policy) { p.Limits.CPU = math.NaN() }, "limits.cpu"},
+		{"cpu infinite", func(p *Policy) { p.Limits.CPU = math.Inf(1) }, "limits.cpu"},
 		{"memory garbage", func(p *Policy) { p.Limits.Memory = "lots" }, "limits.memory"},
 		{"memory too small", func(p *Policy) { p.Limits.Memory = "1KiB" }, "limits.memory"},
 		{"negative pids", func(p *Policy) { p.Limits.PIDs = -3 }, "limits.pids"},
@@ -195,5 +203,49 @@ func TestParseRefusesDeepNesting(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "nests") {
 		t.Fatalf("error does not report the nesting: %v", err)
+	}
+}
+
+func TestParseRefusesAFileTooLongOrANameTooLong(t *testing.T) {
+	// One byte over the longest file that is read, all of it a comment.
+	big := []byte("#" + strings.Repeat("x", 256<<10))
+	if _, err := Parse(big); err == nil {
+		t.Error("Parse took a file longer than 256 KiB")
+	}
+	path := filepath.Join(t.TempDir(), "policy.toml")
+	if err := os.WriteFile(path, big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Error("Load took a file longer than 256 KiB")
+	}
+	if _, err := Parse([]byte("[" + strings.Repeat("k", 100) + "]\n0=1\n")); err == nil || strings.Contains(err.Error(), "unknown keys") {
+		t.Errorf("a long table name reached the decoder: %v", err)
+	}
+}
+
+func TestParseListsOnlyAFewUnknownKeys(t *testing.T) {
+	var doc strings.Builder
+	for i := range 1000 {
+		fmt.Fprintf(&doc, "k%d = 1\n", i)
+	}
+	_, err := Parse([]byte(doc.String()))
+	if err == nil || !strings.Contains(err.Error(), "k0") || len(err.Error()) > 1000 {
+		t.Errorf("want an error that names a few of the unknown keys, got %d bytes", len(fmt.Sprint(err)))
+	}
+}
+
+// A CPU limit that is not a number is not "no limit": the policy is refused
+// before anything runs.
+func TestValidateRefusesNonFiniteCPU(t *testing.T) {
+	for _, value := range []string{"nan", "+nan", "-nan", "inf", "+inf", "-inf"} {
+		p, err := Parse([]byte("[limits]\ncpu = " + value + "\n"))
+		if err != nil {
+			t.Fatalf("cpu = %s: parse: %v", value, err)
+		}
+		_, err = p.Validate(allCaps())
+		if got := strings.Join(fields(err), ","); got != "limits.cpu" {
+			t.Errorf("cpu = %s: violations %q, want limits.cpu", value, got)
+		}
 	}
 }

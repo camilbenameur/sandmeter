@@ -33,7 +33,6 @@ type Pair struct {
 	// Table is the nftables table holding the ruleset and connection log.
 	Table   string
 	created bool
-	applied bool
 }
 
 // reserveIndex takes the first free index with an O_EXCL lock file, so two
@@ -141,7 +140,6 @@ func Setup(ctx context.Context, stateDir string, ns netns.NsHandle, dests []netp
 	if err := netpolicy.Apply(ctx, script); err != nil {
 		return vp, err
 	}
-	vp.applied = true
 	return vp, nil
 }
 
@@ -153,9 +151,9 @@ func prefixToIPNet(p netip.Prefix) *net.IPNet {
 // Close removes the ruleset, the veth pair and the lock, in that order.
 // Deleting the host end deletes both ends.
 func (vp *Pair) Close() {
-	if vp.applied {
-		_ = netpolicy.Delete(context.Background(), vp.Table)
-	}
+	// Also after a failed load: a cancel can kill nft once the kernel has
+	// taken the table. A table that does not exist is not an error.
+	_ = netpolicy.Delete(context.Background(), vp.Table)
 	if vp.created {
 		if l, err := netlink.LinkByName(vp.host); err == nil {
 			_ = netlink.LinkDel(l)

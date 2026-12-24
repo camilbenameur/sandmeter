@@ -1,5 +1,6 @@
-# An operator file that admits the three policies of this directory:
-# default.toml, proxy.toml and ci.toml.
+# An operator file that admits the three version 2 policies of this directory:
+# default.toml, proxy.toml and ci.toml. It is for the sandmeter service, which
+# is not built yet: 0.1.0-alpha.1 reads no operator file.
 #
 # Install it as /etc/sandmeter/config.toml, owned by root and writable by
 # root only, in a directory of which the same is true:

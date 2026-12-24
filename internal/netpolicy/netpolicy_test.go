@@ -316,9 +316,37 @@ func TestFindForwardDrop(t *testing.T) {
 	clean := `{"nftables":[
 	 {"chain":{"family":"ip","table":"filter","name":"FORWARD","type":"filter","hook":"forward","prio":0,"policy":"accept"}},
 	 {"chain":{"family":"inet","table":"sandmeter_a1","name":"fwd","type":"filter","hook":"forward","prio":-1,"policy":"drop"}},
-	 {"chain":{"family":"ip","table":"filter","name":"INPUT","type":"filter","hook":"input","prio":0,"policy":"drop"}}]}`
+	 {"chain":{"family":"ip","table":"filter","name":"INPUT","type":"filter","hook":"input","prio":0,"policy":"drop"}},
+	 {"chain":{"family":"ip6","table":"filter","name":"FORWARD","type":"filter","hook":"forward","prio":0,"policy":"drop"}},
+	 {"chain":{"family":"bridge","table":"filter","name":"FORWARD","type":"filter","hook":"forward","prio":0,"policy":"drop"}}]}`
 	if blocked, _, err := findForwardDrop([]byte(clean)); err != nil || blocked {
 		t.Errorf("clean case: %v %v", blocked, err)
+	}
+}
+
+func TestWarnForwardBlocked(t *testing.T) {
+	old := runNft
+	defer func() { runNft = old }()
+	const docker = `{"nftables":[{"chain":{"family":"ip","table":"filter","name":"FORWARD","hook":"forward","policy":"drop"}}]}`
+	for _, tt := range []struct {
+		name  string
+		out   string
+		err   error
+		warns bool
+	}{
+		{"a chain that drops", docker, nil, true},
+		{"no chain that drops", `{"nftables":[]}`, nil, false},
+		{"nft cannot list", "", errors.New("exit status 1"), false},
+	} {
+		runNft = func(context.Context, string, ...string) ([]byte, []byte, error) {
+			return []byte(tt.out), nil, tt.err
+		}
+		var w strings.Builder
+		WarnForwardBlocked(context.Background(), &w)
+		got := w.String()
+		if tt.warns != (strings.Contains(got, "warning:") && strings.Contains(got, "chain FORWARD")) || (!tt.warns && got != "") {
+			t.Errorf("%s: wrote %q", tt.name, got)
+		}
 	}
 }
 
@@ -376,6 +404,12 @@ func TestResolveDropsUnsafeAnswers(t *testing.T) {
 	r := fakeResolver{
 		"meta.ex": {ip("169.254.169.254"), ip("127.0.0.1"), ip("10.0.0.5"), ip("224.0.0.1"), ip("0.0.0.0")},
 		"mix.ex":  {ip("192.168.1.1"), ip("9.9.9.9")},
+		// Shared address space, where carrier NAT and overlay networks
+		// live, and reserved blocks that the netip helpers do not know.
+		"special.ex": {ip("100.64.0.1"), ip("100.127.255.254"), ip("0.1.2.3"), ip("192.0.0.8"), ip("192.88.99.1"), ip("198.18.0.1"), ip("240.0.0.1"), ip("255.255.255.255"), ip("168.63.129.16")},
+	}
+	if dests, _, err := Resolve(context.Background(), []string{"special.ex:80"}, r); err == nil {
+		t.Errorf("name with only special-purpose answers: got %v", dests)
 	}
 	if _, _, err := Resolve(context.Background(), []string{"meta.ex:80"}, r); err == nil {
 		t.Error("name with only unsafe answers: want error")

@@ -4,6 +4,10 @@ This page specifies the signed records that sandmeter writes, closely enough to 
 the envelope, the bytes that are signed, the keys, every member of every record, the chain that ties the records
 of a session together, and what a valid signature does and does not prove.
 
+**Status:** 0.1.0-alpha.1 writes and verifies schema v1 only. Schema v2 is specified here and nothing writes it
+yet: `sandmeter verify` rejects a v2 record, the test vectors of this page included. To read a receipt this
+release wrote, see [schema v1](#schema-v1).
+
 Three things ship with it and are checked against each other by the tests of the `receipt` package:
 
 - this page;
@@ -787,6 +791,12 @@ and reads nothing else of the policy to verify a receipt.
 **A v1 receipt cannot say "not measured".** Its counters are plain integers, and a 0 can mean zero or unknown.
 Its diff has one `truncated` flag for every way of being incomplete. Read a v1 receipt with that in mind.
 
+**The diff of a v1 receipt is cumulative.** It lists what the writable layer holds when the command has ended:
+everything written since the session started, or since its last snapshot or restore, not only what the command
+of the receipt wrote. The receipt does not record which earlier commands there were. `sandmeter replay` runs
+the command from the bare image, so its diff can be expected to match only for a command that itself ran from
+the bare image, such as the only command of a session.
+
 <!-- members: ReceiptV1 -->
 | Member | Type | Meaning |
 |---|---|---|
@@ -808,7 +818,7 @@ Its diff has one `truncated` flag for every way of being incomplete. Read a v1 r
 | `stdout_truncated` | boolean | True when output went over the capture limit: the sum covers only the part before it. |
 | `stderr_truncated` | boolean | The same for standard error. |
 | `diff` | object | The change set of the writable layer. |
-| `connections` | list of objects | The outbound flows the host firewall saw, allowed or not. |
+| `connections` | list of objects | The outbound flows the host firewall recorded, allowed or not. Best effort: see below. |
 | `cgroup` | object | Counters read after the command ended. |
 | `host` | object | The machine that ran the sandbox. |
 
@@ -839,7 +849,7 @@ Its diff has one `truncated` flag for every way of being incomplete. Read a v1 r
 | Member | Type | Meaning |
 |---|---|---|
 | `sha256` | string | SHA-256 of the JSON encoding of `entries`, an empty list being `[]`. |
-| `truncated` | boolean | True when the entry limit or a hashing budget was reached: the list is incomplete or holds entries without a content hash. |
+| `truncated` | boolean | True when the list is incomplete or holds entries without a content hash: the entry limit, the bound of 32 MiB on the encoded entries or a hashing budget was reached, a directory past the depth or path bound was not entered, or the walk was cancelled. |
 | `entries` | list of objects | The changed paths. |
 
 <!-- members: EntryV1 -->
@@ -854,7 +864,7 @@ Its diff has one `truncated` flag for every way of being incomplete. Read a v1 r
 | `target` | string | A symlink target, verbatim. |
 | `path_escaped` | boolean | True when `path` holds the quoted form of a name that was not valid UTF-8. Absent when false. |
 | `target_escaped` | boolean | The same for `target`. Absent when false. |
-| `skipped` | string | `unreadable` or `too_large` when the entry was recorded without content. Absent otherwise. |
+| `skipped` | string | `unreadable` or `too_large` when the entry was recorded without content; `too_large` also marks a directory that was not entered, because it is deeper than 128 levels or its path is longer than 4,096 bytes. Absent otherwise. |
 
 <!-- members: ConnectionV1 -->
 | Member | Type | Meaning |
@@ -863,6 +873,11 @@ Its diff has one `truncated` flag for every way of being incomplete. Read a v1 r
 | `dst_ip` | string | Destination address. |
 | `dst_port` | integer | Destination port. Absent for protocols without ports. |
 | `allowed` | boolean | Whether the firewall let the flow through. |
+
+`connections` is not a complete record, and schema v1 has no member that says when it is not. The firewall
+keeps allowed flows, refused TCP and UDP flows and refused flows of other protocols in three sets of 4,096
+entries each, and a flow that finds its set full is not recorded. A program in the sandbox can fill a set and
+then try destinations that will be missing from the list. They are refused all the same.
 
 <!-- members: CgroupStatsV1 -->
 | Member | Type | Meaning |

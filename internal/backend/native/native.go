@@ -33,6 +33,7 @@ import (
 	"github.com/camilbenameur/sandmeter/internal/cgroup"
 	"github.com/camilbenameur/sandmeter/internal/iox"
 	"github.com/camilbenameur/sandmeter/internal/layers"
+	"github.com/camilbenameur/sandmeter/internal/layout"
 	"github.com/camilbenameur/sandmeter/internal/netpolicy"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/internal/vnet"
@@ -46,7 +47,7 @@ type Options struct {
 	CgroupParent string
 	// IDShift is the host uid/gid that root inside the sandbox maps to; 65536
 	// ids starting there are mapped. It must match the ownership of the image
-	// layers. Default 100000.
+	// layers. Default layout.DefaultIDBase.
 	IDShift uint32
 	// OutputLimit caps captured stdout and stderr, each. Default 1 MiB.
 	OutputLimit int
@@ -60,7 +61,7 @@ func (o *Options) defaults() {
 		o.CgroupParent = cgroup.DefaultParent
 	}
 	if o.IDShift == 0 {
-		o.IDShift = 100000
+		o.IDShift = layout.DefaultIDBase
 	}
 	if o.OutputLimit == 0 {
 		o.OutputLimit = 1 << 20
@@ -107,6 +108,9 @@ func (b *Backend) Capabilities() sandbox.Capabilities {
 	if !b.host.Cgroup2 {
 		c.Notes = append(c.Notes, "cgroup v2 is not mounted at /sys/fs/cgroup")
 	}
+	if n := cgroup.SwapCaveat("/sys/fs/cgroup"); n != "" {
+		c.Notes = append(c.Notes, n)
+	}
 	if b.host.AppArmorRestrictsUserns {
 		c.Notes = append(c.Notes, "kernel.apparmor_restrict_unprivileged_userns=1: rootless mode is unavailable on this host")
 	}
@@ -147,6 +151,7 @@ func (b *Backend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox
 		}
 		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
+		netpolicy.WarnForwardBlocked(rctx, os.Stderr)
 		s.dests, s.hosts, err = netpolicy.Resolve(rctx, spec.Allow, nil)
 		if err != nil {
 			return nil, fmt.Errorf("native: resolve allowlist: %w", err)
@@ -192,19 +197,30 @@ func newID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
+// filesystem is what a sandbox needs of its layers.Stack.
+type filesystem interface {
+	Layers() (string, []string)
+	Merged() string
+	DiffBase() string
+	Snapshot() (string, error)
+	Restore(id string) error
+	Close() error
+}
+
 // Sandbox is one native sandbox.
 type Sandbox struct {
 	b     *Backend
 	id    string
 	spec  sandbox.Spec
 	dir   string
-	stack *layers.Stack
+	stack filesystem
 	dests []netpolicy.Dest
 	hosts []netpolicy.HostEntry
 
 	mu      sync.Mutex // serialises Exec, Snapshot, Restore, Stop
 	execs   int
-	stopped bool
+	closing bool // Stop was called: nothing runs on the filesystem again
+	closed  bool // the filesystem was released
 }
 
 // ID returns the sandbox ID.
@@ -223,7 +239,7 @@ func (s *Sandbox) DiffBase() string { return s.stack.DiffBase() }
 func (s *Sandbox) Snapshot(ctx context.Context) (sandbox.SnapshotID, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if s.closing {
 		return "", errors.New("native: sandbox stopped")
 	}
 	id, err := s.stack.Snapshot()
@@ -234,29 +250,33 @@ func (s *Sandbox) Snapshot(ctx context.Context) (sandbox.SnapshotID, error) {
 func (s *Sandbox) Restore(ctx context.Context, id sandbox.SnapshotID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if s.closing {
 		return errors.New("native: sandbox stopped")
 	}
 	return s.stack.Restore(string(id))
 }
 
 // Stop releases the filesystem. Nothing runs between Execs, so there is no
-// process to kill.
+// process to kill. A call that failed can be made again.
 func (s *Sandbox) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if s.closed {
 		return nil
 	}
-	s.stopped = true
-	return s.stack.Close()
+	s.closing = true
+	if err := s.stack.Close(); err != nil {
+		return err
+	}
+	s.closed = true
+	return nil
 }
 
 // Exec runs argv in fresh namespaces on top of the sandbox filesystem.
 func (s *Sandbox) Exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if s.closing {
 		return sandbox.Result{}, errors.New("native: sandbox stopped")
 	}
 	if len(argv) == 0 {
@@ -343,7 +363,7 @@ func (r *run) exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 			// The parent is host root (kuid 0), which the map above leaves out:
 			// without a setuid the child would be "nobody" in its namespace and
 			// lose every capability at execve. Become uid/gid 0 of the namespace
-			// (host 100000) and drop the supplementary groups inherited from the
+			// (the id base on the host) and drop the supplementary groups inherited from the
 			// host, which would otherwise include host gid 0.
 			Credential:                 &syscall.Credential{Uid: 0, Gid: 0, Groups: []uint32{}},
 			GidMappingsEnableSetgroups: true,

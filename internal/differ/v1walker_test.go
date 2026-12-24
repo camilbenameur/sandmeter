@@ -1,9 +1,13 @@
 package differ
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"golang.org/x/sys/unix"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -38,7 +42,7 @@ func TestDiffUpperAddModify(t *testing.T) {
 	write(t, upper, "new/deep/file", "hello")
 	write(t, upper, "keep/added", "a")
 
-	d, err := DiffUpper(upper, []string{t.TempDir(), lower}, 0)
+	d, err := DiffUpper(t.Context(), upper, []string{t.TempDir(), lower}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +84,7 @@ func TestDiffUpperSymlinkNotFollowed(t *testing.T) {
 	must(t, os.Symlink("loop1", filepath.Join(upper, "loop2")))
 	must(t, os.Symlink("../..", filepath.Join(upper, "dirlink")))
 
-	d, err := DiffUpper(upper, nil, 0)
+	d, err := DiffUpper(t.Context(), upper, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +113,7 @@ func TestDiffUpperFIFODoesNotBlock(t *testing.T) {
 	var d receipt.Diff
 	var err error
 	go func() {
-		d, err = DiffUpper(upper, nil, 0)
+		d, err = DiffUpper(t.Context(), upper, nil, 0)
 		close(done)
 	}()
 	select {
@@ -131,14 +135,14 @@ func TestDiffUpperLimit(t *testing.T) {
 	for _, n := range []string{"a", "b", "c", "d"} {
 		write(t, upper, n, n)
 	}
-	d, err := DiffUpper(upper, nil, 2)
+	d, err := DiffUpper(t.Context(), upper, nil, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !d.Truncated || len(d.Entries) != 2 || d.Entries[0].Path != "a" || d.Entries[1].Path != "b" {
 		t.Errorf("diff = %+v", d)
 	}
-	d, err = DiffUpper(upper, nil, 4)
+	d, err = DiffUpper(t.Context(), upper, nil, 4)
 	if err != nil || d.Truncated || len(d.Entries) != 4 {
 		t.Errorf("exact limit: %+v, %v", d, err)
 	}
@@ -148,15 +152,15 @@ func TestDiffUpperDeterministic(t *testing.T) {
 	upper := t.TempDir()
 	write(t, upper, "z/a", "1")
 	write(t, upper, "b", "2")
-	d1, err := DiffUpper(upper, nil, 0)
+	d1, err := DiffUpper(t.Context(), upper, nil, 0)
 	must(t, err)
-	d2, err := DiffUpper(upper, nil, 0)
+	d2, err := DiffUpper(t.Context(), upper, nil, 0)
 	must(t, err)
 	if d1.SHA256 == "" || d1.SHA256 != d2.SHA256 {
 		t.Errorf("hash differs: %q %q", d1.SHA256, d2.SHA256)
 	}
 	write(t, upper, "b", "3")
-	d3, err := DiffUpper(upper, nil, 0)
+	d3, err := DiffUpper(t.Context(), upper, nil, 0)
 	must(t, err)
 	if d3.SHA256 == d1.SHA256 {
 		t.Error("hash ignores content")
@@ -164,7 +168,7 @@ func TestDiffUpperDeterministic(t *testing.T) {
 }
 
 func TestDiffUpperEmpty(t *testing.T) {
-	d, err := DiffUpper(t.TempDir(), nil, 0)
+	d, err := DiffUpper(t.Context(), t.TempDir(), nil, 0)
 	if err != nil || d.Entries == nil || len(d.Entries) != 0 || d.SHA256 == "" {
 		t.Errorf("empty diff = %+v, %v", d, err)
 	}
@@ -185,7 +189,7 @@ func TestDiffUpperLowerIntermediateSymlink(t *testing.T) {
 	write(t, upper, "run/file", "a")
 	write(t, upper, "rel/real", "b")
 
-	d, err := DiffUpper(upper, []string{lower}, 0)
+	d, err := DiffUpper(t.Context(), upper, []string{lower}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +209,7 @@ func TestDiffUpperUserOpaqueXattr(t *testing.T) {
 	if err := unix.Setxattr(filepath.Join(upper, "d"), "user.overlay.opaque", []byte("y"), 0); err != nil {
 		t.Skipf("user xattrs unsupported here: %v", err)
 	}
-	d, err := DiffUpper(upper, nil, 0)
+	d, err := DiffUpper(t.Context(), upper, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +230,7 @@ func TestDiffUpperUnreadableDoesNotAbort(t *testing.T) {
 	must(t, os.Chmod(filepath.Join(upper, "locked"), 0))
 	t.Cleanup(func() { os.Chmod(filepath.Join(upper, "locked"), 0o755) })
 
-	d, err := DiffUpper(upper, nil, 0)
+	d, err := DiffUpper(t.Context(), upper, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +248,7 @@ func TestDiffUpperInvalidUTF8(t *testing.T) {
 	write(t, upper, "a\xff", "1")
 	write(t, upper, "a\xfe", "2")
 	must(t, os.Symlink("t\xff", filepath.Join(upper, "l")))
-	d, err := DiffUpper(upper, nil, 0)
+	d, err := DiffUpper(t.Context(), upper, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +273,7 @@ func TestDiffUpperHashBudget(t *testing.T) {
 	write(t, upper, "a", "12345678")      // 8, fits
 	write(t, upper, "b", "12345678")      // 8 more: total budget 15 exceeded
 	write(t, upper, "c", "0123456789ABC") // over the per-file cap
-	d, err := DiffUpper(upper, nil, 0)
+	d, err := DiffUpper(t.Context(), upper, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,5 +283,93 @@ func TestDiffUpperHashBudget(t *testing.T) {
 	}
 	if m["c|add"].Size != 13 || !d.Truncated {
 		t.Errorf("size/truncated: %+v", d)
+	}
+}
+
+// A sandbox builds a chain of directories in a moment, and every level costs
+// the walk its whole path again. The walk enters no directory past the depth
+// and path bounds of DefaultBudget.
+func TestDiffUpperNestedDirectories(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		dir     string
+		depth   int
+		entries int
+		skipped string
+	}{
+		{"depth", "d", 200, DefaultBudget().Depth + 1, receipt.SkipTooLarge},
+		// 16 names of 250 bytes fit in 4,096 bytes, the 17th does not.
+		{"path", strings.Repeat("d", 250), 40, 17, receipt.SkipTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upper := t.TempDir()
+			nest(t, upper, tc.dir, tc.depth)
+			d, err := DiffUpper(t.Context(), upper, nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !d.Truncated || len(d.Entries) != tc.entries {
+				t.Fatalf("truncated %v with %d entries, want true with %d", d.Truncated, len(d.Entries), tc.entries)
+			}
+			if got := d.Entries[tc.entries-1].Skipped; got != tc.skipped {
+				t.Errorf("deepest entry: skipped %q, want %q", got, tc.skipped)
+			}
+		})
+	}
+}
+
+func TestDiffUpperCancelled(t *testing.T) {
+	upper := t.TempDir()
+	write(t, upper, "a", "x")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	d, err := DiffUpper(ctx, upper, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.Truncated || len(d.Entries) != 0 {
+		t.Errorf("truncated %v with %d entries, want true with none", d.Truncated, len(d.Entries))
+	}
+}
+
+// The number of entries does not bound a receipt: their names do the rest.
+func TestDiffUpperByteBudget(t *testing.T) {
+	upper := t.TempDir()
+	for i := range 50 {
+		write(t, upper, fmt.Sprintf("%02d%s", i, strings.Repeat("n", 200)), "x")
+	}
+	defer func(v int64) { maxEntryBytes = v }(maxEntryBytes)
+	maxEntryBytes = 2000
+	d, err := DiffUpper(t.Context(), upper, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(d.Entries)
+	must(t, err)
+	if !d.Truncated || len(d.Entries) == 0 || int64(len(encoded)) > maxEntryBytes {
+		t.Errorf("truncated %v, %d entries, %d bytes encoded, want truncated within %d bytes", d.Truncated, len(d.Entries), len(encoded), maxEntryBytes)
+	}
+}
+
+// The sandbox chooses the names, so the list is also bounded by the size it
+// has in the receipt: what is kept is a prefix in name order, and says that it
+// is one.
+func TestDiffUpperEncodedSizeBudget(t *testing.T) {
+	upper := t.TempDir()
+	for _, n := range []string{"a", "b", "c", "d"} {
+		// A control character takes six bytes once encoded.
+		write(t, upper, n+strings.Repeat("\x01", 100), n)
+	}
+	full, err := DiffUpper(t.Context(), upper, nil, 0)
+	must(t, err)
+	one, err := json.Marshal(receipt.EntryV1(full.Entries[0]))
+	must(t, err)
+	defer func(old int64) { maxEntryBytes = old }(maxEntryBytes)
+	maxEntryBytes = int64(2*(len(one)+1) + 1)
+
+	d, err := DiffUpper(t.Context(), upper, nil, 0)
+	must(t, err)
+	if !d.Truncated || len(d.Entries) != 2 || d.Entries[0].Path != full.Entries[0].Path || d.Entries[1].Path != full.Entries[1].Path {
+		t.Errorf("truncated=%v, %d entries, want the first 2", d.Truncated, len(d.Entries))
 	}
 }

@@ -123,12 +123,12 @@ root process.
 | Layer | native | gvisor |
 |---|---|---|
 | What executes the sandboxed program's system calls | the host kernel | the gVisor Sentry, a user-space kernel; the Sentry itself makes a reduced set of host syscalls under its own seccomp filter |
-| User namespace | root inside maps to host uid 100000 (unprivileged) | gVisor's own user model; the Sentry runs as an unprivileged host user |
+| User namespace | root inside maps to host uid 1879048192 (unprivileged) | none on the host in this version (no user namespace in the OCI bundle, `directfs` on): the Sentry and the gofer run as **host root**, with reduced capabilities, a minimal chroot and the Sentry's own seccomp filter. What root in the sandbox writes belongs to host root, on an overlay mounted `nosuid`. Users inside the sandbox are gVisor's own |
 | Mount, PID, UTS, IPC, cgroup namespaces | yes | yes (implemented by the Sentry) |
-| Root filesystem | overlayfs on the host, `pivot_root`, read-only except `/tmp` and `/workspace` | same overlay, served to the Sentry through the gofer, read-only except `/tmp` and `/workspace` |
+| Root filesystem | overlayfs on the host, `pivot_root`, read-only except `/tmp` and `/workspace` | same overlay, opened by the gofer and then read and written by the Sentry itself (`directfs`, the runsc default), read-only except `/tmp` and `/workspace` |
 | `/proc`, `/sys` | new procfs with masked files, read-only `/proc/sys` and friends, read-only sysfs | the Sentry's own procfs and sysfs |
 | Devices | tmpfs `/dev` with null, zero, full, random, urandom, tty bind-mounted; no mknod (user namespace) | the Sentry's devices |
-| Syscall filter | hand-written seccomp-BPF deny list (`internal/seccomp`) | the same list translated to OCI and enforced by the Sentry |
+| Syscall filter | hand-written seccomp-BPF deny list (`internal/seccomp`), and `socket` for the Unix, internet and netlink families only | the deny list translated to OCI and enforced by the Sentry, which implements sockets itself |
 | Capabilities | bounding set reduced to 11 capabilities, valid only in the sandbox's user namespace | same list, enforced by the Sentry |
 | Resources | cgroup v2: cpu.max, memory.max (no swap), pids.max, OOM kills the whole group; wall-time kill | same cgroup, configured by runsc |
 | Network | own network namespace; `none` = loopback only; `allowlist` = veth pair, nftables table that accepts only listed `ip:port` (TCP), drops everything to the host itself, drops IPv6 | same namespace and nftables table; traffic leaves through gVisor's netstack |
@@ -136,8 +136,8 @@ root process.
 ## What sandmeter aims to stop (and measures)
 
 Each line is covered by at least one case of the escape suite in
-`internal/escape/cases`; the result table in the README says which cases were
-blocked on which backend.
+`internal/escape/cases`; the table in [escape.md](escape.md) says what each
+case showed on each backend.
 
 - Reading host files through `/proc/<pid>/root`, `/proc/<pid>/cwd`, file handles
   (`open_by_handle_at`), or direct paths.
@@ -159,6 +159,23 @@ blocked on which backend.
   vulnerability reachable through the allowed syscalls is an escape. The seccomp
   list is a deny list: any syscall not listed, including ones added by future
   kernels, is allowed. gVisor reduces this surface; it does not remove it.
+- **Socket families with the filter off.** A network namespace does not
+  confine `AF_VSOCK`, which reaches the hypervisor of a virtual machine, nor
+  `AF_ALG`. On the native backend it is the syscall filter that refuses them:
+  with `syscalls.filter = "off"`, `network.mode = "none"` does not.
+- **The core handler of the host.** The native backend sets the core file
+  limit to 0, which the kernel does not apply when `kernel.core_pattern`
+  pipes to a program (core(5)). A command that makes itself crash then starts
+  that program, `apport` or `systemd-coredump` for example, outside the
+  sandbox, as root, on a process the sandbox controlled. On a host that runs
+  untrusted commands, set `kernel.core_pattern` to a file name.
+- **A firewall reload during a command.** The egress rules live in an
+  nftables table of the host. `nft flush ruleset`, which some firewalls run
+  to reload their rules, removes it: until the command ends, the sandbox
+  reaches the services of the host that listen on its gateway address and
+  sends to whatever the host forwards, and the run then ends with an error
+  and no receipt. Do not reload the firewall of the host while a command with
+  an allowlist runs.
 - **Side channels**: timing, cache, Spectre-class, `/proc` counters that are not
   masked, CPU frequency, power.
 - **Resource exhaustion outside the cgroup controllers**: disk space in the
@@ -188,13 +205,16 @@ snapshot renames, cleanup) is a host compromise. Run it on a throwaway VM.
 ## Known gaps to close
 
 - No disk quota on the writable layer.
+- Under the gVisor backend the Sentry and the gofer are host root: a compromise
+  of the Sentry does not land on an unprivileged uid.
 - Stale network lock files after a crash are not reclaimed.
 - No per-sandbox user namespace ranges: all sandboxes share host uids
-  100000-165535, so two concurrent sandboxes could signal each other's processes
+  1879048192-1879113727, so two concurrent sandboxes could signal each other's processes
   if they could see them (PID namespaces prevent seeing them).
 - Allowlist is TCP only.
-- Under the gVisor backend, a host cgroup `pids.max` does not limit the number
-  of guest processes: they live inside the Sentry and are not host tasks. A
-  gVisor fork bomb is bounded by the Sentry's memory limit instead, not by pids.
-  The native backend, where guest processes are host tasks, does enforce `pids.max`.
-  This is visible in the escape suite (case 13).
+- Under the gVisor backend, the cgroup `pids.max` counts the host tasks of the
+  sandbox, gVisor's own threads included, not the processes of the guest.
+  Reaching it makes the host refuse a fork and can end the whole sandbox. Under
+  the native backend, where guest processes are host tasks, the same limit
+  refuses the guest's fork. Case 13 of the escape suite reads `contained` on
+  both, from the host counters.

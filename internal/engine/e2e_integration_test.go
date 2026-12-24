@@ -17,6 +17,7 @@ import (
 	"github.com/camilbenameur/sandmeter/internal/backend/native"
 	"github.com/camilbenameur/sandmeter/internal/hidden"
 	"github.com/camilbenameur/sandmeter/internal/image"
+	"github.com/camilbenameur/sandmeter/internal/layout"
 	"github.com/camilbenameur/sandmeter/internal/prototype/policy"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/receipt"
@@ -63,7 +64,7 @@ func newTestEngine(t *testing.T) (*Engine, ed25519.PublicKey) {
 		bs["gvisor"] = gvisor.New(gvisor.Options{StateDir: filepath.Join(state, "gvisor")})
 	}
 	return &Engine{
-		Store:      &image.Store{Root: filepath.Join(home, "images"), IDShift: 100000},
+		Store:      &image.Store{Root: filepath.Join(home, "images"), IDShift: layout.DefaultIDBase},
 		Backends:   bs,
 		Key:        priv,
 		ReceiptDir: t.TempDir(),
@@ -135,6 +136,24 @@ func TestEchoAndReceipt(t *testing.T) {
 	})
 }
 
+func TestExitStatus(t *testing.T) {
+	e, pub := newTestEngine(t)
+	forEachBackend(t, e, func(t *testing.T, backend string) {
+		s := start(t, e, backend, policy.Default())
+		o := runOK(t, s, "sh", "-c", "exit 7")
+		if o.Result.ExitCode != 7 {
+			t.Fatalf("exit %d, want 7; stderr %q", o.Result.ExitCode, o.Result.Stderr)
+		}
+		rec, err := receipt.Verify(o.Envelope, pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.ExitCode != 7 {
+			t.Errorf("the receipt says exit %d, want 7", rec.ExitCode)
+		}
+	})
+}
+
 func TestReadOnlyRoot(t *testing.T) {
 	e, _ := newTestEngine(t)
 	forEachBackend(t, e, func(t *testing.T, backend string) {
@@ -173,6 +192,42 @@ func TestSnapshotRestore(t *testing.T) {
 	})
 }
 
+// TestSnapshotChain takes a second snapshot on top of the first: the second
+// must still hold what only the first one has, and the first stays restorable.
+func TestSnapshotChain(t *testing.T) {
+	e, _ := newTestEngine(t)
+	forEachBackend(t, e, func(t *testing.T, backend string) {
+		s := start(t, e, backend, policy.Default())
+		snapshot := func(script string) string {
+			runOK(t, s, "sh", "-c", script)
+			id, err := s.Snapshot(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}
+		first := snapshot("echo a > /workspace/a; echo one > /workspace/f")
+		second := snapshot("echo b > /workspace/b; echo two > /workspace/f")
+		runOK(t, s, "sh", "-c", "rm -f /workspace/a /workspace/b; echo three > /workspace/f")
+
+		for _, tc := range []struct {
+			id   string
+			want string
+		}{
+			{second, "a b f\ntwo"},
+			{first, "a f\none"},
+		} {
+			if err := s.Restore(context.Background(), tc.id); err != nil {
+				t.Fatal(err)
+			}
+			o := runOK(t, s, "sh", "-c", "cd /workspace && echo *; cat f")
+			if got := strings.TrimSpace(string(o.Result.Stdout)); got != tc.want {
+				t.Errorf("after restore to %s: %q, want %q", tc.id, got, tc.want)
+			}
+		}
+	})
+}
+
 func TestLimits(t *testing.T) {
 	e, _ := newTestEngine(t)
 	forEachBackend(t, e, func(t *testing.T, backend string) {
@@ -194,6 +249,18 @@ func TestLimits(t *testing.T) {
 		}
 		if o.Result.Stats.MemoryPeakBytes > 64<<20*105/100 {
 			t.Fatalf("memory peak %d over the limit", o.Result.Stats.MemoryPeakBytes)
+		}
+
+		p = policy.Default()
+		p.Limits.CPU = 0.2
+		p.Limits.Wall = "5s"
+		s = start(t, e, backend, p)
+		// A loop that never waits takes a whole CPU where nothing holds it
+		// back: at a fifth of one it stays well under half of the run.
+		o = runOK(t, s, "sh", "-c", "while :; do :; done")
+		used := time.Duration(o.Result.Stats.CPUUsageUsec) * time.Microsecond
+		if o.Result.Killed != "wall-timeout" || used <= 0 || used > o.Result.Duration/2 {
+			t.Fatalf("busy loop: killed %q, %v of CPU in %v", o.Result.Killed, used, o.Result.Duration)
 		}
 	})
 }
@@ -236,6 +303,46 @@ func TestNetworkAllowlist(t *testing.T) {
 		}
 		if !sawAllowed || !sawDenied {
 			t.Fatalf("connection log %+v", o.Result.Connections)
+		}
+	})
+}
+
+// TestHardening holds a sandboxed command to what the README and the threat
+// model promise about it: a syscall filter, no_new_privs, the short list of
+// capabilities and, on the native backend, the masks of /proc.
+func TestHardening(t *testing.T) {
+	e, _ := newTestEngine(t)
+	forEachBackend(t, e, func(t *testing.T, backend string) {
+		s := start(t, e, backend, policy.Default())
+		o := runOK(t, s, "grep", "-E", "^(CapBnd|NoNewPrivs|Seccomp):", "/proc/self/status")
+		got := map[string]string{}
+		for _, line := range strings.Split(string(o.Result.Stdout), "\n") {
+			if f := strings.Fields(line); len(f) == 2 {
+				got[f[0]] = f[1]
+			}
+		}
+		for field, want := range map[string]string{
+			// CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL, SETGID, SETUID,
+			// SETPCAP, NET_BIND_SERVICE, SYS_CHROOT and AUDIT_WRITE.
+			"CapBnd:":     "00000000200405fb",
+			"NoNewPrivs:": "1",
+			"Seccomp:":    "2",
+		} {
+			if got[field] != want {
+				t.Errorf("%s %q, want %q (stderr %q)", field, got[field], want, o.Result.Stderr)
+			}
+		}
+		// gVisor serves a /proc of its own: there is no host file to mask.
+		if backend != "native" {
+			return
+		}
+		o = runOK(t, s, "sh", "-c",
+			`for f in kallsyms kcore keys sched_debug sysrq-trigger timer_list; do
+				if [ -e /proc/$f ] && [ ! -c /proc/$f ]; then echo "unmasked /proc/$f"; fi
+			done
+			awk '$5 ~ /^\/proc\/(bus|fs|irq|sys)$/ && $6 ~ /^ro(,|$)/ { print "ro", $5 }' /proc/self/mountinfo | sort`)
+		if want := "ro /proc/bus\nro /proc/fs\nro /proc/irq\nro /proc/sys\n"; string(o.Result.Stdout) != want {
+			t.Errorf("masks of /proc: %q, want %q (stderr %q)", o.Result.Stdout, want, o.Result.Stderr)
 		}
 	})
 }

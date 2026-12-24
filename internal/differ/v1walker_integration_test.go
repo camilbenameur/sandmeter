@@ -24,7 +24,7 @@ func TestDiffUpperWhiteout(t *testing.T) {
 	if err := unix.Mknod(filepath.Join(upper, "gone"), unix.S_IFCHR|0o600, 0); err != nil {
 		t.Fatal(err)
 	}
-	d, err := DiffUpper(upper, []string{lower}, 0)
+	d, err := DiffUpper(t.Context(), upper, []string{lower}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestDiffUpperOpaque(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, err := DiffUpper(upper, []string{lower}, 0)
+	d, err := DiffUpper(t.Context(), upper, []string{lower}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

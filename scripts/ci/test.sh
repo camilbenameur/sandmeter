@@ -574,15 +574,22 @@ if [ "$1" = sleep ] && [ -n "${FAKE_IGNORE_HUP:-}" ]; then
   trap '' HUP
   exec "$@"
 fi
-if [ "$1" = sleep ] && [ -n "${FAKE_EXIT_ON_HUP:-}" ]; then
-  # From the second command on (the first is the one SIGKILL ends): a client
-  # that answers SIGHUP by exiting normally, leaving its command behind.
+if [ "$1" = sleep ]; then
+  # The first sleep is the one SIGKILL ends: the client is the sleep. SIGHUP
+  # comes with the second one.
   echo x >> "$FAKE_LOG.sleeps"
   if [ "$(wc -l < "$FAKE_LOG.sleeps")" -ge 2 ]; then
-    trap 'exit 0' HUP
+    # A client answers SIGHUP by ending its command and reporting that it was
+    # killed. One that exits normally leaves its command behind.
     "$@" &
-    wait $!
-    exit 0
+    child=$!
+    if [ -n "${FAKE_EXIT_ON_HUP:-}" ]; then
+      trap 'exit 0' HUP
+    else
+      trap 'kill -KILL "$child"; exit 137' HUP
+    fi
+    wait "$child"
+    exit $?
   fi
 fi
 exec "$@"
@@ -609,7 +616,7 @@ case "$1" in
 esac
 EOF
 chmod +x "$kt"/path/sudo "$kt"/bin/*
-# The cases below start commands that must die of SIGHUP. Where this test
+# The cases below start commands that must receive SIGHUP. Where this test
 # run itself ignores SIGHUP (it was started under nohup), they cannot.
 hup_ignored=$(( 0x$(awk '/^SigIgn:/ { print $2 }' /proc/$$/status) & 1 ))
 expect "kill-tests: a shell that ignores SIGHUP is refused" 1 "SIGHUP is ignored in this shell" \
@@ -637,7 +644,7 @@ expect "kill-tests: a direct mode that fails is a failure, not an absent gate" 1
 expect "kill-tests: a run command that is a usage error is absent" 127 "do not have this command yet" killtests FAKE_RUN_STATUS=2 'FAKE_RUN_MESSAGE=sandmeter: usage'
 expect "kill-tests: a host that is not as it was" 1 "the host is not as it was before the command" killtests FAKE_DIFF_STATUS=1
 expect "kill-tests: a client that ignores SIGHUP" 1 "the client was still there 4 s after SIGHUP" killtests FAKE_IGNORE_HUP=1
-expect "kill-tests: a client that ends by itself instead of by SIGHUP" 1 "it did not end by the signal" killtests FAKE_EXIT_ON_HUP=1
+expect "kill-tests: a client that ends by itself instead of because of SIGHUP" 1 "it did not end because of the signal" killtests FAKE_EXIT_ON_HUP=1
 expect "kill-tests: a command that never ran does not make a clean host" 1 "the command did not run: head received" killtests FAKE_NO_WORKLOAD=1
 fi
 expect "quickstart: refuses to run outside CI" 1 "refusing to run outside CI" env -u CI "$here/quickstart.sh"

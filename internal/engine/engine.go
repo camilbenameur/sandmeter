@@ -121,6 +121,7 @@ func (e *Engine) Start(ctx context.Context, backend, imageRef string, p policy.P
 	for _, o := range opts {
 		o(&spec)
 	}
+	spec.Env = withHome(spec.Env)
 	sb, err := b.Start(ctx, spec)
 	if err != nil {
 		return nil, err
@@ -170,6 +171,18 @@ func imageEnv(env []string) []string {
 	return append([]string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}, env...)
 }
 
+// withHome gives a command the HOME that tools expect when neither the image
+// nor the session sets one: the commands run as root. It looks after the
+// session's own variables were added, so that it never doubles one of them.
+func withHome(env []string) []string {
+	for _, e := range env {
+		if strings.HasPrefix(e, "HOME=") {
+			return env
+		}
+	}
+	return append(env[:len(env):len(env)], "HOME=/root")
+}
+
 // Output is the outcome of one Run.
 type Output struct {
 	Result      sandbox.Result
@@ -189,7 +202,7 @@ func (s *Session) Run(ctx context.Context, argv []string) (Output, error) {
 	if err != nil {
 		return Output{Result: res}, err
 	}
-	rec, err := s.receipt(argv, res, started, finished)
+	rec, err := s.receipt(ctx, argv, res, started, finished)
 	if err != nil {
 		return Output{Result: res}, err
 	}
@@ -203,14 +216,27 @@ func (s *Session) Run(ctx context.Context, argv []string) (Output, error) {
 			return out, err
 		}
 		out.ReceiptPath = filepath.Join(s.e.ReceiptDir, fmt.Sprintf("%s-%d.json", s.ID, s.count))
-		if err := os.WriteFile(out.ReceiptPath, env, 0o644); err != nil {
+		if err := writeNewFile(out.ReceiptPath, env); err != nil {
 			return out, err
 		}
 	}
 	return out, nil
 }
 
-func (s *Session) receipt(argv []string, res sandbox.Result, started, finished time.Time) (receipt.Receipt, error) {
+// writeNewFile writes data to path, which must not exist. The name of a
+// receipt can be guessed and its directory may be one that another user
+// writes to: O_EXCL and O_NOFOLLOW keep root from writing through a link
+// planted there.
+func writeNewFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Close())
+}
+
+func (s *Session) receipt(ctx context.Context, argv []string, res sandbox.Result, started, finished time.Time) (receipt.Receipt, error) {
 	// The policy is signed in its frozen v1 form, and its hash below is
 	// taken over those very bytes. What a v1 receipt says about its policy
 	// then stays readable and checkable whatever policy.Policy becomes.
@@ -219,9 +245,14 @@ func (s *Session) receipt(argv []string, res sandbox.Result, started, finished t
 		return receipt.Receipt{}, err
 	}
 	var diff receipt.Diff
+	// A command that was cancelled still has its changes listed, within the
+	// walker's budgets: a cancel cuts the diff only when it comes later.
+	if ctx.Err() != nil {
+		ctx = context.WithoutCancel(ctx)
+	}
 	if l, ok := s.sb.(sandbox.Layered); ok {
 		upper, lowers := l.Layers()
-		diff, err = differ.DiffUpper(upper, lowers, DiffLimit)
+		diff, err = differ.DiffUpper(ctx, upper, lowers, DiffLimit)
 		if err != nil {
 			return receipt.Receipt{}, fmt.Errorf("diff: %w", err)
 		}
@@ -282,12 +313,20 @@ func (s *Session) Restore(ctx context.Context, id string) error {
 	return s.sb.Restore(ctx, sandbox.SnapshotID(id))
 }
 
-// Stop releases the sandbox.
+// Stop releases the sandbox. It waits for a run in progress, its diff and
+// receipt included: releasing the writable layer while it is being read
+// would sign a diff with part of the changes missing. A session whose sandbox
+// could not be released stays known to the engine, so Stop can be retried.
 func (s *Session) Stop(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.sb.Stop(ctx); err != nil {
+		return err
+	}
 	s.e.mu.Lock()
 	delete(s.e.sessions, s.ID)
 	s.e.mu.Unlock()
-	return s.sb.Stop(ctx)
+	return nil
 }
 
 func sha(b []byte) string {

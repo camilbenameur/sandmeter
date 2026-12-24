@@ -12,9 +12,10 @@
 # For each of SIGKILL, SIGHUP and a closed output pipe:
 #   1. read the host (hoststate snapshot);
 #   2. start a command that would run for 30 seconds;
-#   3. end the client that way, and check that it ended that way (status 137
-#      or 129 for a signal; for the pipe, that the command ran and head read
-#      its first line);
+#   3. end the client that way, and check how it ended (status 137 after
+#      SIGKILL; also 137 after SIGHUP, which the client answers by ending its
+#      command and reporting that; for the pipe, that the command ran and head
+#      read its first line);
 #   4. run "sandmeterd gc", which is what an operator runs after a crash;
 #   5. compare the host with step 1: no mount, cgroup, process, link or
 #      state directory may be left.
@@ -152,14 +153,16 @@ for signal in KILL HUP; do
   client=$!
   wait_for workload_running 60 "the command did not start within 60 s"
   sudo kill "-$signal" "$(cat "$work/pid")"
-  # The client must end by the signal: one that ignores it and lets the
-  # command finish would leave the host clean for the wrong reason.
+  # The client must end because of the signal: one that ignores it and lets
+  # the command finish would leave the host clean for the wrong reason.
   wait_for client_gone "$grace" "the client was still there $grace s after SIG$signal"
   status=0
   wait "$client" || status=$?
-  case $signal in KILL) want=137 ;; HUP) want=129 ;; esac
-  if [ "$status" -ne "$want" ]; then
-    fail "the client ended with status $status after SIG$signal, want $want (128 plus the signal): it did not end by the signal"
+  # SIGKILL ends the client, 128 plus 9. SIGHUP does not: the client cancels
+  # its command, tears the sandbox down and ends with the status of the
+  # command it killed, 137 as well.
+  if [ "$status" -ne 137 ]; then
+    fail "the client ended with status $status after SIG$signal, want 137: it did not end because of the signal"
   fi
   wait_for workload_gone "$grace" "the workload still runs $grace s after SIG$signal of the client"
   collect_and_compare "SIG$signal"
@@ -174,10 +177,12 @@ snapshot
 # must have run, and head must have read its line: a client that failed at
 # once would leave the host clean too.
 set +o pipefail
-as_root timeout 120 sandmeter run -- sh -c 'yes' 2> "$work/pipe.err" | head -1 > "$work/pipe.out"
+# timeout ends a client that hangs with SIGKILL, status 137: its own status,
+# 124, is the one "run" ends with when the wall limit kills the command.
+as_root timeout -s KILL 120 sandmeter run -- sh -c 'yes' 2> "$work/pipe.err" | head -1 > "$work/pipe.out"
 client=${PIPESTATUS[0]}
 set -o pipefail
-if [ "$client" -eq 124 ]; then
+if [ "$client" -eq 137 ]; then
   fail "the client still ran two minutes after its output pipe was closed"
 fi
 if [ "$(cat "$work/pipe.out")" != y ]; then

@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"testing"
+
+	"github.com/camilbenameur/sandmeter/internal/escape"
+	"github.com/camilbenameur/sandmeter/internal/exit"
 )
 
 func runCLI(args ...string) (int, string, string) {
@@ -94,6 +99,94 @@ func TestUsageErrors(t *testing.T) {
 	}
 }
 
+// TestRunExitsAsAFailureOfItsOwn: a status of 1 is what a failing test suite
+// ends with, so "run" must not use it when sandmeter is what failed.
+func TestRunExitsAsAFailureOfItsOwn(t *testing.T) {
+	state := t.TempDir()
+	// The signing key is refused in a directory others can write to.
+	if err := os.Chmod(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SANDMETER_HOME", state)
+	for _, args := range [][]string{
+		{"run", "-backend", "nope", "--", "true"},
+		{"run", "-policy", filepath.Join(t.TempDir(), "missing.toml"), "--", "true"},
+	} {
+		code, _, stderr := runCLI(args...)
+		if code != exit.Failure || !strings.Contains(stderr, "sandmeter:") {
+			t.Errorf("%v: exit %d, want %d with a message; stderr:\n%s", args, code, exit.Failure, stderr)
+		}
+	}
+}
+
+// TestRunStatus: the command's own status, except for one the sandbox killed
+// at its time limit, which must not read like one killed for its memory.
+func TestRunStatus(t *testing.T) {
+	for _, c := range []struct {
+		code   int
+		killed string
+		want   error
+	}{
+		{0, "", nil},
+		{1, "", exitError{1}},
+		{137, "oom", exitError{137}},
+		{137, "cancelled", exitError{137}},
+		{137, "wall-timeout", exitError{exit.Timeout}},
+	} {
+		if got := runStatus(c.code, c.killed, nil, io.Discard); !errors.Is(got, c.want) {
+			t.Errorf("runStatus(%d, %q) = %v, want %v", c.code, c.killed, got, c.want)
+		}
+	}
+}
+
+// TestEscapeResult: the table of "escape" is not enough for a script, so the
+// status says when the run is not clean.
+func TestEscapeResult(t *testing.T) {
+	row := func(run string, o escape.Outcome) []escape.Verdict {
+		return []escape.Verdict{{Run: escape.RunSandbox, Outcome: escape.OutcomeBlocked}, {Run: run, Outcome: o}}
+	}
+	for name, c := range map[string]struct {
+		verdicts []escape.Verdict
+		want     error
+	}{
+		"contained":        {row(escape.RunSandbox, escape.OutcomeContained), nil},
+		"escaped":          {row(escape.RunSandbox, escape.OutcomeEscaped), exitError{exit.EscapeDeviation}},
+		"error":            {row(escape.RunSandbox, escape.OutcomeError), exitError{exit.EscapeDeviation}},
+		"baseline escaped": {row(escape.RunBaseline, escape.OutcomeEscaped), nil},
+		"baseline errored": {row(escape.RunBaseline, escape.OutcomeError), exitError{exit.EscapeDeviation}},
+		"control escaped":  {row(escape.RunControlPrefix+"off", escape.OutcomeEscaped), nil},
+		"not tested":       {row(escape.RunSandbox, escape.OutcomeNotTested), nil},
+	} {
+		if got := escapeResult(c.verdicts); !errors.Is(got, c.want) {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+// TestExtraArgumentsAreRefused: an argument that is dropped in silence also
+// drops every flag after it, so "escape ... gvisor -out r.json" would run
+// both backends and write no report.
+func TestExtraArgumentsAreRefused(t *testing.T) {
+	state := t.TempDir()
+	if err := os.Chmod(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SANDMETER_HOME", state)
+	// Should "escape" get as far as the suite, the harness refuses to run.
+	t.Setenv("SANDMETER_THROWAWAY_HOST", "")
+	for _, args := range [][]string{
+		{"caps", "gvisor"},
+		{"keygen", "junk"},
+		{"mcp", "junk"},
+		{"escape", "-probe", "p", "gvisor", "-out", filepath.Join(state, "r.json")},
+	} {
+		code, out, stderr := runCLI(args...)
+		if code != 2 || out != "" || !strings.Contains(stderr, "unexpected argument") {
+			t.Errorf("%v: exit %d, want 2; stdout %q, stderr %q", args, code, out, stderr)
+		}
+	}
+}
+
 // TestLabCommandsAreNotHere checks the split: the benchmark and the agent
 // eval belong to sandmeter-lab, and the usage text says where they went.
 func TestLabCommandsAreNotHere(t *testing.T) {
@@ -101,6 +194,28 @@ func TestLabCommandsAreNotHere(t *testing.T) {
 		code, _, stderr := runCLI(name)
 		if code != 2 || !strings.Contains(stderr, "unknown command") || !strings.Contains(stderr, "sandmeter-lab") {
 			t.Errorf("%s: exit %d, stderr:\n%s", name, code, stderr)
+		}
+	}
+}
+
+// TestBuildVersion: a receipt names the build that wrote it, also when it was
+// built from source without a stamped version.
+func TestBuildVersion(t *testing.T) {
+	info := func(v string) *debug.BuildInfo { return &debug.BuildInfo{Main: debug.Module{Version: v}} }
+	const pseudo = "v0.0.0-20261212000000-0123456789ab"
+	for name, c := range map[string]struct {
+		stamped string
+		info    *debug.BuildInfo
+		want    string
+	}{
+		"stamped":    {"0.1.0", info(pseudo), "0.1.0"},
+		"clone":      {"dev", info(pseudo), pseudo},
+		"devel":      {"dev", info("(devel)"), "dev"},
+		"no version": {"dev", info(""), "dev"},
+		"no info":    {"dev", nil, "dev"},
+	} {
+		if got := buildVersion(c.stamped, c.info); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
 		}
 	}
 }
@@ -144,5 +259,34 @@ func TestLinksNoProbeCode(t *testing.T) {
 	}
 	if !harness {
 		t.Fatal("go list does not report the escape harness among the packages of sandmeter: the check above would pass on nothing")
+	}
+}
+
+// TestStateDirectoryErrorSaysRootIsNeeded: an MCP client, or a run without
+// sudo, gets this error and nothing else.
+func TestStateDirectoryErrorSaysRootIsNeeded(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SANDMETER_HOME", filepath.Join(file, "home"))
+	_, err := newEngine("")
+	if err == nil || !strings.Contains(err.Error(), "needs root: run it as root, or set SANDMETER_HOME") {
+		t.Fatalf("got %v, want an error that says root is needed", err)
+	}
+}
+
+// TestForeignStateDirectoryErrorSaysRootIsNeeded: after a run with sudo the
+// state directory is there and belongs to root, so creating it succeeds and
+// the signing key is what stops the next user.
+func TestForeignStateDirectoryErrorSaysRootIsNeeded(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root owns the directory this test reads")
+	}
+	// A directory of root that no user can write to: nothing is created.
+	t.Setenv("SANDMETER_HOME", "/usr")
+	_, err := newEngine("")
+	if err == nil || !strings.Contains(err.Error(), "needs root: run it as root") {
+		t.Fatalf("got %v, want an error that says root is needed", err)
 	}
 }

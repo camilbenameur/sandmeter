@@ -129,10 +129,30 @@ func report(t *testing.T, v []escape.Verdict) string {
 	return path
 }
 
+// expectation writes a file that expects, on every host, what the verdicts
+// say. The made-up cases of these tests are not the ones of the committed
+// file, which the gate reads when it is not given another.
+func expectation(t *testing.T, v []escape.Verdict) string {
+	t.Helper()
+	var rows []escape.Expectation
+	for _, r := range v {
+		rows = append(rows, escape.Expectation{Mode: escape.ModeLegacyRoot, Backend: r.Backend, Run: r.Run, Case: r.CaseID, Outcome: r.Outcome, Source: r.Source})
+	}
+	data, err := json.Marshal(escape.Expected{Schema: escape.ExpectedSchema, Hosts: map[string][]escape.Expectation{escape.AnyHost: rows}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "expected.json")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestGatePassesACleanRunAndPublishesTheReport(t *testing.T) {
-	r := report(t, append(verdicts(escape.OutcomeBlocked, escape.OutcomeContained, escape.OutcomeNotTested),
-		verdictsOn("gvisor", escape.OutcomeBlocked, escape.OutcomeContained, escape.OutcomeNotTested)...))
-	stderr, status, out := gate(t, "FAKE_REPORT="+r)
+	v := append(verdicts(escape.OutcomeBlocked, escape.OutcomeContained, escape.OutcomeNotTested),
+		verdictsOn("gvisor", escape.OutcomeBlocked, escape.OutcomeContained, escape.OutcomeNotTested)...)
+	stderr, status, out := gate(t, "FAKE_REPORT="+report(t, v), "ESCAPE_EXPECT="+expectation(t, v))
 	if status != 0 {
 		t.Fatalf("status %d, stderr:\n%s", status, stderr)
 	}
@@ -179,6 +199,31 @@ func TestGateFailsWhenTheSuiteFails(t *testing.T) {
 	}
 }
 
+// TestGateChecksTheReportWhenTheSuiteFoundADeviation: "sandmeter escape"
+// exits 5 when a case escaped or ended in error. That report is the evidence:
+// it must still be published and read by the checker, and the job must fail.
+func TestGateChecksTheReportWhenTheSuiteFoundADeviation(t *testing.T) {
+	for name, c := range map[string]struct {
+		outcome escape.Outcome
+		want    string
+	}{
+		"the checker agrees":     {escape.OutcomeEscaped, "escaped"},
+		"the checker finds none": {escape.OutcomeBlocked, ""},
+	} {
+		r := report(t, verdicts(c.outcome))
+		stderr, status, out := gate(t, "FAKE_REPORT="+r, "FAKE_STATUS=5", "ESCAPE_BACKENDS=native")
+		if status != exit.EscapeDeviation {
+			t.Errorf("%s: status %d, want %d; stderr:\n%s", name, status, exit.EscapeDeviation, stderr)
+		}
+		if !strings.Contains(stderr, c.want) {
+			t.Errorf("%s: the checker did not name the row:\n%s", name, stderr)
+		}
+		if _, err := os.Stat(out); err != nil {
+			t.Errorf("%s: the report was not copied for upload: %v", name, err)
+		}
+	}
+}
+
 func TestGateComparesWithTheExpectationWhenThereIsOne(t *testing.T) {
 	r := report(t, verdicts(escape.OutcomeBlocked, escape.OutcomeContained))
 	expect := filepath.Join(t.TempDir(), "expected.json")
@@ -191,6 +236,14 @@ func TestGateComparesWithTheExpectationWhenThereIsOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	stderr, status, _ := gate(t, "FAKE_REPORT="+r, "ESCAPE_EXPECT="+expect, "ESCAPE_BACKENDS=native")
+	if status != exit.EscapeDeviation || !strings.Contains(stderr, "deviation") {
+		t.Errorf("status %d, want %d with a deviation; stderr:\n%s", status, exit.EscapeDeviation, stderr)
+	}
+}
+
+func TestGateComparesWithTheCommittedExpectationByDefault(t *testing.T) {
+	v := append(verdicts(escape.OutcomeBlocked), verdictsOn("gvisor", escape.OutcomeBlocked)...)
+	stderr, status, _ := gate(t, "FAKE_REPORT="+report(t, v))
 	if status != exit.EscapeDeviation || !strings.Contains(stderr, "deviation") {
 		t.Errorf("status %d, want %d with a deviation; stderr:\n%s", status, exit.EscapeDeviation, stderr)
 	}

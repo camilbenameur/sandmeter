@@ -11,10 +11,9 @@ included.
 
 Status: the suite, the judge, the probe and the report are covered by unit
 tests that run without privilege. The run of the whole suite in real
-sandboxes needs root and is exercised by tests behind the `integration` build
-tag, and `ci/gate.sh` is the script a continuous-integration job is to call;
-that job does not exist yet. Those tests and the script are built, not yet
-run.
+sandboxes needs root: tests behind the `integration` build tag exercise it, and
+the `escape` job of the `ci` workflow runs it with `ci/gate.sh` on the CI
+runners.
 
 ## What each case imitates
 
@@ -240,6 +239,9 @@ case, the backend, the run (`sandbox`; later `control:<name>` and
 channel saw, the observations of the `info` legs, the receipt identifiers and
 the duration. The plain array of rows that the first version wrote is still
 read.
+
+`sandmeter escape` prints its table, writes the `-out` file and then exits
+with status 5 when a run of the sandbox escaped or any run ended in `error`.
 
 An expectation file, `sandmeter.escape-expected/v1`, lists the expected
 outcome and source of each run per host key (or `*` for every host). CI

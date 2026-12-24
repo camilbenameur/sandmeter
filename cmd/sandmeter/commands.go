@@ -10,12 +10,28 @@ import (
 	"io"
 	"os"
 	"strings"
+	"syscall"
 
+	"github.com/camilbenameur/sandmeter/internal/engine"
+	"github.com/camilbenameur/sandmeter/internal/exit"
 	"github.com/camilbenameur/sandmeter/internal/mcpserver"
+	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/receipt"
 )
 
+// cmdRun marks every failure of its own, so that "run" does not end with a
+// status the command could be read to have returned.
 func cmdRun(ctx context.Context, args []string, stdout io.Writer) error {
+	err := runSandboxed(ctx, args, stdout)
+	var ex exitError
+	var u usageError
+	if err == nil || errors.As(err, &ex) || errors.As(err, &u) {
+		return err
+	}
+	return failureError{err}
+}
+
+func runSandboxed(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	backend := fs.String("backend", "native", "backend: native or gvisor")
 	img := fs.String("image", "docker.io/library/alpine:3.20", "image reference")
@@ -25,6 +41,7 @@ func cmdRun(ctx context.Context, args []string, stdout io.Writer) error {
 	quiet := fs.Bool("q", false, "do not print the receipt summary on stderr")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "usage: sandmeter run [flags] -- command [args...]")
+		fmt.Fprintln(fs.Output(), "The first 1 MiB of the command's stdout, and of its stderr, is kept and printed.")
 		fs.PrintDefaults()
 	}
 	if err := parse(fs, args); err != nil {
@@ -46,25 +63,89 @@ func cmdRun(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = s.Stop(context.Background()) }()
-	o, err := s.Run(ctx, argv)
+	o, err := runThenStop(ctx, s, argv, os.Stderr)
 	if err != nil {
 		return err
 	}
-	stdout.Write(o.Result.Stdout)
-	os.Stderr.Write(o.Result.Stderr)
+	outErr := writeOutput(stdout, os.Stderr, o.Result)
 	if *out != "" {
-		if err := os.WriteFile(*out, o.Envelope, 0o644); err != nil {
+		if err := writeReceiptFile(*out, o.Envelope); err != nil {
 			return err
 		}
 	}
 	if !*quiet {
 		fmt.Fprintf(os.Stderr, "--- sandmeter receipt %s\n%s\n", o.ReceiptPath, receipt.Summary(o.Receipt))
 	}
-	if o.Result.ExitCode != 0 {
-		return exitError{o.Result.ExitCode}
+	return runStatus(o.Result.ExitCode, o.Result.Killed, outErr, os.Stderr)
+}
+
+// writeOutput copies what a command printed to the caller's streams. A stream
+// the backend cut is said on stderr, even with -q: the copy is incomplete.
+func writeOutput(stdout, stderr io.Writer, res sandbox.Result) error {
+	_, outErr := stdout.Write(res.Stdout)
+	_, errErr := stderr.Write(res.Stderr)
+	for _, s := range []struct {
+		name string
+		kept int
+		cut  bool
+	}{
+		{"stdout", len(res.Stdout), res.StdoutTruncated},
+		{"stderr", len(res.Stderr), res.StderrTruncated},
+	} {
+		if s.cut {
+			fmt.Fprintf(stderr, "sandmeter: %s was cut: only its first %d bytes were kept\n", s.name, s.kept)
+		}
+	}
+	if err := errors.Join(outErr, errErr); err != nil {
+		return fmt.Errorf("write the command's output: %w", err)
 	}
 	return nil
+}
+
+// writeReceiptFile writes the file of -receipt, replacing one that is there.
+// It refuses a link: sandmeter runs as root, and a link planted at that name
+// would have it overwrite whatever the link points to.
+func writeReceiptFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Close())
+}
+
+// runStatus is how "run" ends once the command has: with exit.Timeout when the
+// sandbox killed it at its time limit, with the command's own status when it
+// failed, and otherwise with the failure to hand its output over.
+func runStatus(code int, killed string, outErr error, stderr io.Writer) error {
+	if killed == receipt.KillWallTimeout {
+		code = exit.Timeout
+	}
+	if code == 0 {
+		return outErr
+	}
+	if outErr != nil {
+		fmt.Fprintln(stderr, "sandmeter:", outErr)
+	}
+	return exitError{code}
+}
+
+// oneRun is a session that runs a single command.
+type oneRun interface {
+	Run(ctx context.Context, argv []string) (engine.Output, error)
+	Stop(ctx context.Context) error
+}
+
+// runThenStop runs argv and releases the sandbox before the caller prints
+// anything: a write can block, or end the process. A failed stop is reported
+// on stderr and leaves the result of the run as it is.
+func runThenStop(ctx context.Context, s oneRun, argv []string, stderr io.Writer) (engine.Output, error) {
+	defer func() {
+		if err := s.Stop(context.Background()); err != nil {
+			fmt.Fprintln(stderr, "sandmeter: stop sandbox:", err)
+		}
+	}()
+	return s.Run(ctx, argv)
 }
 
 func cmdPull(ctx context.Context, args []string, stdout io.Writer) error {
@@ -170,6 +251,9 @@ func cmdKeygen(ctx context.Context, args []string, stdout io.Writer) error {
 	if err := parse(fs, args); err != nil {
 		return err
 	}
+	if err := noArgs(fs); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(home(), 0o700); err != nil {
 		return err
 	}
@@ -181,17 +265,21 @@ func cmdKeygen(ctx context.Context, args []string, stdout io.Writer) error {
 	return nil
 }
 
-func cmdMCP(ctx context.Context, args []string, stdout io.Writer) error {
+func cmdMCP(ctx context.Context, args []string, stdout io.Writer) (err error) {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	dir := fs.String("receipt-dir", "", "receipt directory (default $SANDMETER_HOME/receipts)")
 	if err := parse(fs, args); err != nil {
+		return err
+	}
+	if err := noArgs(fs); err != nil {
 		return err
 	}
 	e, err := newEngine(*dir)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = e.StopAll(context.Background()) }()
+	// A sandbox that could not be released is reported, not dropped.
+	defer func() { err = errors.Join(err, e.StopAll(context.Background())) }()
 	return mcpserver.Serve(ctx, &mcpService{e: e}, version)
 }
 
@@ -199,6 +287,9 @@ func cmdCaps(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("caps", flag.ContinueOnError)
 	name := fs.String("backend", "native", "backend name")
 	if err := parse(fs, args); err != nil {
+		return err
+	}
+	if err := noArgs(fs); err != nil {
 		return err
 	}
 	b, err := pickBackend(*name)
@@ -227,9 +318,19 @@ func cmdCheck(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if _, err := p.Validate(b.Capabilities()); err != nil {
+	caps := b.Capabilities()
+	if _, err := p.Validate(caps); err != nil {
 		return fmt.Errorf("policy refused by backend %q:\n%w", *name, err)
 	}
-	fmt.Fprintf(stdout, "ok: backend %q can enforce this policy (sha256 %s)\n", *name, p.Hash())
+	// The policy was compared with what the backend declares, which is not
+	// read from the host: what the host lacks is in the notes.
+	if len(caps.Notes) == 0 {
+		fmt.Fprintf(stdout, "ok: backend %q can enforce this policy (sha256 %s)\n", *name, p.Hash())
+		return nil
+	}
+	fmt.Fprintf(stdout, "ok: backend %q accepts this policy (sha256 %s); notes on this host:\n", *name, p.Hash())
+	for _, n := range caps.Notes {
+		fmt.Fprintf(stdout, "  %s\n", n)
+	}
 	return nil
 }

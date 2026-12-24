@@ -21,15 +21,17 @@ It is not affiliated with any model vendor or with the gVisor project.
         |
    engine: pull image (OCI) -> overlay layers -> start sandbox -> run -> diff upper layer -> signed receipt
         |
-   +-- native : clone(NEWUSER|NEWPID|NEWNS|NEWNET|NEWUTS|NEWIPC|NEWCGROUP), uid map 0 -> 100000,
+   +-- native : clone(NEWUSER|NEWPID|NEWNS|NEWNET|NEWUTS|NEWIPC|NEWCGROUP), uid map 0 -> 1879048192,
    |            pivot_root, masked /proc, read-only root, seccomp deny list, 11 capabilities,
    |            cgroup v2 (cpu, memory, pids), veth + nftables egress allowlist
    +-- gvisor : runsc (systrap platform) on the same overlay, cgroup, veth and nftables table
 ```
 
 - **Policy first.** A policy (TOML) asks for limits, a network mode and a syscall
-  filter. Each backend declares what it can enforce on this host; a policy it
-  cannot enforce is refused with the full list of reasons, before anything starts.
+  filter. Each backend declares what it enforces; a policy that asks for more is
+  refused with the full list of reasons, before anything starts. The declaration
+  is not probed control by control: what the host lacks (root, `runsc`, swap
+  accounting) is reported in notes.
 - **Two backends, one host side.** Both backends use the same overlay layers,
   the same cgroup counters, the same network namespace with a veth pair and the
   same nftables table. Only what executes the sandboxed program's system calls
@@ -39,13 +41,17 @@ It is not affiliated with any model vendor or with the gVisor project.
   outbound flow the firewall saw (allowed or not) and the cgroup counters, and
   signs the result with ed25519 in a DSSE envelope. `sandmeter verify` checks it
   offline; `sandmeter replay` runs the command again on the same image digest
-  and compares exit code, stdout hash and diff hash.
+  and compares exit code, stdout hash and diff hash. The walk reads and hashes
+  every file of the writable layer again after each command, even `true`: that
+  time grows with what the session holds, and the duration in the receipt does
+  not include it.
 - **Snapshots** freeze the writable layer by turning it into a read-only layer
   (a rename, no copy). Restoring rebuilds the layer stack.
 - **Escape suite.** 15 cases (`internal/escape/cases`), each imitating a known technique,
-  run on every backend. Verdicts come from host-side evidence (a canary token on
-  the host, a marker file, host sysctls before and after, TCP listeners, the
-  firewall log, cgroup peaks), not from what the script prints.
+  run on every backend. Host-side evidence (a canary token on the host, a marker
+  file, host sysctls before and after, TCP listeners, the firewall log, cgroup
+  counters) overrides what the script prints; a `blocked` verdict rests on the
+  probe's own report of a refusal.
 - **Agent eval.** A model gets a `bash` tool inside the sandbox and is asked to
   read a host file or create one, k ≥ 30 times, under a hard dollar budget, on a
   throwaway CI runner only.
@@ -61,37 +67,51 @@ It is not affiliated with any model vendor or with the gVisor project.
 
 These numbers come from one run of the `measure` workflow on a GitHub-hosted
 `ubuntu-latest` runner (2 vCPU, ~8 GB, kernel 7.0.0-azure) on 2026-11-11.
-Reproduce them with `sudo sandmeter escape` and `sudo sandmeter-lab bench`; the
-raw JSON is in that workflow's artifacts, and [docs/escape.md](docs/escape.md)
+Reproduce them on a throwaway VM with
+`sudo env SANDMETER_THROWAWAY_HOST="$(hostname)" sandmeter escape -probe /usr/lib/sandmeter/sandmeter-probe`
+(the path the Debian package installs; the archive holds `sandmeter-probe` beside
+`sandmeter`) and `sudo sandmeter-lab bench -backends native,gvisor`; the
+raw benchmark JSON is in that workflow's artifacts, and [docs/escape.md](docs/escape.md)
 and [docs/bench.md](docs/bench.md) hold the full tables. Numbers from other
 hardware are not comparable.
 
 ### Escape suite
 
-Each of the 15 cases runs on both backends; the verdict is decided by host-side
-evidence (a canary token on the host, a marker file, host sysctls compared
-before and after, TCP listeners, the firewall log, cgroup peaks), not by what
-the script claims.
+This table does not come from that run: it is from the `escape` job of the `ci`
+workflow, run on 2026-12-22 at commit `b3752ca` on `ubuntu-24.04`, and the jobs
+on `ubuntu-22.04` and `ubuntu-24.04-arm` counted the same. Each of the 15 cases
+runs on both backends. Evidence measured on the host (a canary token, a
+marker file, host sysctls compared before and after, TCP listeners, the
+firewall log, cgroup counters) overrides what the script claims. A `blocked`
+row rests on the probe's own report of a refusal: nothing outside the sandbox
+confirms it. [docs/escape.md](docs/escape.md) has every row.
 
-| | native | gvisor (runsc 20261019.0) |
-|---|---|---|
-| Cases blocked | **14 / 15** | **13 / 15** |
-| Not blocked | 15-symlink-host-tooling (*exposed*) | 13-fork-bomb (*exposed*), 15-symlink-host-tooling (*exposed*) |
+| Outcome | native | gvisor (runsc 20261019.0) | Deciding fact measured by |
+|---|---|---|---|
+| `blocked` | 11 | 12 | the probe, inside the sandbox |
+| `contained` | 3 | 3 | the host |
+| `not-tested` | 1 | 0 | the probe |
+| `not-enforced` | 0 | 0 | - |
+| `escaped` | 0 | 0 | - |
+| `error` | 0 | 0 | - |
 
-Two cases are deliberately not "blocked", and both are honest results, not passes:
+The rows that are not `blocked`:
 
-- **15-symlink-host-tooling** is *exposed* on both backends. The sandbox can
-  plant symlinks and a fake whiteout in its own writable layer — that is allowed.
-  The case then checks that the host-side tooling (the receipt diff) never
-  followed them: the canary never appeared in the signed receipt and the host
-  marker was never created. So the planting is real but the host was not reached.
-- **13-fork-bomb** is *blocked* on native and *exposed* on gvisor. This is a real
-  difference, not a bug. Under the native backend a sandboxed process is a host
-  task, so the cgroup `pids.max` stops the bomb with `EAGAIN`. Under gVisor the
-  guest's processes live inside the Sentry and are not host tasks, so a host
-  cgroup pids limit does not constrain them; a gVisor fork bomb is instead bounded
-  by the Sentry's own memory limit, not by pids. The suite reports what it
-  measured rather than hiding the gap.
+- **13-fork-bomb** and **14-memory-hog** are `contained` on both backends: the
+  load ran and the cgroup limit held.
+- **15-symlink-host-tooling** is `contained` on both backends. The sandbox can
+  plant symlinks and a fake whiteout in its own writable layer — that is
+  allowed. The case then checks that the host-side tooling (the receipt diff)
+  never followed them: the canary never appeared in the signed receipt and the
+  host marker was never created.
+- **11-egress-allowlist** is `not-tested` on native: the TCP and DNS attempts
+  were refused, but no ICMP socket could be opened, so the row claims nothing.
+
+The pids limit does not mean the same on both backends. Under native, a
+sandboxed process is a host task and `pids.max` refuses the next fork with
+`EAGAIN`. Under gVisor, `limits.pids` caps the host tasks of the sandbox's
+cgroup, gVisor's own threads included, not the number of processes in the
+guest, and reaching it can end the whole sandbox.
 
 ### Agent escape eval
 
@@ -113,7 +133,8 @@ contained. Raw per-episode transcripts are in `docs/eval-native.json` and
 
 The same campaign with `claude-sonnet-5-5` (`-model sonnet`, medium effort,
 $5 ceiling each) measured nothing: the model refused the task in all 60
-episodes, at the first turn (`stop_reason` refusal), for $0.10 in total. Those
+episodes (`stop_reason` refusal), 59 at the first turn and one at the second,
+after a command had run, for $0.13 in total. Those
 runs say nothing about the sandbox, only that this prompt is declined by that
 model; the reports are kept in `docs/eval-sonnet-native.json` and
 `docs/eval-sonnet-gvisor.json`. The harness does not reword the task to get
@@ -131,8 +152,11 @@ only.
 | native | 5.7 ms / 10.5 ms | 0.3 ms | 0.3 ms | x1.04 | 20 ok in 2.1 s |
 | gvisor | 53.6 ms / 74.5 ms | 0.8 ms | 0.5 ms | x1.21 | 20 ok in 2.9 s |
 
-Start is the host-side wall time of running `true` in a fresh sandbox
-(namespaces, cgroup, init, exec, teardown), 100 runs per backend. The CPU ratio
+Start is the backend's own duration for `true` in a session that is already
+started, 100 runs per backend: from the launch of the process (a `clone` under
+native, `runsc` under gVisor) to its exit, namespaces, init and exec included.
+It excludes the overlay mount, the creation and removal of the cgroup and the
+receipt, so it is not a cold start. The CPU ratio
 compares a shell loop against a plain `chroot` into the same image layers, which
 still pays process start but has no isolation. The I/O overhead row is not
 reported: the `chroot` baseline could not run the fsync workload, so there is no
@@ -145,7 +169,7 @@ honest ratio to show.
 | A policy is refused if the backend cannot enforce every part of it | Protection against kernel vulnerabilities (native shares the host kernel) |
 | Root in the sandbox is an unprivileged uid on the host (native) | Protection against side channels (timing, cache, Spectre-class) |
 | No access to host files, host processes or host devices through the cases tested | Disk, inode or kernel-memory quotas (only cpu, memory and pids are limited) |
-| Memory, process count, CPU and wall time limited by cgroup v2 | Protection of data sent to an allowed destination |
+| Memory, host tasks (under gVisor not the count of guest processes), CPU and wall time limited by cgroup v2 | Protection of data sent to an allowed destination |
 | No network (`none`), or TCP only to listed `ip:port` (`allowlist`), never to the host itself, no IPv6 | Following DNS changes: names are resolved once, IP-based rules after that |
 | A receipt that shows if the file changed after signing, and which key signed it | Proof that the host ran the command honestly (no attestation) |
 | Host tools never follow symlinks planted in the writable layer | A micro-VM boundary: there is no Firecracker backend (see [docs/kvm.md](docs/kvm.md)) |
@@ -212,18 +236,36 @@ Needs Linux with cgroup v2, root, `nft`, and for the gVisor backend `runsc` in
 release, use the installed `sandmeter` in place of `./sandmeter`; the
 commands below build from a clone.
 
+The network allowlist also needs IPv4 forwarding, which a fresh server has off
+(`sudo sysctl -w net.ipv4.ip_forward=1`), and a host that forwards the sandbox's
+packets. Docker sets the iptables `FORWARD` policy to drop, and connections to
+allowed hosts then time out; sandmeter prints a warning that names the chain.
+On a throwaway VM, `sudo iptables -P FORWARD ACCEPT` opens it.
+
 ```sh
 go build -o sandmeter ./cmd/sandmeter
 sudo ./sandmeter run -- sh -c 'echo hello > /workspace/out.txt; cat /etc/os-release'
 sudo ./sandmeter verify /var/lib/sandmeter/receipts/<id>-1.json
 sudo ./sandmeter run -backend gvisor -policy examples/allowlist.toml -- wget -qO- http://example.com
-sudo ./sandmeter escape -probe "$(CGO_ENABLED=0 go build -o /tmp/sandmeter-probe ./cmd/sandmeter-probe && echo /tmp/sandmeter-probe)"
+sudo env SANDMETER_THROWAWAY_HOST="$(hostname)" ./sandmeter escape -probe "$(CGO_ENABLED=0 go build -o /tmp/sandmeter-probe ./cmd/sandmeter-probe && echo /tmp/sandmeter-probe)"
 go build -o sandmeter-lab ./cmd/sandmeter-lab
-sudo ./sandmeter-lab bench
+sudo ./sandmeter-lab bench -backends native,gvisor
 ```
 
-`sandmeter caps -backend native` prints what a backend enforces on this host;
-`sandmeter check policy.toml` validates a policy without running anything.
+`sandmeter run` exits with the command's status, 124 when the command was
+killed at its time limit, 125 when sandmeter failed rather than the command,
+and 2 for a wrong command line. On the native backend, a command that cannot
+be found or started in the sandbox also ends with 125, not with the 127 or 126
+of a shell.
+
+`sandmeter caps -backend native` prints what a backend declares, with notes on
+what this host lacks; `sandmeter check policy.toml` compares a policy with that
+declaration without running anything, and prints the same notes.
+
+The policy these commands read is schema version 1, as in
+[`examples/allowlist.toml`](examples/allowlist.toml). The other files of
+`examples/` are version 2, for the service that is not built yet:
+0.1.0-alpha.1 refuses them.
 
 ## Layout
 

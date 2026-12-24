@@ -28,7 +28,7 @@ func TestCheckNestingCountsTheParts(t *testing.T) {
 		{"a long key in an inline table in an array", "x = [{" + dotted(MaxKeyParts+1) + " = 1}]\n", false},
 		{"dots in a quoted key are one part", "\"" + strings.Repeat("a.", 100) + "\" = 1\n", true},
 		{"dots in a literal key are one part", "'" + strings.Repeat("a.", 100) + "' = 1\n", true},
-		{"dots in a quoted part of a header", "[\"" + strings.Repeat("a.", 100) + "\"]\n", true},
+		{"dots in a quoted part of a header", "[\"" + strings.Repeat("a.", 30) + "\"]\n", true},
 		{"dots in a value string", "x = \"" + strings.Repeat("a.", 100) + "\"\n", true},
 		{"dots in a multi-line string", "x = \"\"\"\n" + strings.Repeat("a.", 100) + "\n\"\"\"\n", true},
 		{"dots in a comment", "# " + strings.Repeat("a.", 100) + "\nx = 1\n", true},

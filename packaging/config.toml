@@ -1,5 +1,10 @@
 # /etc/sandmeter/config.toml: the operator file of sandmeter.
 #
+# 0.1.0-alpha.1 reads no operator file: the service it is for is not built
+# yet. Nothing below restricts "sandmeter run" or "sandmeter mcp", which take
+# the backend and the policy their caller gives, gVisor and a network
+# allowlist included. What follows describes the service.
+#
 # This file belongs to root. It decides what the members of group "sandmeter"
 # may ask the service for; nothing a client sends can widen it. The service
 # refuses to start unless this file, and every directory above it, is owned by

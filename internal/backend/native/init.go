@@ -6,15 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
+	"github.com/camilbenameur/sandmeter/internal/layers"
 	"github.com/camilbenameur/sandmeter/internal/seccomp"
 )
 
@@ -58,7 +61,12 @@ func Init() {
 }
 
 func initMain() error {
-	unix.CloseOnExec(errorFD)
+	// The command gets standard input, output and error, and nothing else: not
+	// errorFD, and not a directory or a file that whoever started sandmeter
+	// left open without close-on-exec, which would be a way to the host.
+	if err := closeOnExecFrom(configFD); err != nil {
+		return fmt.Errorf("init: close inherited descriptors: %w", err)
+	}
 	f := os.NewFile(configFD, "config")
 	var cfg initConfig
 	if err := json.NewDecoder(f).Decode(&cfg); err != nil {
@@ -113,6 +121,36 @@ func initMain() error {
 	return fmt.Errorf("init: exec %s: %w", path, unix.Exec(path, cfg.Argv, cfg.Env))
 }
 
+// closeRangeCloexec is CLOSE_RANGE_CLOEXEC of <linux/close_range.h>, which
+// x/sys does not name.
+const closeRangeCloexec = 1 << 2
+
+// closeOnExecFrom marks every descriptor from first up close-on-exec. The
+// descriptors stay usable until the execve, which closes them.
+func closeOnExecFrom(first int) error {
+	if unix.CloseRange(uint(first), math.MaxUint32, closeRangeCloexec) == nil {
+		return nil
+	}
+	// Kernels before 5.11 have no such flag.
+	return closeOnExecListed(first)
+}
+
+// closeOnExecListed is closeOnExecFrom over the descriptors that /proc lists.
+func closeOnExecListed(first int) error {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		// The descriptor that read the directory is listed and already closed:
+		// marking it fails, and there is nothing to do about that.
+		if fd, err := strconv.Atoi(entry.Name()); err == nil && fd >= first {
+			unix.CloseOnExec(fd)
+		}
+	}
+	return nil
+}
+
 // lookPath resolves argv[0] with the sandbox's PATH, after pivot_root.
 func lookPath(name string, env []string) (string, error) {
 	if strings.Contains(name, "/") {
@@ -133,8 +171,11 @@ func lookPath(name string, env []string) (string, error) {
 	return "", fmt.Errorf("init: %s: %w", name, exec.ErrNotFound)
 }
 
+// sysMount is unix.Mount, replaced by a test that cannot mount.
+var sysMount = unix.Mount
+
 func mount(src, dst, fstype string, flags uintptr, data string) error {
-	if err := unix.Mount(src, dst, fstype, flags, data); err != nil {
+	if err := sysMount(src, dst, fstype, flags, data); err != nil {
 		return fmt.Errorf("init: mount %s on %s (%s): %w", src, dst, fstype, err)
 	}
 	return nil
@@ -159,7 +200,8 @@ func setupRoot(cfg initConfig) error {
 			}
 		}
 		// Only the top mount becomes read-only; the binds above stay writable.
-		if err := mount(root, root, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NODEV, ""); err != nil {
+		// The flags of the overlay are locked here: the remount repeats them.
+		if err := mount(root, root, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|layers.OverlayFlags, ""); err != nil {
 			return err
 		}
 	}
