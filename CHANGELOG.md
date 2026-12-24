@@ -34,6 +34,41 @@ sandmeter has not been audited by a third party.
 - A `sandmeter` built from source reports the module version the Go tool
   recorded, which in a clone names the commit, in `sandmeter version` and in
   its receipts. It used to report `dev`.
+- Root of a sandbox maps to host id 1879048192. It used to be 100000. Images
+  are pulled again for the new base; what was extracted for the old one stays
+  on disk under `layers/100000`.
+- The native backend no longer honours set-user-ID and set-group-ID bits or
+  file capabilities inside a sandbox, and its syscall filter gives `socket`
+  only the Unix, IPv4, IPv6 and netlink families, and `socketpair` only the
+  Unix one. A raw packet socket, for example, is refused. With
+  `syscalls.filter = "off"` the families are not restricted.
+- No receipt is written through a symbolic link: `-receipt` refuses one,
+  `/dev/stdout` included. A receipt of a session is always a new file.
+- The receipt paths that are printed and returned are absolute, also when
+  `-receipt-dir` is relative.
+- A name of the allow list that resolves to a special-purpose address (the
+  shared space `100.64.0.0/10` of carrier NAT and tailnets, `198.18.0.0/15`,
+  `240.0.0.0/4` and the other blocks the egress proxy refuses) no longer
+  opens a path to it, and a name with no other address is an error.
+- A command gets `HOME=/root` when neither the image nor the session sets it.
+- The diff of a receipt does not enter a directory more than 128 levels deep
+  or with a path over 4096 bytes, and keeps at most 32 MiB of encoded entries.
+  It says `truncated`, and marks such a directory `too_large`. A receipt made
+  before this change from such a tree replays with a different diff. A receipt
+  over 64 MiB, the most that `verify` reads, is not signed.
+- An image can stack only as many distinct layers as the mount options of its
+  overlay can name: 33 with the default directories and 4 KiB pages. About 35
+  used to fit. `pull` refuses such an image, and a `snapshot` that could not
+  be mounted is refused before anything changes.
+- SIGHUP ends a command as SIGINT does, unless it was ignored when the command
+  started, and a write to a closed pipe is now an error instead of the death
+  of the process. `run` removes its sandbox before it prints anything.
+- Under the gVisor backend, a call that was cancelled before it started
+  returns an error and no receipt.
+- `check` says "accepts" and lists the notes of the backend when there are
+  some (no root, no `runsc`, no swap accounting).
+- The summary of a receipt with network mode `none` says that nothing recorded
+  connections, instead of "0 allowed, 0 denied".
 
 ### Removed
 
@@ -41,11 +76,43 @@ sandmeter has not been audited by a third party.
 
 ### Security
 
-- Nothing yet.
+- gVisor backend: a set-user-ID file created by root inside a sandbox belonged
+  to root on the host, on an overlay mounted without `nosuid`, where another
+  user of the host could in some cases reach and run it. The overlay is now
+  mounted `nosuid`, and its writable directory is closed to other users. The
+  backend still uses no user namespace on the host.
+- Code in a sandbox could make the diff of its receipt very large or very
+  deep, which exhausted the memory of the root process or held it long after
+  the command, or gave a receipt that `verify` refused. The diff is bounded.
+- A policy file with a long table name could take gigabytes of memory to
+  parse. A table name, or a key that holds a table or an array, is limited to
+  64 bytes, any other key to 288, and the file to 256 KiB.
+- `limits.cpu = nan` set no CPU limit and the command ran without a receipt.
+  A limit that is not a finite number is refused.
+- The native sandbox inherited the descriptors that its launcher had left open
+  without close-on-exec. The command now gets the three standard ones only.
+- Native backend: with `network.mode = "none"`, `AF_VSOCK` and `AF_ALG` sockets
+  could still be opened. The syscall filter refuses them.
+- A name of the allow list could resolve to a reserved address range that the
+  DNS answer filter did not know.
+- A receipt could be written through a symbolic link planted in the receipt
+  directory, which overwrote its target as root.
+- The host ids of a sandbox overlapped the default subordinate ids of the
+  first user account.
+- An nftables table left by an earlier sandbox was extended instead of
+  replaced, and kept its destinations allowed.
+- Documented in the threat model, not fixed: a crash in a native sandbox can
+  start a piped core handler of the host as root, and a reload of the host
+  firewall during a command removes the egress rules.
 
 ### Withdrawn claims and refused capabilities
 
-- Nothing yet.
+- The gVisor Sentry does not run as an unprivileged host user: it runs as host
+  root. The code did not change; the documents now say it.
+- A `blocked` row of the escape suite rests on the report of the probe inside
+  the sandbox, not on evidence measured on the host.
+- The connections of a receipt are not every attempt: they are recorded in
+  `allowlist` mode only, and the list is capped without a mark when it is full.
 
 ## [0.1.0-alpha.1] - 2026-12-12
 
