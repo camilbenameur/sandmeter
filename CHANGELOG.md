@@ -102,6 +102,9 @@ sandmeter has not been audited by a third party.
   first user account.
 - An nftables table left by an earlier sandbox was extended instead of
   replaced, and kept its destinations allowed.
+- A command could nest directories deeper than the limit on open files of the
+  root process. Every restore and stop of its session then failed, and what it
+  had written stayed under `/run`. The depth no longer matters.
 - Documented in the threat model, not fixed: a crash in a native sandbox can
   start a piped core handler of the host as root, and a reload of the host
   firewall during a command removes the egress rules.

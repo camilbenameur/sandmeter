@@ -3,7 +3,9 @@
 package layers
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -177,5 +179,55 @@ func TestAFailedMountIsRolledBack(t *testing.T) {
 	checkUntouched(t, s, s.Restore("s1"))
 	if s.parent != "" {
 		t.Errorf("restore: parent %q", s.parent)
+	}
+}
+
+// deepTreeEnv makes the test below the helper process that it starts: its
+// value is the directory to work in.
+const deepTreeEnv = "SANDMETER_LAYERS_TEST_DEEP_TREE"
+
+// A command chooses how deep its directories go. A removal that holds one
+// descriptor for every level never gets through a tree deeper than the limit
+// on open files, and the session could then neither be restored nor stopped.
+// The limit is lowered in a process of its own.
+func TestStackRemovesATreeDeeperThanTheLimitOnOpenFiles(t *testing.T) {
+	if dir := os.Getenv(deepTreeEnv); dir != "" {
+		removeDeepTrees(t, filepath.Join(dir, "stack"))
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), deepTreeEnv+"="+t.TempDir())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("%v\n%s", err, out)
+	}
+}
+
+func removeDeepTrees(t *testing.T, dir string) {
+	sysMount = func(_, _, _ string, _ uintptr, _ string) error { return nil }
+	s, err := New(dir, []string{"/"}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: 64, Max: 64}); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		name string
+		do   func() error
+		gone string
+	}{
+		{"Restore", func() error { return s.Restore("image") }, s.path("rw", "discarded")},
+		{"Close", s.Close, dir},
+	} {
+		if err := os.MkdirAll(filepath.Join(s.upper(), strings.Repeat("d/", 500)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		s.mounted = false // nothing was: the mount above is a stand-in
+		if err := step.do(); err != nil {
+			t.Errorf("%s: %v", step.name, err)
+		}
+		if _, err := os.Lstat(step.gone); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s left %s behind: %v", step.name, step.gone, err)
+		}
 	}
 }

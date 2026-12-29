@@ -14,6 +14,7 @@ package layers
 // rebuilds the lower stack from that snapshot down to the image.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -23,6 +24,8 @@ import (
 	"sync"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/camilbenameur/sandmeter/internal/fsx"
 )
 
 // MaxSnapshots bounds the chain length; overlayfs accepts up to 500 lower
@@ -157,9 +160,28 @@ func (s *Stack) chownTree(root string) error {
 	})
 }
 
+// removeTree removes path and everything under it; a path that does not exist
+// is success. It is for the trees the sandbox wrote: os.RemoveAll holds a
+// descriptor open for every level, so a tree deeper than the limit on open
+// files would never be removed, however often the call is repeated.
+func removeTree(path string) error {
+	if path == "" {
+		return nil
+	}
+	parent, err := os.Open(filepath.Dir(path))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	return fsx.RemoveTree(context.Background(), parent, filepath.Base(path))
+}
+
 func (s *Stack) freshUpper() error {
 	for _, p := range []string{s.upper(), s.work()} {
-		if err := os.RemoveAll(p); err != nil {
+		if err := removeTree(p); err != nil {
 			return fmt.Errorf("layers: %w", err)
 		}
 		if err := os.Mkdir(p, 0o755); err != nil {
@@ -276,7 +298,7 @@ func (s *Stack) DiffBase() string {
 // what could not be undone.
 func (s *Stack) backToUpper(dir, parent string, cause error) error {
 	s.parent = parent
-	err := os.RemoveAll(s.upper())
+	err := removeTree(s.upper())
 	if err == nil {
 		err = os.Rename(dir, s.upper())
 	}
@@ -347,7 +369,7 @@ func (s *Stack) Restore(id string) error {
 	}
 	// The upper layer is kept aside until the new one is mounted.
 	old := s.path("rw", "discarded")
-	err := os.RemoveAll(old)
+	err := removeTree(old)
 	if err == nil {
 		err = os.Rename(s.upper(), old)
 	}
@@ -363,15 +385,15 @@ func (s *Stack) Restore(id string) error {
 	if err != nil {
 		return s.backToUpper(old, parent, err)
 	}
-	if err := os.RemoveAll(old); err != nil {
+	if err := removeTree(old); err != nil {
 		return fmt.Errorf("layers: restore: %w", err)
 	}
 	return nil
 }
 
 // Close unmounts the overlay and deletes every layer this stack created.
-// Image layers are left alone. os.RemoveAll does not follow symlinks, so
-// links planted by the sandbox cannot redirect the deletion.
+// Image layers are left alone. removeTree does not follow symlinks, so links
+// planted by the sandbox cannot redirect the deletion.
 func (s *Stack) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -382,5 +404,5 @@ func (s *Stack) Close() error {
 		}
 		s.mounted = false
 	}
-	return os.RemoveAll(s.dir)
+	return removeTree(s.path())
 }
