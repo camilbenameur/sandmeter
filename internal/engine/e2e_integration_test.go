@@ -192,6 +192,42 @@ func TestSnapshotRestore(t *testing.T) {
 	})
 }
 
+// TestTmpWithAWritableRoot holds /tmp to what the rest of a writable root does:
+// what a command writes there is in the diff, in a snapshot and there for the
+// next command.
+func TestTmpWithAWritableRoot(t *testing.T) {
+	e, _ := newTestEngine(t)
+	forEachBackend(t, e, func(t *testing.T, backend string) {
+		p := policy.Default()
+		p.Filesystem.ReadOnlyRoot = false
+		s := start(t, e, backend, p)
+		o := runOK(t, s, "sh", "-c", "echo one > /tmp/kept")
+		listed := false
+		for _, en := range o.Receipt.Diff.Entries {
+			if strings.TrimPrefix(en.Path, "/") == "tmp/kept" {
+				listed = en.Op == "add"
+			}
+		}
+		if !listed {
+			t.Errorf("the diff does not show tmp/kept as added: %+v", o.Receipt.Diff.Entries)
+		}
+		if o = runOK(t, s, "cat", "/tmp/kept"); string(o.Result.Stdout) != "one\n" {
+			t.Fatalf("the next command reads %q, stderr %q", o.Result.Stdout, o.Result.Stderr)
+		}
+		snap, err := s.Snapshot(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runOK(t, s, "sh", "-c", "echo two > /tmp/kept")
+		if err := s.Restore(context.Background(), snap); err != nil {
+			t.Fatal(err)
+		}
+		if o = runOK(t, s, "cat", "/tmp/kept"); string(o.Result.Stdout) != "one\n" {
+			t.Errorf("after restore: %q, stderr %q", o.Result.Stdout, o.Result.Stderr)
+		}
+	})
+}
+
 // TestSnapshotChain takes a second snapshot on top of the first: the second
 // must still hold what only the first one has, and the first stays restorable.
 func TestSnapshotChain(t *testing.T) {

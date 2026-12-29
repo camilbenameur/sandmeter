@@ -266,6 +266,9 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 	if err := ctx.Err(); err != nil {
 		return res, fmt.Errorf("gvisor: not started: %w", err)
 	}
+	if err := checkBinds(s.spec, s.stack.Merged()); err != nil {
+		return res, err
+	}
 	s.execs++
 	name := fmt.Sprintf("%s-%d", s.id, s.execs)
 	opts := s.b.opts
@@ -484,6 +487,35 @@ func newNamedNetns(name string) (netns.NsHandle, error) {
 	return ns, nil
 }
 
+// binds names the directories of the root that get a mount of their own: the
+// ones that stay writable when the root is not, and /tmp in any case. runsc
+// puts a tmpfs on an empty /tmp that nothing is mounted on, and what a command
+// writes there is lost when it ends: neither the diff, nor a snapshot, nor the
+// next command would see it.
+func binds(spec sandbox.Spec) []string {
+	if spec.ReadOnlyRoot {
+		return []string{"tmp", "workspace"}
+	}
+	return []string{"tmp"}
+}
+
+// checkBinds refuses a source that is not a directory. The host resolves it,
+// in a tree that earlier commands wrote: a link would mount what it names on
+// the host.
+func checkBinds(spec sandbox.Spec, rootfs string) error {
+	for _, d := range binds(spec) {
+		src := filepath.Join(rootfs, d)
+		fi, err := os.Lstat(src)
+		if err != nil {
+			return fmt.Errorf("gvisor: %w", err)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("gvisor: %s is not a directory", src)
+		}
+	}
+	return nil
+}
+
 // ociConfig builds the OCI runtime spec for one command.
 func ociConfig(spec sandbox.Spec, rootfs string, argv []string, cgroupsPath, netnsPath string) ([]byte, error) {
 	caps := []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL",
@@ -505,13 +537,11 @@ func ociConfig(spec sandbox.Spec, rootfs string, argv []string, cgroupsPath, net
 		{"destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": []string{"nosuid", "strictatime", "mode=755", "size=65536k"}},
 		{"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": []string{"nosuid", "noexec", "nodev", "ro"}},
 	}
-	if spec.ReadOnlyRoot {
-		for _, d := range []string{"tmp", "workspace"} {
-			mounts = append(mounts, map[string]any{
-				"destination": "/" + d, "type": "bind", "source": filepath.Join(rootfs, d),
-				"options": []string{"rbind", "rw", "nodev"},
-			})
-		}
+	for _, d := range binds(spec) {
+		mounts = append(mounts, map[string]any{
+			"destination": "/" + d, "type": "bind", "source": filepath.Join(rootfs, d),
+			"options": []string{"rbind", "rw", "nodev"},
+		})
 	}
 	namespaces := []map[string]string{{"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}}
 	if netnsPath != "" {

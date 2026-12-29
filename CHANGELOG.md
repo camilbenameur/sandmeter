@@ -65,6 +65,11 @@ sandmeter has not been audited by a third party.
   of the process. `run` removes its sandbox before it prints anything.
 - Under the gVisor backend, a call that was cancelled before it started
   returns an error and no receipt.
+- Under the gVisor backend with `read_only_root = false`, what a command
+  writes to `/tmp` is kept like the rest of the root: it is in the diff and in
+  a snapshot, and the next command sees it. It used to disappear with the
+  command. A receipt made before this change by a command that wrote there
+  replays with a different diff.
 - `check` says "accepts" and lists the notes of the backend when there are
   some (no root, no `runsc`, no swap accounting).
 - The summary of a receipt with network mode `none` says that nothing recorded

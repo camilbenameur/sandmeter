@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/camilbenameur/sandmeter/internal/layers"
@@ -51,6 +52,22 @@ func TestExecDoesNotStartACancelledCommand(t *testing.T) {
 	}
 }
 
+// The host resolves the source of a bind: a link there would lead out of the
+// sandbox.
+func TestExecRefusesABindSourceThatIsALink(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir("merged", 0o700); err != nil { // the root of a Stack with no directory
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), "merged/tmp"); err != nil {
+		t.Fatal(err)
+	}
+	s := &Sandbox{b: &Backend{}, dir: t.TempDir(), stack: &layers.Stack{}}
+	if _, err := s.Exec(context.Background(), []string{"true"}); err == nil || !strings.Contains(err.Error(), "merged/tmp is not a directory") {
+		t.Errorf("err = %v, want the link refused", err)
+	}
+}
+
 type ociRule struct {
 	Names  []string `json:"names"`
 	Action string   `json:"action"`
@@ -61,6 +78,12 @@ type ociSpec struct {
 		NoNewPrivileges bool                `json:"noNewPrivileges"`
 		Capabilities    map[string][]string `json:"capabilities"`
 	} `json:"process"`
+	Mounts []struct {
+		Destination string   `json:"destination"`
+		Type        string   `json:"type"`
+		Source      string   `json:"source"`
+		Options     []string `json:"options"`
+	} `json:"mounts"`
 	Linux struct {
 		Seccomp *struct {
 			DefaultAction string    `json:"defaultAction"`
@@ -129,5 +152,31 @@ func TestOCIConfigHardening(t *testing.T) {
 func TestOCIConfigWithoutSeccomp(t *testing.T) {
 	if sc := parseOCI(t, sandbox.Spec{}).Linux.Seccomp; sc != nil {
 		t.Errorf("a seccomp filter although the policy asks for none: %+v", sc)
+	}
+}
+
+// With no mount of /tmp in the configuration, runsc puts a tmpfs of its own on
+// an empty one: what the command writes there never reaches the layers.
+func TestOCIConfigBindsTheWritableDirectories(t *testing.T) {
+	for _, c := range []struct {
+		readOnlyRoot bool
+		want         []string
+	}{
+		{true, []string{"/tmp", "/workspace"}},
+		{false, []string{"/tmp"}},
+	} {
+		var got []string
+		for _, m := range parseOCI(t, sandbox.Spec{ReadOnlyRoot: c.readOnlyRoot}).Mounts {
+			if m.Type != "bind" {
+				continue
+			}
+			got = append(got, m.Destination)
+			if m.Source != "/rootfs"+m.Destination || !slices.Equal(m.Options, []string{"rbind", "rw", "nodev"}) {
+				t.Errorf("read-only root %v: %s is bound from %s with %v", c.readOnlyRoot, m.Destination, m.Source, m.Options)
+			}
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("read-only root %v: %v bound, want %v", c.readOnlyRoot, got, c.want)
+		}
 	}
 }
