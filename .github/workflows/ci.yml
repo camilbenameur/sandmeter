@@ -3,10 +3,11 @@ name: ci
 # What a green run means: the unit tests pass on both architectures; every
 # root test ran, as root, on three runner images and left the host as it
 # found it; the escape suite found no escape and no broken instrument; the
-# snapshot package installs and purges cleanly; no known vulnerability is
-# reachable. A missing prerequisite, a test run that ran nothing and a job
-# that was skipped are failures. The gates whose subject does not exist yet
-# are named in scripts/ci/pending.txt and show as warnings on the run.
+# snapshot package installs and purges cleanly; the installed command does
+# end to end what test/e2e checks; no known vulnerability is reachable. A
+# missing prerequisite, a test run that ran nothing and a job that was
+# skipped are failures. The gates whose subject does not exist yet are named
+# in scripts/ci/pending.txt and show as warnings on the run.
 #
 # "ci-ok" is the one check to require on a branch: it fails unless every
 # other job succeeded.
@@ -421,9 +422,9 @@ jobs:
       - name: Quick start
         run: scripts/ci/gate.sh quickstart -- scripts/ci/quickstart.sh
 
-  # The end-to-end tests: unprivileged users, the service, the agent
-  # protocol, against the installed package. On scheduled and manual runs
-  # the script adds its tests against real registries by itself.
+  # The end-to-end tests: the commands and the agent protocol of the
+  # installed package, as root, on both backends. The unprivileged users and
+  # the service are not in them yet.
   e2e:
     name: e2e (${{ matrix.runner }})
     needs: package
@@ -465,8 +466,7 @@ jobs:
         with:
           name: e2e-${{ matrix.runner }}
           path: out/e2e/
-          # Nothing to keep while the gate is pending.
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 30
 
   # The table of the hosts this run tested on, from the records the jobs
