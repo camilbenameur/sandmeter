@@ -78,3 +78,33 @@ func TestALinkInThePlaceOfTheWorkingDirectory(t *testing.T) {
 		}
 	})
 }
+
+// The init of a native sandbox runs under the limits of the command. When it
+// dies of one of them, no command ran, and no receipt may say that one did.
+func TestACommandThatNeverStartedIsNotSigned(t *testing.T) {
+	e, _ := newTestEngine(t)
+	for name, set := range map[string]func(*policy.Limits){
+		// The Go runtime of the init needs a second thread.
+		"pids": func(l *policy.Limits) { l.PIDs = 1 },
+		"wall": func(l *policy.Limits) { l.Wall = "1ns" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := policy.Default()
+			set(&p.Limits)
+			s := start(t, e, "native", p)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			o, err := s.Run(ctx, []string{"true"})
+			if err == nil {
+				t.Errorf("a result: exit %d, killed %q, stderr %q", o.Result.ExitCode, o.Result.Killed, o.Result.Stderr)
+			}
+			if len(o.Envelope) != 0 {
+				t.Errorf("a signed receipt: %s", o.Envelope)
+			}
+			receipts, rerr := os.ReadDir(e.ReceiptDir)
+			if rerr != nil || len(receipts) != 0 {
+				t.Errorf("receipt files %v, err %v", receipts, rerr)
+			}
+		})
+	}
+}

@@ -65,6 +65,11 @@ sandmeter has not been audited by a third party.
   of the process. `run` removes its sandbox before it prints anything.
 - Under the gVisor backend, a call that was cancelled before it started
   returns an error and no receipt.
+- Under the native backend, a command that never started, because a limit of
+  the policy or a cancel ended the preparation of its sandbox, is an error that
+  names the cause, without a receipt: `run` exits 125. It used to exit with
+  whatever the preparation ended with, 124 at the time limit. `replay` fails on
+  a receipt that was made that way.
 - `check` says "accepts" and lists the notes of the backend when there are
   some (no root, no `runsc`, no swap accounting).
 - The summary of a receipt with network mode `none` says that nothing recorded
@@ -95,6 +100,9 @@ sandmeter has not been audited by a third party.
   command could put a link to such a descriptor in the place of the image's
   `WORKDIR`: the next command of the session then started in a directory of the
   host. A working directory that is not in the sandbox is now refused.
+- Native backend: a command that never started got a signed receipt that said
+  it had run and failed, for example with `limits.pids = 1`, too few for the
+  process that prepares the sandbox. Nothing is signed for it now.
 - Native backend: a command could open `AF_VSOCK` and `AF_ALG` sockets, which
   no network namespace confines, even with `network.mode = "none"`. The syscall
   filter now refuses them.

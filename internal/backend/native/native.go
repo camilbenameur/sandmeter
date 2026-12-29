@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -282,6 +283,10 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (sandbox.Result, erro
 	if len(argv) == 0 {
 		return sandbox.Result{}, errors.New("native: empty argv")
 	}
+	// A call cancelled while it waited for its turn starts nothing.
+	if err := ctx.Err(); err != nil {
+		return sandbox.Result{}, fmt.Errorf("native: not started: %w", err)
+	}
 	s.execs++
 	r := &run{s: s, name: fmt.Sprintf("%s-%d", s.id, s.execs)}
 	// exec sets r.cleanup; read it when the deferred call runs, not now.
@@ -438,8 +443,10 @@ func (r *run) exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 	}
 	cfgW.Close()
 
-	// The error pipe closes on execve (success) or carries the setup error.
-	setupErr, _ := io.ReadAll(io.LimitReader(errR, 4096))
+	// The error pipe closes when the init executes the command or dies, and
+	// says which.
+	report, _ := io.ReadAll(io.LimitReader(errR, 4096))
+	started, setupErr := readStart(report)
 
 	waitErr := cmd.Wait()
 	waited = true
@@ -447,8 +454,12 @@ func (r *run) exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 		timer.Stop()
 	}
 	res.Duration = time.Since(start)
-	if len(setupErr) > 0 {
+	if setupErr != "" {
 		return res, fmt.Errorf("native: sandbox setup failed: %s", setupErr)
+	}
+	if !started {
+		stats, _ := cg.Stats()
+		return res, notStarted(ctx, timedOut.Load(), spec.Limits, stats, exitCode(waitErr, cmd), stderr.Bytes())
 	}
 
 	// Kill anything that escaped the PID 1 lifetime rule (should be nothing).
@@ -490,6 +501,31 @@ func startInit(cmd *exec.Cmd) error {
 		return fmt.Errorf("close inherited descriptors: %w", err)
 	}
 	return cmd.Start()
+}
+
+// readStart reads what the init wrote on errorFD: whether it reached the
+// command, or the error that stopped it. Neither means that it died.
+func readStart(report []byte) (started bool, setupErr string) {
+	setupErr, marked := strings.CutPrefix(string(report), startMark)
+	return marked && setupErr == "", setupErr
+}
+
+// notStarted says why the init died before it executed the command, with the
+// limit to raise when it is one. The causes are in the order of Result.Killed.
+// The command has not run: status and stderr are those of the init.
+func notStarted(ctx context.Context, timedOut bool, limits sandbox.Limits, stats sandbox.CgroupStats, status int, stderr []byte) error {
+	switch {
+	case timedOut:
+		return fmt.Errorf("native: not started: limits.wall (%v) passed while the sandbox was being prepared", limits.Wall)
+	case stats.OOMKills > 0:
+		return fmt.Errorf("native: not started: limits.memory (%d bytes) is too low to prepare the sandbox", limits.MemoryBytes)
+	case ctx.Err() != nil:
+		return fmt.Errorf("native: not started: %w", ctx.Err())
+	case stats.PIDsMaxHits > 0:
+		return fmt.Errorf("native: not started: limits.pids (%d) is too low to prepare the sandbox", limits.PIDs)
+	}
+	line, _, _ := strings.Cut(string(stderr), "\n")
+	return fmt.Errorf("native: not started: the init of the sandbox ended with status %d, stderr %q", status, line)
 }
 
 func exitCode(err error, cmd *exec.Cmd) int {

@@ -28,8 +28,16 @@ const InitArg = "__sandmeter_init"
 
 const (
 	configFD = 3 // parent -> init: JSON config; reading it is also the "go" signal
-	errorFD  = 4 // init -> parent: setup error text; closed by execve on success
+	errorFD  = 4 // init -> parent: startMark, then closed by execve; or the setup error text
 )
+
+// startMark is what the init writes on errorFD as its last act before the
+// execve. The pipe closes without it when the init died first, for example
+// at a limit of the policy: no command ran then, and nothing is signed. The
+// text of an error begins with "init:", never with the mark. An init killed
+// between the mark and the end of the execve still passes for a command that
+// started.
+const startMark = "\x00"
 
 // initConfig is everything the init needs. It crosses a pipe as JSON.
 type initConfig struct {
@@ -118,6 +126,9 @@ func initMain() error {
 		}
 	} else if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return fmt.Errorf("init: no_new_privs: %w", err)
+	}
+	if _, err := unix.Write(errorFD, []byte(startMark)); err != nil {
+		return fmt.Errorf("init: report the start: %w", err)
 	}
 	return fmt.Errorf("init: exec %s: %w", path, unix.Exec(path, cfg.Argv, cfg.Env))
 }
