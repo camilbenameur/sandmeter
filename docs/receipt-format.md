@@ -487,7 +487,7 @@ Nothing in `observed` is what the service intended: a value appears only if the 
 <!-- members: WorkspaceV2 -->
 | Member | Type | Source | Meaning |
 |---|---|---|---|
-| `manifest_sha256` | string | service | Hash of the import manifest the service computed from what it extracted: the project exactly as this command saw it. |
+| `manifest_sha256` | string | service | Hash of the import manifest the service computed from what it extracted: the project exactly as this command saw it. 64 digits. |
 | `entries` | integer | service | Number of entries of the import. |
 | `bytes` | integer | service | Size of the import, in bytes. |
 | `superseded` | list of objects | service | What the session had written at a path that then changed on the host, and that was dropped before this command so that the host's version is the one it saw. Sorted by `path` as the entries of a diff are, then by `layer`, strictly ascending: the same path of the same layer is listed once. At most 10,000 entries, and at most 4 MiB (4,194,304 bytes) once encoded, counting the list from its opening bracket to its closing one. |
@@ -599,8 +599,8 @@ hard to read: the entry is listed without content instead.
 <!-- members: ExportV2 -->
 | Member | Type | Source | Meaning |
 |---|---|---|---|
-| `manifest_sha256` | string | service | Hash of the manifest of the change set that left the service. |
-| `workspace_manifest_sha256` | string | service | The import manifest the changes are relative to. |
+| `manifest_sha256` | string | service | Hash of the manifest of the change set that left the service. 64 digits. |
+| `workspace_manifest_sha256` | string | service | The import manifest the changes are relative to. 64 digits. |
 | `status` | string | service | `complete` (the manifest lists every path the session changed under the project directory) or `truncated`. |
 | `reasons` | list of strings | service | With `truncated`: what cut the manifest short, from the budgets of a diff, in their order. Empty with `complete`. |
 | `entries` | integer | service | Number of entries of the manifest. |

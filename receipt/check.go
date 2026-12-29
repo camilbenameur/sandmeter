@@ -420,7 +420,7 @@ func checkNetwork(n NetworkV2) error {
 }
 
 func checkWorkspace(w *WorkspaceV2) error {
-	if err := checkDigest(w.ManifestSHA256, true); err != nil {
+	if err := checkDigest(w.ManifestSHA256, false); err != nil {
 		return at(err, "manifest_sha256")
 	}
 	if len(w.Superseded) > MaxSupersededEntries {
@@ -620,10 +620,10 @@ func checkName(text string, escaped bool) error {
 }
 
 func checkExport(e *ExportV2) error {
-	if err := checkDigest(e.ManifestSHA256, true); err != nil {
+	if err := checkDigest(e.ManifestSHA256, false); err != nil {
 		return at(err, "manifest_sha256")
 	}
-	if err := checkDigest(e.WorkspaceManifestSHA256, true); err != nil {
+	if err := checkDigest(e.WorkspaceManifestSHA256, false); err != nil {
 		return at(err, "workspace_manifest_sha256")
 	}
 	if !slices.Contains(exportStatusesV2, e.Status) {
