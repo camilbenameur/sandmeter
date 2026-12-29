@@ -56,7 +56,7 @@ fi
 # --- notes for this version ------------------------------------------------
 # Invariant: the same pattern as the signer that packaging/verify/verify-release.sh
 # accepts (refs/tags/vN.N.N, with an optional pre-release part). A tag that
-# this accepts and that script refuses would be built, signed and drafted,
+# this accepts and that script refuses would be built, signed and attested,
 # and then fail the check of its own signature.
 tag='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 if [[ $version =~ $tag ]]; then

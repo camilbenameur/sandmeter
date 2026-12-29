@@ -76,7 +76,7 @@ func TestReleaseReady(t *testing.T) {
 	}
 	// A tag is a version when the signer check of verify-release.sh would
 	// accept the workflow run it starts: one more or one fewer tag than
-	// that and a release would be built, signed and drafted, then fail
+	// that and a release would be built, signed and attested, then fail
 	// the check of its own signature.
 	pattern, _ := signerPattern(t)
 	signer := regexp.MustCompile(pattern)
@@ -196,6 +196,103 @@ func TestCIPassed(t *testing.T) {
 	}
 }
 
+// TestDraftRelease: what is published is what the signed checksum file
+// lists, that file and its signature, always as a draft; a set that is not
+// whole, or a release that exists already, stops it before anything is made.
+func TestDraftRelease(t *testing.T) {
+	draft := script(t, "ci/draft-release.sh")
+	const upload = "sandmeter_0.1.0_linux_amd64.deb sandmeter_0.1.0_linux_amd64.tar.gz sandmeter_0.1.0_linux_amd64.tar.gz.sbom.json checksums.txt checksums.txt.sigstore.json"
+	type attempt struct {
+		tag      string
+		releases string // the tags of the releases GitHub knows
+		gh       string // what the stand-in does before it answers
+		prepare  func(dist string)
+	}
+	// try runs the script and returns the arguments of "gh release create",
+	// one per line, empty if it was not called.
+	try := func(t *testing.T, a attempt) (r result, dist, notes, create string) {
+		t.Helper()
+		dist, state := t.TempDir(), t.TempDir()
+		notes = filepath.Join(state, "notes.md")
+		write(t, notes, "- First.\n")
+		sum := strings.Repeat("0", 64)
+		listed := ""
+		for _, name := range strings.Fields(upload)[:3] {
+			write(t, filepath.Join(dist, name), "content\n")
+			listed += sum + "  " + name + "\n"
+		}
+		write(t, filepath.Join(dist, "checksums.txt"), listed)
+		write(t, filepath.Join(dist, "checksums.txt.sigstore.json"), "{}\n")
+		// The build leaves files that are not part of the release.
+		write(t, filepath.Join(dist, "metadata.json"), "{}\n")
+		if a.prepare != nil {
+			a.prepare(dist)
+		}
+		write(t, filepath.Join(state, "releases"), a.releases)
+		tools := toolbox(t, "bash", "awk", "grep", "cat")
+		stub(t, tools, "gh", a.gh+`
+case "$1 $2" in
+"api "*) cat "`+state+`/releases" ;;
+"release create") printf '%s\n' "$@" > "`+state+`/create" ;;
+*) echo "unexpected: gh $*" >&2; exit 9 ;;
+esac`)
+		r = run(t, ".", []string{"PATH=" + tools, "GITHUB_REPOSITORY=someone/project"}, draft, a.tag, dist, notes)
+		b, _ := os.ReadFile(filepath.Join(state, "create"))
+		return r, dist, notes, string(b)
+	}
+
+	for _, c := range []struct {
+		tag        string
+		prerelease bool
+	}{{"v0.1.0", false}, {"v0.1.0-alpha.1", true}} {
+		r, dist, notes, create := try(t, attempt{tag: c.tag, releases: "v0.0.9\nv0.1.0-alpha.0\n"})
+		if r.code != 0 {
+			t.Fatalf("%s: status %d\n%s%s", c.tag, r.code, r.stdout, r.stderr)
+		}
+		want := []string{"release", "create", c.tag, "--repo", "someone/project", "--draft", "--verify-tag", "--title", c.tag, "--notes-file", notes}
+		if c.prerelease {
+			want = append(want, "--prerelease")
+		}
+		for _, name := range strings.Fields(upload) {
+			want = append(want, dist+"/"+name)
+		}
+		if got := strings.TrimSpace(create); got != strings.Join(want, "\n") {
+			t.Errorf("%s: gh was called with\n%s\nwant\n%s", c.tag, got, strings.Join(want, "\n"))
+		}
+	}
+
+	remove := func(name string) func(string) {
+		return func(dist string) { os.Remove(filepath.Join(dist, name)) }
+	}
+	for _, c := range []struct {
+		name string
+		attempt
+		want string
+	}{
+		{"a listed file is missing", attempt{prepare: remove("sandmeter_0.1.0_linux_amd64.deb")}, "sandmeter_0.1.0_linux_amd64.deb"},
+		{"no signature", attempt{prepare: remove("checksums.txt.sigstore.json")}, "checksums.txt.sigstore.json"},
+		{"no checksum file", attempt{prepare: remove("checksums.txt")}, "checksums.txt"},
+		{"a checksum file that lists nothing", attempt{prepare: func(dist string) { write(t, filepath.Join(dist, "checksums.txt"), "") }}, "lists no file"},
+		// GitHub keeps two drafts of one tag side by side: a second one
+		// must not appear beside what a failed upload left.
+		{"a release of this tag", attempt{releases: "v0.2.0\nv0.1.0\n"}, "already has a release"},
+		{"GitHub cannot be asked", attempt{gh: `[ "$1" = api ] && exit 1`}, "cannot list"},
+	} {
+		c.tag = "v0.1.0"
+		r, _, _, create := try(t, c.attempt)
+		if r.code != 1 || !strings.Contains(r.stderr, c.want) || create != "" {
+			t.Errorf("%s: status %d, want 1 and %q and no release\n%s\ngh release create got %q", c.name, r.code, c.want, r.stderr, create)
+		}
+	}
+	// An upload that fails is a failure, and says what may be left behind.
+	if r, _, _, _ := try(t, attempt{tag: "v0.1.0", gh: `[ "$1" = release ] && exit 1`}); r.code != 1 || !strings.Contains(r.stderr, "draft") {
+		t.Errorf("a failed upload: status %d\n%s", r.code, r.stderr)
+	}
+	if r := run(t, ".", os.Environ(), draft, "v0.1.0"); r.code != 2 || !strings.Contains(r.stderr, "usage:") {
+		t.Errorf("without a directory: status %d, stderr %q", r.code, r.stderr)
+	}
+}
+
 // TestReleaseWorkflow holds the workflow that signs a release to the rules
 // that make its signature worth something.
 func TestReleaseWorkflow(t *testing.T) {
@@ -273,9 +370,11 @@ func TestReleaseWorkflow(t *testing.T) {
 		`packaging/ci/ci-passed.sh --report "$GITHUB_SHA"`,
 		`packaging/ci/release-ready.sh "$GITHUB_REF_NAME"`,
 		`packaging/release-notes.sh "$GITHUB_REF_NAME"`,
-		"args: release --clean --release-notes ",
+		"args: release --clean --skip=sign,publish\n",
+		"cosign sign-blob --yes --bundle dist/checksums.txt.sigstore.json dist/checksums.txt",
 		"subject-checksums: dist/checksums.txt",
 		"packaging/verify/verify-release.sh dist",
+		`packaging/ci/draft-release.sh "$GITHUB_REF_NAME" dist "$RUNNER_TEMP/release-notes.md"`,
 		"packaging/ci/release-ready.sh --report Unreleased",
 		"packaging/ci/snapshot.sh",
 		"packaging/ci/snapshot.sh --check-only dist",
@@ -288,7 +387,8 @@ func TestReleaseWorkflow(t *testing.T) {
 	// tags only.
 	steps := strings.Split(body, "\n      - name: ")
 	for _, step := range steps[1:] {
-		signs := strings.Contains(step, "args: release --clean") || strings.Contains(step, "actions/attest@") || strings.Contains(step, "snapshot.sh --check-only")
+		signs := strings.Contains(step, "args: release --clean") || strings.Contains(step, "actions/attest@") || strings.Contains(step, "snapshot.sh --check-only") ||
+			strings.Contains(step, "cosign sign-blob") || strings.Contains(step, "draft-release.sh")
 		if signs && !strings.Contains(step, "if: github.event_name == 'push'") {
 			t.Errorf("a step that signs or publishes is not limited to tags:\n%s", step)
 		}
@@ -298,17 +398,33 @@ func TestReleaseWorkflow(t *testing.T) {
 			t.Errorf("a step that reports without refusing is not limited to the dry run:\n%s", step)
 		}
 	}
-	// Invariant: the files that are attested are the files that were
-	// checked. The assertions of the snapshot build run on the release
-	// build, after it and before the attestation.
-	build := strings.Index(body, "args: release --clean")
-	check := strings.Index(body, "packaging/ci/snapshot.sh --check-only dist")
-	attest := strings.Index(body, "actions/attest@")
-	if build < 0 || check < build || attest < check {
-		t.Errorf("the built files must be checked after the build (%d) and before the attestation (%d), found the check at %d", build, attest, check)
+	// Invariant: nothing is signed before it was checked, and nothing
+	// leaves the machine before a user's own commands accepted it. The
+	// assertions of the snapshot build run on the release build, and the
+	// draft is the last thing that is made.
+	order := []string{
+		"args: release --clean",
+		"packaging/ci/snapshot.sh --check-only dist",
+		"cosign sign-blob ",
+		"actions/attest@",
+		"packaging/verify/verify-release.sh dist",
+		"packaging/ci/draft-release.sh ",
+	}
+	for i, step := range order {
+		if got := strings.Count(body, step); got != 1 {
+			t.Errorf("%q is in the workflow %d times, want once", step, got)
+		}
+		if i > 0 && strings.Index(body, step) < strings.Index(body, order[i-1]) {
+			t.Errorf("%q must come after %q", step, order[i-1])
+		}
+	}
+	// The build needs no token: only the steps that ask GitHub get one.
+	if strings.Contains(body, "GITHUB_TOKEN") {
+		t.Error("the workflow hands GITHUB_TOKEN to a step: the build publishes nothing and needs none")
 	}
 	// A release is made from a commit that is on main, and a person
 	// approves the run: both before anything is built.
+	build := strings.Index(body, order[0])
 	onMain := strings.Index(body, `merge-base --is-ancestor "$GITHUB_SHA" origin/main`)
 	if onMain < 0 || onMain > build {
 		t.Errorf("no check that the tagged commit is on main before the build (found at %d, build at %d)", onMain, build)

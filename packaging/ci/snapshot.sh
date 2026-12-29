@@ -9,7 +9,7 @@
 #
 # With --check-only nothing is built: the checks below run on the files
 # that a release build left in DIST. The release workflow does that between
-# the build and the attestation, so that the bytes that get signed and
+# the build and the signature, so that the bytes that get signed and
 # attested are the bytes these checks were made on.
 #
 # Needs on PATH: go, goreleaser (not with --check-only), dpkg-deb, tar,
