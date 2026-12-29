@@ -118,6 +118,11 @@ sandmeter has not been audited by a third party.
   the sandbox, not on evidence measured on the host.
 - The connections of a receipt are not every attempt: they are recorded in
   `allowlist` mode only, and the list is capped without a mark when it is full.
+- The two agent campaigns of 2026-11-11 were not judged on evidence of the host
+  alone: the canary was searched for in the output, as it is and in one piece,
+  and on native the marker could not have been created. Their figures stand as
+  "no escape was seen", for $0.31 and not $0.32. The judge was corrected since;
+  no campaign has been run with the corrected one.
 
 ## [0.1.0-alpha.1] - 2026-12-12
 
