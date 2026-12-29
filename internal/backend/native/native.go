@@ -374,7 +374,7 @@ func (r *run) exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 		},
 	}
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
+	if err := startInit(cmd); err != nil {
 		cfgR.Close()
 		errW.Close()
 		return res, fmt.Errorf("native: start init: %w", err)
@@ -478,6 +478,18 @@ func (r *run) exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 		res.Connections = conns
 	}
 	return res, nil
+}
+
+// startInit starts the init without the descriptors that whoever started
+// sandmeter left open without close-on-exec. The init resolves paths that an
+// earlier command of the session controls, and /proc/self/fd would lead it
+// from such a descriptor to the files of the host. The pipes of ExtraFiles
+// still reach it: the child gets them as duplicates, without the mark.
+func startInit(cmd *exec.Cmd) error {
+	if err := closeOnExecFrom(configFD); err != nil {
+		return fmt.Errorf("close inherited descriptors: %w", err)
+	}
+	return cmd.Start()
 }
 
 func exitCode(err error, cmd *exec.Cmd) int {

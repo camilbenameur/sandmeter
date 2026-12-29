@@ -90,7 +90,11 @@ sandmeter has not been audited by a third party.
 - `limits.cpu = nan` set no CPU limit and the command ran without a receipt.
   A limit that is not a finite number is refused.
 - The native sandbox inherited the descriptors that its launcher had left open
-  without close-on-exec. The command now gets the three standard ones only.
+  without close-on-exec. The command now gets the three standard ones only, and
+  the process that prepares its sandbox does not get the others either. A
+  command could put a link to such a descriptor in the place of the image's
+  `WORKDIR`: the next command of the session then started in a directory of the
+  host. A working directory that is not in the sandbox is now refused.
 - Native backend: a command could open `AF_VSOCK` and `AF_ALG` sockets, which
   no network namespace confines, even with `network.mode = "none"`. The syscall
   filter now refuses them.

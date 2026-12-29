@@ -62,8 +62,9 @@ func Init() {
 
 func initMain() error {
 	// The command gets standard input, output and error, and nothing else: not
-	// errorFD, and not a directory or a file that whoever started sandmeter
-	// left open without close-on-exec, which would be a way to the host.
+	// errorFD. This only marks the descriptors. One that whoever started
+	// sandmeter left open would still be there for the paths resolved below:
+	// startInit is what keeps those out.
 	if err := closeOnExecFrom(configFD); err != nil {
 		return fmt.Errorf("init: close inherited descriptors: %w", err)
 	}
@@ -87,8 +88,8 @@ func initMain() error {
 		return err
 	}
 	if cfg.Workdir != "" {
-		if err := unix.Chdir(cfg.Workdir); err != nil {
-			return fmt.Errorf("init: chdir %s: %w", cfg.Workdir, err)
+		if err := enterWorkdir(cfg.Workdir); err != nil {
+			return err
 		}
 	}
 	for _, rl := range []struct {
@@ -147,6 +148,21 @@ func closeOnExecListed(first int) error {
 		if fd, err := strconv.Atoi(entry.Name()); err == nil && fd >= first {
 			unix.CloseOnExec(fd)
 		}
+	}
+	return nil
+}
+
+// enterWorkdir changes to the working directory of the command, after
+// pivot_root. An earlier command of the session may have put a link in its
+// place, and a link of /proc can lead out of the sandbox. The kernel has no
+// path to give for a directory that the root does not hold.
+func enterWorkdir(dir string) error {
+	if err := unix.Chdir(dir); err != nil {
+		return fmt.Errorf("init: chdir %s: %w", dir, err)
+	}
+	// Not os.Getwd, which believes $PWD.
+	if _, err := unix.Getwd(); err != nil {
+		return fmt.Errorf("init: chdir %s: not a directory of the sandbox: %w", dir, err)
 	}
 	return nil
 }
