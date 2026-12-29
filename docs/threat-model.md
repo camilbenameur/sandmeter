@@ -88,7 +88,9 @@ What follows from it:
 
 In this version: not held. Every command needs root, state lives under `/run`
 in directories other users can traverse, and receipts are written
-world-readable under predictable names.
+world-readable under predictable names. Only `sandmeter run` keeps its mounts
+in a mount namespace of its own: the MCP server, `replay` and `escape` mount in
+the host's.
 
 ### The network position
 
