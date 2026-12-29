@@ -10,8 +10,9 @@
 # installed (packaging/ci/install.sh, which also writes
 # packaging/ci/as-member.sh).
 #
-# Exit status 127 means that the extractor or the installed package is not
-# there yet, so that a pending gate reads "absent" and not "failed".
+# Exit status 127 means that the extractor, the installed package or a marked
+# quick start is not there yet, so that a pending gate reads "absent" and not
+# "failed".
 set -euo pipefail
 
 if [ "${CI:-}" != "true" ]; then
@@ -43,7 +44,15 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/scripts" "$work/project"
 
-go run ./internal/doctest/cmd/quickstart -o "$work/scripts"
+# Built first: "go run" ends with 1 whatever the status of the command.
+go build -o "$work/extract" ./internal/doctest/cmd/quickstart
+status=0
+"$work/extract" -o "$work/scripts" || status=$?
+case $status in
+  0) ;;
+  3) echo "quickstart.sh: no document marks a quick start: there is nothing to run yet" >&2; exit 127 ;;
+  *) exit 1 ;;
+esac
 found=0
 for script in "$work/scripts"/*; do
   [ -f "$script" ] && found=$((found + 1))
