@@ -162,20 +162,38 @@ func TestNoQuickStartYet(t *testing.T) {
 	}
 }
 
-// TestABlockShownInsideAnother: a page may show what a marked block looks
-// like without having it run. Only a fence of the same character, and at
-// least as long, closes the one around it.
-func TestABlockShownInsideAnother(t *testing.T) {
-	for name, shown := range map[string]string{
-		"in a longer fence":            "````text\n```text\n```\n```sh quickstart:shown\nsudo tool <id>\n```\n````\n",
-		"in a fence of the other kind": "```text\n~~~~\n~~~sh quickstart:shown\nsudo tool <id>\n~~~\n```\n",
+// TestAMarkedBlockThatIsNotTaken: whether a marked block is one depends, in
+// these places, on what is around it. A page that has one is refused: left
+// out without a word, the block would pass as one that was run.
+func TestAMarkedBlockThatIsNotTaken(t *testing.T) {
+	for _, tc := range []struct{ name, more, want string }{
+		{"in a longer fence", "````text\n```text\n```\n```sh quickstart:more\ntool\n```\n````\n", "docs/ci.md:9: a marked block inside the block of line 6"},
+		{"in a fence of the other kind", "```text\n~~~~\n~~~sh quickstart:more\ntool\n~~~\n```\n", "docs/ci.md:8: a marked block inside the block of line 6"},
+		{"after a fence that a list closed", "- ```sh\n  tool\n\n```sh quickstart:more\ntool\n```\n", "docs/ci.md:9: a marked block inside the block of line 6"},
+		{"indented as text", "Mark it:\n\n    ```sh quickstart:more\n    tool\n    ```\n", "docs/ci.md:8: a marked block that is quoted, or more than three spaces in"},
+		{"indented with a tab", "- Try:\n\n\t```sh quickstart:more\n\ttool\n\t```\n", "docs/ci.md:8: a marked block that is quoted, or more than three spaces in"},
+		{"in a quotation", "> ```sh QuickStart:more\n> tool\n> ```\n", "docs/ci.md:6: a marked block that is quoted, or more than three spaces in"},
 	} {
-		t.Run(name, func(t *testing.T) {
-			status, stderr, scripts := extract(t, tree(t, map[string]string{"README.md": readme + shown, "docs/ci.md": guide}))
-			if status != statusWritten || len(scripts) != 2 {
-				t.Errorf("status %d, stderr %q, scripts %q", status, stderr, scripts)
+		t.Run(tc.name, func(t *testing.T) {
+			status, stderr, scripts := extract(t, tree(t, map[string]string{"README.md": readme, "docs/ci.md": guide + tc.more}))
+			if status != statusRefused || !strings.Contains(stderr, tc.want) || len(scripts) != 0 {
+				t.Errorf("status %d, stderr %q, scripts %q\nwant status %d and %q", status, stderr, scripts, statusRefused, tc.want)
 			}
 		})
+	}
+}
+
+// TestAFenceOnTheLineOfAListItem: taken for text, such a fence would turn
+// the one that closes it into one that opens a block.
+func TestAFenceOnTheLineOfAListItem(t *testing.T) {
+	for _, item := range []string{"- ", "1. ", "10. ", "- * "} {
+		in := strings.Repeat(" ", len(item))
+		list := item + "```sh\n" + in + "tool a\n" + in + "```\n\n" +
+			item + "```sh quickstart:more\n" + in + "tool b\n" + in + "```\n\n"
+		status, stderr, scripts := extract(t, tree(t, map[string]string{"README.md": list + readme, "docs/ci.md": guide}))
+		if want := "# README.md:5\ntool b\n"; status != statusWritten || len(scripts) != 3 || scripts["more.sh"] != want {
+			t.Errorf("%q: status %d, stderr %q, scripts %q", item, status, stderr, scripts)
+		}
 	}
 }
 

@@ -10,8 +10,9 @@
 //
 // A quick start that is not there, or that such a user could not paste, is
 // refused, and then no file is written: a block that vanished or a marker
-// with a typing error must not pass as a quick start that works. A block
-// inside another one is text that the page shows, and is not taken.
+// with a typing error must not pass as a quick start that works. A marked
+// block must therefore stand where every reader of the page finds a block: one
+// that is shown inside another, quoted, or indented as text is refused too.
 //
 // The exit status is 0 when the scripts were written, 1 when the documents
 // were refused, 2 when the command could not do its work and 3 when there is
@@ -47,9 +48,15 @@ const usage = "usage: quickstart -o DIR\n"
 var required = []string{"oneshot", "ci"}
 
 var (
-	fenceLine = regexp.MustCompile("^( *)(`{3,}|~{3,})(.*)$")
-	marker    = regexp.MustCompile(`^sh quickstart:([a-z0-9][a-z0-9-]*)$`)
-	sudo      = regexp.MustCompile(`\bsudo\b`)
+	// The first line of a block, at most three spaces in or on the line of a
+	// list item. Further in, it depends on the lists around it whether the
+	// line is a fence or text.
+	opening = regexp.MustCompile("^( {0,3}(?:(?:[-*+]|[0-9]{1,9}[.)]) {1,4})*)(`{3,}|~{3,})(.*)$")
+	closing = regexp.MustCompile("^( *)(`{3,}|~{3,})(.*)$")
+	// What looks like a marked block, wherever it is on its line.
+	marked = regexp.MustCompile("(?i)(?:`{3,}|~{3,})[^`]*quickstart")
+	marker = regexp.MustCompile(`^sh quickstart:([a-z0-9][a-z0-9-]*)$`)
+	sudo   = regexp.MustCompile(`\bsudo\b`)
 	// One word between angle brackets. "cmd <in >out" is not one.
 	placeholder = regexp.MustCompile(`<[A-Za-z][A-Za-z0-9_.-]*>`)
 )
@@ -125,7 +132,7 @@ func read(root string) (blocks []block, problems []string, err error) {
 }
 
 // scan reads the fences of one page. It follows every fence, marked or not:
-// that is how a block shown inside another is told from a block of its own.
+// that is how it knows where a block begins and ends.
 func scan(file, text string) (blocks []block, problems []string) {
 	var (
 		open           bool
@@ -133,8 +140,8 @@ func scan(file, text string) (blocks []block, problems []string) {
 		indent, border string
 	)
 	for i, line := range strings.Split(text, "\n") {
-		m := fenceLine.FindStringSubmatch(line)
 		if open {
+			m := closing.FindStringSubmatch(line)
 			if m != nil && strings.HasPrefix(m[2], border) && strings.TrimSpace(m[3]) == "" {
 				open = false
 				if current.name != "" {
@@ -142,11 +149,18 @@ func scan(file, text string) (blocks []block, problems []string) {
 				}
 				continue
 			}
+			if marked.MatchString(line) {
+				problems = append(problems, fmt.Sprintf("%s:%d: a marked block inside the block of line %d is not run", file, i+1, current.line))
+			}
 			current.lines = append(current.lines, unindent(line, len(indent)))
 			continue
 		}
+		m := opening.FindStringSubmatch(line)
 		// With a backtick after it, a run of backticks is code in a sentence.
 		if m == nil || m[2][0] == '`' && strings.Contains(m[3], "`") {
+			if marked.MatchString(line) {
+				problems = append(problems, fmt.Sprintf("%s:%d: a marked block that is quoted, or more than three spaces in, is not run", file, i+1))
+			}
 			continue
 		}
 		open, indent, border = true, m[1], m[2]
