@@ -125,9 +125,10 @@ func TestDocumentedCommandsStartAtTheMargin(t *testing.T) {
 	})
 	equal("packaging/ci/uninstall.sh", margin("packaging/ci/uninstall.sh", "sudo "), []string{
 		`sudo systemctl disable --now sandmeter.socket`,
-		`sudo systemctl stop sandmeter.service`,
+		`sudo systemctl stop sandmeter.service sandmeter.slice`,
 		`sudo dpkg --purge sandmeter`,
 		`sudo systemctl daemon-reload`,
+		`sudo systemctl reset-failed 'sandmeter.*'`,
 	})
 	// Every privileged command of the two scripts is one of those: nothing
 	// is done as root that the page would not show.

@@ -35,7 +35,8 @@ trap 'rm -rf "$work"' EXIT
 # host_state prints one line per thing on this host that belongs to
 # sandmeter, in the vocabulary of packaging/footprint.txt: an absolute path,
 # or "group:NAME". Besides those, lines the footprint can never list: a unit
-# file systemd knows, a unit that is active, the package in dpkg's records.
+# file systemd knows, a unit that is not inactive (a failed one outlives its
+# file), the package in dpkg's records.
 #
 # Paths are found by name, anywhere a package or an administrator's command
 # puts files. Left out: /home and /tmp, where this checkout and the build
@@ -49,7 +50,7 @@ host_state() {
   # Each of the three commands below may exit non-zero when it finds
   # nothing, which is the answer wanted here.
   { systemctl list-unit-files --no-legend --no-pager 'sandmeter*' || true; } | awk '{ print "unit-file:" $1 ":" $2 }'
-  { systemctl list-units --no-legend --no-pager --plain --state=active 'sandmeter*' || true; } | awk '{ print "active-unit:" $1 }'
+  { systemctl list-units --no-legend --no-pager --plain 'sandmeter*' || true; } | awk '{ print "unit:" $1 ":" $3 }'
   { dpkg-query --show --showformat='package:${Package}:${db:Status-Abbrev}\n' sandmeter 2>/dev/null || true; } | tr -d ' '
 }
 
