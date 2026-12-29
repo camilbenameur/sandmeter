@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -140,18 +141,48 @@ func TestExitStatus(t *testing.T) {
 	e, pub := newTestEngine(t)
 	forEachBackend(t, e, func(t *testing.T, backend string) {
 		s := start(t, e, backend, policy.Default())
-		o := runOK(t, s, "sh", "-c", "exit 7")
-		if o.Result.ExitCode != 7 {
-			t.Fatalf("exit %d, want 7; stderr %q", o.Result.ExitCode, o.Result.Stderr)
-		}
-		rec, err := receipt.Verify(o.Envelope, pub)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if rec.ExitCode != 7 {
-			t.Errorf("the receipt says exit %d, want 7", rec.ExitCode)
+		// 128 is also what runsc ends with when it fails itself.
+		for _, want := range []int{7, 128} {
+			o := runOK(t, s, "sh", "-c", fmt.Sprintf("exit %d", want))
+			if o.Result.ExitCode != want {
+				t.Fatalf("exit %d, want %d; stderr %q", o.Result.ExitCode, want, o.Result.Stderr)
+			}
+			rec, err := receipt.Verify(o.Envelope, pub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec.ExitCode != want {
+				t.Errorf("the receipt says exit %d, want %d", rec.ExitCode, want)
+			}
 		}
 	})
+}
+
+// TestAProgramThatIsNotInTheImage runs nothing, so there is nothing to sign,
+// and the session goes on.
+func TestAProgramThatIsNotInTheImage(t *testing.T) {
+	e, _ := newTestEngine(t)
+	forEachBackend(t, e, func(t *testing.T, backend string) {
+		s := start(t, e, backend, policy.Default())
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		o, err := s.Run(ctx, []string{"/nosuch"})
+		if err == nil {
+			t.Errorf("no error, exit %d, stderr %q", o.Result.ExitCode, o.Result.Stderr)
+		}
+		noReceipt(t, e, s)
+		if o := runOK(t, s, "true"); o.Result.ExitCode != 0 {
+			t.Errorf("the next command: exit %d, stderr %q", o.Result.ExitCode, o.Result.Stderr)
+		}
+	})
+}
+
+func noReceipt(t *testing.T, e *Engine, s *Session) {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(e.ReceiptDir, s.ID+"-*.json"))
+	if err != nil || len(files) != 0 {
+		t.Errorf("receipts written: %v (%v)", files, err)
+	}
 }
 
 func TestReadOnlyRoot(t *testing.T) {

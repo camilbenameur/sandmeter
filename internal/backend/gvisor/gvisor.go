@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -339,15 +340,33 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		"--overlay2", "none", // writes must reach our overlay so the diff sees them
 		"--oci-seccomp",
 	}
-	stdout := &iox.LimitedBuffer{Limit: opts.OutputLimit}
-	stderr := &iox.LimitedBuffer{Limit: opts.OutputLimit}
-	cmd := exec.Command(s.b.path, append(global, "run", "--bundle", bundle, name)...)
-	cmd.Stdout, cmd.Stderr = stdout, stderr
-	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL, Setsid: true}
 	cleanups = append(cleanups, func() {
 		exec.Command(s.b.path, append(global, "delete", "--force", name)...).Run()
 	})
+	if res, err = s.runRunsc(ctx, global, bundle, name, cg); err != nil {
+		return res, err
+	}
+	if pair != nil {
+		conns, err := netpolicy.Attempts(context.Background(), pair.Table)
+		if err != nil {
+			return res, fmt.Errorf("gvisor: read connection log: %w", err)
+		}
+		res.Connections = conns
+	}
+	return res, nil
+}
+
+// runRunsc runs the container name of bundle, whose processes are in the group
+// cg, and waits for its end. The error is a failure of runsc, not of the
+// command, and leaves in res what was printed until then.
+func (s *Sandbox) runRunsc(ctx context.Context, global []string, bundle, name string, cg *cgroup.Group) (res sandbox.Result, err error) {
+	stdout := &iox.LimitedBuffer{Limit: s.b.opts.OutputLimit}
+	stderr := &iox.LimitedBuffer{Limit: s.b.opts.OutputLimit}
+	args := slices.Concat(global, endingFlags(bundle), []string{"run", "--bundle", bundle, name})
+	cmd := exec.Command(s.b.path, args...)
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL, Setsid: true}
 
 	kill := func() {
 		// Bounded: the caller waits for this call before it looks at the
@@ -392,13 +411,10 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		res.Killed = "oom"
 	case ctx.Err() != nil:
 		res.Killed = "cancelled"
-	}
-	if pair != nil {
-		conns, err := netpolicy.Attempts(context.Background(), pair.Table)
-		if err != nil {
-			return res, fmt.Errorf("gvisor: read connection log: %w", err)
+	default:
+		if err := checkEnding(bundle, res); err != nil {
+			return res, err
 		}
-		res.Connections = conns
 	}
 	return res, nil
 }
