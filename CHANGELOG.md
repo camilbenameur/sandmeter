@@ -69,6 +69,10 @@ sandmeter has not been audited by a third party.
   some (no root, no `runsc`, no swap accounting).
 - The summary of a receipt with network mode `none` says that nothing recorded
   connections, instead of "0 allowed, 0 denied".
+- `verify` reads the members of an envelope under their exact names, and
+  refuses an envelope that is not UTF-8 or names a member twice. It used to
+  take `Payload` for `payload` and the last of two, so that one file could
+  verify as one receipt here and as another with `jq` and `openssl`.
 
 ### Removed
 

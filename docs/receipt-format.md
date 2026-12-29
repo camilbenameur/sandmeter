@@ -50,10 +50,12 @@ What a verifier accepts, as DSSE requires:
 - any number of signatures up to 64, of which **every one is tried**: the record verifies if at least one
   signature is valid for the key the verifier holds. `keyid` never decides whether a signature is tried;
 - members of the envelope it does not know, which it ignores. The envelope is not signed, so nothing in it can
-  change what the payload says. This tolerance stops at the envelope: the payload is read strictly.
+  change what the payload says. This tolerance stops at the envelope: the payload is read strictly. Names
+  are compared exactly, case included: `Payload` is a member a verifier does not know.
 
 A verifier refuses an envelope whose `payloadType` is anything else, an envelope larger than 64 MiB (before
-decoding anything in it), and an envelope with more than 64 signatures.
+decoding anything in it), and an envelope with more than 64 signatures. It also refuses an envelope that is not
+JSON in UTF-8, or in which an object names a member twice: two verifiers could each read another payload.
 
 ## 2. The signed bytes
 
