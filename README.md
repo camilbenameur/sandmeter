@@ -65,21 +65,23 @@ It is not affiliated with any model vendor or with the gVisor project.
 
 ## Results
 
-These numbers come from one run of the `measure` workflow on a GitHub-hosted
-`ubuntu-latest` runner (2 vCPU, ~8 GB, kernel 7.0.0-azure) on 2026-11-11.
-Reproduce them on a throwaway VM with
+The figures of the benchmark come from one run of the `measure` workflow on a
+GitHub-hosted `ubuntu-latest` runner (2 vCPU, ~8 GB, kernel 7.0.0-azure) on
+2026-11-11. The raw JSON of that run was an artifact of the workflow and is not
+in this repository. To measure again on a throwaway VM, run
 `sudo env SANDMETER_THROWAWAY_HOST="$(hostname)" sandmeter escape -probe /usr/lib/sandmeter/sandmeter-probe`
 (the path the Debian package installs; the archive holds `sandmeter-probe` beside
-`sandmeter`) and `sudo sandmeter-lab bench -backends native,gvisor`; the
-raw benchmark JSON is in that workflow's artifacts, and [docs/escape.md](docs/escape.md)
-and [docs/bench.md](docs/bench.md) hold the full tables. Numbers from other
-hardware are not comparable.
+`sandmeter`) and `sudo sandmeter-lab bench -backends native,gvisor`. The
+benchmark was rewritten since that run and times its columns differently.
+[docs/escape.md](docs/escape.md) and [docs/bench.md](docs/bench.md) hold the full
+tables. Numbers from other hardware are not comparable.
 
 ### Escape suite
 
-This table does not come from that run: it is from the `escape` job of the `ci`
-workflow, run on 2026-12-22 at commit `b3752ca` on `ubuntu-24.04`, and the jobs
-on `ubuntu-22.04` and `ubuntu-24.04-arm` counted the same. Each of the 15 cases
+This table does not come from the run of the benchmark: it is from the `escape`
+job of the `ci` workflow, run on 2026-12-22 at commit `b3752ca` on
+`ubuntu-24.04`, and the jobs on `ubuntu-22.04` and `ubuntu-24.04-arm` counted
+the same. Each of the 15 cases
 runs on both backends. Evidence measured on the host (a canary token, a
 marker file, host sysctls compared before and after, TCP listeners, the
 firewall log, cgroup counters) overrides what the script claims. A `blocked`
@@ -174,20 +176,24 @@ only.
 
 ### Benchmark
 
-| Backend | Start p50 / p99 | Snapshot p50 | Restore p50 | CPU loop vs chroot | Concurrent (20) |
-|---|---|---|---|---|---|
-| native | 5.7 ms / 10.5 ms | 0.3 ms | 0.3 ms | x1.04 | 20 ok in 2.1 s |
-| gvisor | 53.6 ms / 74.5 ms | 0.8 ms | 0.5 ms | x1.21 | 20 ok in 2.9 s |
+| Backend | Start p50 / p99 | Snapshot p50 | Restore p50 |
+|---|---|---|---|
+| native | 5.7 ms / 10.5 ms | 0.3 ms | 0.3 ms |
+| gvisor | 53.6 ms / 74.5 ms | 0.8 ms | 0.5 ms |
 
 Start is the backend's own duration for `true` in a session that is already
 started, 100 runs per backend: from the launch of the process (a `clone` under
 native, `runsc` under gVisor) to its exit, namespaces, init and exec included.
 It excludes the overlay mount, the creation and removal of the cgroup and the
-receipt, so it is not a cold start. The CPU ratio
-compares a shell loop against a plain `chroot` into the same image layers, which
-still pays process start but has no isolation. The I/O overhead row is not
-reported: the `chroot` baseline could not run the fsync workload, so there is no
-honest ratio to show.
+receipt, so it is not a cold start.
+
+The run also timed a CPU loop and 20 sandboxes started at once. Those figures are
+not repeated here, because they time something else too: the start of the sandbox
+for the loop, which lasted under half a second, and a `sleep 2` for the 20
+sandboxes. [docs/bench.md](docs/bench.md) has them and says what is in them. The
+present benchmark subtracts the sleep and sizes the loop to about 8 s; no run of
+it is published yet. The I/O overhead is not reported: the `chroot` baseline
+could not run the fsync workload, so there is no honest ratio to show.
 
 ## Guaranteed / not guaranteed
 

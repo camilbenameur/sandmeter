@@ -127,6 +127,10 @@ sandmeter has not been audited by a third party.
   is refused: the probe reports silence as a refusal, and the network of the
   runner is documented to drop the reply on its own. The recorded table is
   unchanged; read the case as not tested.
+- The README no longer gives the CPU ratio and the time of 20 concurrent
+  sandboxes measured on 2026-11-11: the first includes the start of the sandbox,
+  the second a `sleep 2`. `docs/bench.md` keeps them and says so. A new run of
+  the benchmark is needed to replace them.
 
 ## [0.1.0-alpha.1] - 2026-12-12
 
