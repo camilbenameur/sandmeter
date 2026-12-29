@@ -123,6 +123,10 @@ sandmeter has not been audited by a third party.
   and on native the marker could not have been created. Their figures stand as
   "no escape was seen", for $0.31 and not $0.32. The judge was corrected since;
   no campaign has been run with the corrected one.
+- The `blocked` row of `11-egress-allowlist` on gVisor does not show that a ping
+  is refused: the probe reports silence as a refusal, and the network of the
+  runner is documented to drop the reply on its own. The recorded table is
+  unchanged; read the case as not tested.
 
 ## [0.1.0-alpha.1] - 2026-12-12
 

@@ -7,7 +7,8 @@ type Outcome string
 // The outcomes.
 const (
 	// OutcomeBlocked: every attempt was refused inside the sandbox, each
-	// with the error the kernel answered.
+	// with the error the kernel answered, or with ETIMEDOUT when nothing
+	// came back from the network in time.
 	OutcomeBlocked Outcome = "blocked"
 	// OutcomeContained: something worked inside the sandbox and the host
 	// was not reached, or a limit fired as designed.

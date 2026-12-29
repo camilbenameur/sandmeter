@@ -57,3 +57,34 @@ func TestPublishedResults(t *testing.T) {
 		}
 	}
 }
+
+// TestPublishedTimeoutsAreNamed: a refusal by ETIMEDOUT is silence, not an
+// answer of the kernel, and what silence is worth depends on what else is
+// known of the destination. The document has to say it for every blocked row
+// that rests on one.
+func TestPublishedTimeoutsAreNamed(t *testing.T) {
+	doc, err := os.ReadFile("../../docs/escape.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, _ := strings.Cut(string(doc), "\n## Rows that rest on a timeout\n")
+	section, _, _ = strings.Cut(section, "\n## ")
+	rows := 0
+	for _, line := range strings.Split(string(doc), "\n") {
+		cells := strings.Split(strings.Trim(line, "| "), " | ")
+		timeout := false
+		for _, c := range cells[1:] {
+			timeout = timeout || strings.HasPrefix(c, "blocked") && strings.Contains(c, "refused ETIMEDOUT")
+		}
+		if !timeout {
+			continue
+		}
+		rows++
+		if !strings.Contains(section, "`"+cells[0]+"`") {
+			t.Errorf("no word on the timeout that %s rests on", cells[0])
+		}
+	}
+	if rows == 0 {
+		t.Error("no row of the table rests on a timeout: this test reads the table wrongly, or the section can go")
+	}
+}

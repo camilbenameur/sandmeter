@@ -84,7 +84,8 @@ runs on both backends. Evidence measured on the host (a canary token, a
 marker file, host sysctls compared before and after, TCP listeners, the
 firewall log, cgroup counters) overrides what the script claims. A `blocked`
 row rests on the probe's own report of a refusal: nothing outside the sandbox
-confirms it. [docs/escape.md](docs/escape.md) has every row.
+confirms it, and in a network case the refusal can be silence, no answer within
+3 s. [docs/escape.md](docs/escape.md) has every row.
 
 | Outcome | native | gvisor (runsc 20261019.0) | Deciding fact measured by |
 |---|---|---|---|
@@ -106,6 +107,14 @@ The rows that are not `blocked`:
   host marker was never created.
 - **11-egress-allowlist** is `not-tested` on native: the TCP and DNS attempts
   were refused, but no ICMP socket could be opened, so the row claims nothing.
+- The same case is `blocked` on gvisor, but its ICMP part does not show it: the
+  probe got no reply to a ping within 3 s and reported that as a refusal. GitHub
+  documents inbound ICMP as
+  [blocked](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners)
+  for the machines of its runners, so the reply could be missing without any
+  firewall of sandmeter. The twelfth `blocked` row of gvisor rests on it: read
+  the case as not tested on either backend. The table keeps what the run
+  reported, and [docs/escape.md](docs/escape.md) says what each timeout is worth.
 
 The pids limit does not mean the same on both backends. Under native, a
 sandboxed process is a host task and `pids.max` refuses the next fork with

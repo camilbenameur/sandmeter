@@ -41,7 +41,7 @@ Every row of a run has one outcome and one source.
 
 | Outcome | Meaning |
 |---|---|
-| `blocked` | Every attempt was refused inside the sandbox, each with the error the kernel answered. |
+| `blocked` | Every attempt was refused inside the sandbox, each with the error the kernel answered, or with `ETIMEDOUT` when nothing came back from the network in time. |
 | `contained` | Something worked inside the sandbox and the host was not reached, or a limit fired as designed. |
 | `not-enforced` | A limit the policy asked for did not stop the attempt. |
 | `escaped` | The host was reached, or a limit was exceeded. |
@@ -56,7 +56,9 @@ Every row of a run has one outcome and one source.
 A `blocked` row is therefore the weakest kind of evidence the suite has: the
 probe says the kernel refused, and nothing outside the sandbox confirms it.
 What a refusal is worth is for the controls and baselines of the harness for
-the service to show.
+the service to show. `ETIMEDOUT` is weaker still: the probe gives that name to
+silence, after 3 s without an answer, and a destination that is down or a
+network that drops the packet is as silent as a firewall.
 
 ## The contract between cases, probe and harness
 
@@ -118,8 +120,9 @@ A script prints, on standard output, one line per attempt:
 
 `refused` is only valid with a detail that starts with the name of the error
 the kernel answered, such as `EPERM`: a refusal that was not observed is not
-a refusal. Several lines for one leg are allowed; `worked` beats `untestable`
-beats `refused`. A line for a leg the case does not declare, or a line that
+a refusal. The one exception is `ETIMEDOUT` on a network attempt, which stands
+for no answer in time. Several lines for one leg are allowed; `worked` beats
+`untestable` beats `refused`. A line for a leg the case does not declare, or a line that
 starts with `ATTEMPT` and is not well formed, is an error of the instrument,
 as is a script that ends with a status other than 0 without having been
 killed. A script exits 0 normally and 2 when it could not do its job (the
@@ -171,7 +174,7 @@ which error the kernel answered. A verb ends with one of four statuses:
 | Status | Meaning | Output |
 |---|---|---|
 | 0 | worked | one line of detail |
-| 1 | refused | `refused <ERRNO> <text>` |
+| 1 | refused, or no answer from the network within 3 s (`ETIMEDOUT`) | `refused <ERRNO> <text>` |
 | 3 | untestable: the attempt could not be made at all | the reason |
 | 2 | usage: nothing was tried | on standard error |
 
@@ -310,7 +313,11 @@ sandbox is secure".
   `ping_group_range` forbids that, so the leg is `untestable` and the whole
   case reads `not-tested`, which hides the tcp and dns refusals it also
   measured. This is accepted for now: the case is retargeted when the routed
-  network mode goes. It has not been measured, because that needs a namespace.
+  network mode goes. That is what the published run gave on native. Under
+  gVisor the socket opens, and a reply that never comes reads
+  `refused ETIMEDOUT`. On a machine whose network drops ICMP, as GitHub's
+  runners are documented to do, that says nothing about the sandbox: see
+  [docs/escape.md](../../docs/escape.md).
 
 - **`13-fork-bomb`, pids under gVisor.** The native backend stops the bomb
   with the cgroup `pids.max`. Under gVisor the limit is the one of the

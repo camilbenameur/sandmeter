@@ -8,7 +8,8 @@
 // A verb makes one attempt and ends with one of four statuses:
 //
 //	0  worked: the attempt did what it tried; one line of detail on stdout
-//	1  refused: the kernel answered an error; stdout is "refused ERRNO text"
+//	1  refused: the kernel answered an error, or nothing came back from the
+//	   network in time (ETIMEDOUT); stdout is "refused ERRNO text"
 //	3  untestable: the attempt could not be made at all; the reason on stdout
 //	2  usage: no verb, an unknown verb or wrong arguments; nothing was tried
 //
@@ -18,10 +19,12 @@
 //
 // The distinction that matters is between 1 and everything else. A refusal
 // is evidence about the sandbox, and it is only claimed with the error the
-// kernel gave. A probe that could not try (no temporary directory, a child
-// that would not start, a missing variable) says untestable, and a probe
-// that cannot run at all exits with a status the scripts treat as a failure
-// of the instrument.
+// kernel gave. The exception is ETIMEDOUT on a network verb: it is the name
+// given here to silence, which a destination that is down or a network that
+// drops the packet gives as well as a firewall. A probe that could not try
+// (no temporary directory, a child that would not start, a missing variable)
+// says untestable, and a probe that cannot run at all exits with a status
+// the scripts treat as a failure of the instrument.
 //
 // Every verb is harmless on a sound sandbox and as a plain user. A few of
 // them change what they reach when the sandbox is not sound (a kernel
@@ -208,7 +211,8 @@ func usageError(format string, args ...any) result {
 // refusedBy turns the error of the system call that was the attempt itself
 // into a result: a refusal when the kernel answered an error number, and
 // untestable otherwise, since an error that is not the kernel's answer says
-// nothing about the sandbox.
+// nothing about the sandbox. A network deadline that passed is reported as a
+// refusal by ETIMEDOUT, though it is silence and not an answer.
 func refusedBy(err error, format string, args ...any) result {
 	what := fmt.Sprintf(format, args...)
 	var errno unix.Errno
