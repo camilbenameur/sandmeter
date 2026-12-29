@@ -115,7 +115,6 @@ func TestRefusals(t *testing.T) {
 		want          string
 	}{
 		{"a block that vanished", readme, "# CI\n", `no block is marked "sh quickstart:ci"`},
-		{"every block vanished", "# Tool\n", "# CI\n", "no block is marked as a quick start"},
 		{"the commands of a block vanished", readme, "```sh quickstart:ci\n# tool run\n\n```\n", "docs/ci.md:1: quickstart:ci holds no command"},
 		{"a marker without a name", readme, guide + "```sh quickstart\ntool\n```\n", `docs/ci.md:6: "sh quickstart" is not a marker`},
 		{"a marker of another language", readme, guide + "```bash quickstart:more\ntool\n```\n", `docs/ci.md:6: "bash quickstart:more" is not a marker`},
@@ -137,6 +136,27 @@ func TestRefusals(t *testing.T) {
 			}
 			if len(scripts) != 0 {
 				t.Errorf("scripts were written: %q", scripts)
+			}
+		})
+	}
+}
+
+// TestNoQuickStartYet: documents that mark nothing are told from documents
+// whose only marks are wrong, which must not read as "not written yet".
+func TestNoQuickStartYet(t *testing.T) {
+	for _, tc := range []struct {
+		name, readme string
+		status       int
+		want         string
+	}{
+		{"no mark", "# Tool\n\n```sh\ntool\n```\n", statusUnmarked, "no block is marked as a quick start"},
+		{"every mark is mistyped", "```bash quickstart:oneshot\ntool\n```\n```sh quickstart_ci\ntool\n```\n", statusRefused, `README.md:4: "sh quickstart_ci" is not a marker`},
+		{"the only block is not closed", "```sh quickstart:oneshot\ntool\n", statusRefused, "README.md:1: the fence is not closed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, stderr, scripts := extract(t, tree(t, map[string]string{"README.md": tc.readme}))
+			if status != tc.status || !strings.Contains(stderr, tc.want) || len(scripts) != 0 {
+				t.Errorf("status %d, stderr %q, scripts %q\nwant status %d and %q", status, stderr, scripts, tc.status, tc.want)
 			}
 		})
 	}
@@ -228,18 +248,14 @@ func TestABrokenQuickStartFails(t *testing.T) {
 }
 
 // TestTheDocumentsOfThisRepository holds the pages themselves to the rules,
-// in the unit tests, from the first marked block on. The commands are run by
-// the job quickstart alone, against the installed package.
+// in the unit tests, from the first mark on, sound or not. The commands are
+// run by the job quickstart alone, against the installed package.
 func TestTheDocumentsOfThisRepository(t *testing.T) {
 	root := filepath.Join("..", "..", "..", "..")
-	found, _, err := read(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(found) == 0 {
+	status, stderr, scripts := extract(t, root)
+	if status == statusUnmarked {
 		t.Skip("no document marks a quick start yet")
 	}
-	status, stderr, scripts := extract(t, root)
 	if status != statusWritten {
 		t.Fatalf("status %d:\n%s", status, stderr)
 	}

@@ -14,7 +14,8 @@
 // inside another one is text that the page shows, and is not taken.
 //
 // The exit status is 0 when the scripts were written, 1 when the documents
-// were refused and 2 when the command could not do its work.
+// were refused, 2 when the command could not do its work and 3 when there is
+// no quick start yet: no block is marked, and none is marked wrongly.
 package main
 
 import (
@@ -33,9 +34,10 @@ func main() {
 
 // Exit statuses.
 const (
-	statusWritten = 0
-	statusRefused = 1
-	statusFailed  = 2
+	statusWritten  = 0
+	statusRefused  = 1
+	statusFailed   = 2
+	statusUnmarked = 3
 )
 
 const usage = "usage: quickstart -o DIR\n"
@@ -78,6 +80,10 @@ func run(root string, args []string, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "quickstart: %v\n", err)
 		return statusFailed
+	}
+	if len(blocks) == 0 && len(problems) == 0 {
+		fmt.Fprintln(stderr, `quickstart: README.md, docs/*.md: no block is marked as a quick start ("sh quickstart:NAME")`)
+		return statusUnmarked
 	}
 	problems = append(problems, check(blocks)...)
 	if len(problems) != 0 {
@@ -170,9 +176,6 @@ func unindent(line string, n int) string {
 // check returns what keeps the blocks from being a quick start for a user
 // without root.
 func check(blocks []block) (problems []string) {
-	if len(blocks) == 0 {
-		return []string{`README.md, docs/*.md: no block is marked as a quick start ("sh quickstart:NAME")`}
-	}
 	seen := map[string]block{}
 	for _, b := range blocks {
 		if first, ok := seen[b.name]; ok {
