@@ -115,8 +115,9 @@ sandmeter has not been audited by a third party.
 - An nftables table left by an earlier sandbox was extended instead of
   replaced, and kept its destinations allowed.
 - Documented in the threat model, not fixed: a crash in a native sandbox can
-  start a piped core handler of the host as root, and a reload of the host
-  firewall during a command removes the egress rules.
+  start a piped core handler of the host as root, a reload of the host firewall
+  during a command removes the egress rules, and a native command can outlive a
+  sandmeter that was killed, without its time limit.
 
 ### Withdrawn claims and refused capabilities
 
