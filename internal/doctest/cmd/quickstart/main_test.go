@@ -105,6 +105,15 @@ func TestAChangedCommandIsTheOneThatRuns(t *testing.T) {
 	}
 }
 
+// TestABlockOfAnotherKind: the words after the language are for other uses
+// too, and a block that has them is no quick start.
+func TestABlockOfAnotherKind(t *testing.T) {
+	status, stderr, scripts := extract(t, tree(t, map[string]string{"README.md": readme, "docs/ci.md": guide + "```toml policy\na = 1\n```\n"}))
+	if status != statusWritten || len(scripts) != 2 {
+		t.Errorf("status %d, stderr %q, scripts %q", status, stderr, scripts)
+	}
+}
+
 // TestRefusals: a quick start that vanished, or that a user without root
 // could not paste, is an error that names the place, and no script is
 // written: the job must not run the half that is left.
@@ -120,6 +129,8 @@ func TestRefusals(t *testing.T) {
 		{"a marker of another language", readme, guide + "```bash quickstart:more\ntool\n```\n", `docs/ci.md:6: "bash quickstart:more" is not a marker`},
 		{"a name that is not one", readme, guide + "```sh quickstart:../more\ntool\n```\n", `docs/ci.md:6: "sh quickstart:../more" is not a marker`},
 		{"a marker in capitals", readme, guide + "```sh QuickStart:more\ntool\n```\n", `docs/ci.md:6: "sh QuickStart:more" is not a marker`},
+		{"a marker with a hyphen", readme, guide + "```sh quick-start:more\ntool\n```\n", `docs/ci.md:6: "sh quick-start:more" is not a marker`},
+		{"a marker with a letter left out", readme, guide + "```sh quikstart:more\ntool\n```\n", `docs/ci.md:6: "sh quikstart:more" is not a marker`},
 		{"a name used twice", readme, guide + "```sh quickstart:oneshot\ntool\n```\n", "docs/ci.md:6: quickstart:oneshot is already at README.md:7"},
 		{"a fence that is not closed", strings.TrimSuffix(readme, "```\n"), guide, "README.md:7: the fence is not closed"},
 		{"sudo", readme, "```sh quickstart:ci\ntool a\nsudo tool b\n```\n", "docs/ci.md:3: sudo in quickstart:ci"},

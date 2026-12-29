@@ -169,7 +169,9 @@ func scan(file, text string) (blocks []block, problems []string) {
 		info := strings.TrimSpace(m[3])
 		if name := marker.FindStringSubmatch(info); name != nil {
 			current.name = name[1]
-		} else if strings.Contains(strings.ToLower(info), "quickstart") {
+		} else if strings.Contains(strings.ToLower(info), "quickstart") || strings.Contains(info, ":") {
+			// Only a marker has a colon: "sh quick-start:NAME" was meant as one.
+			// "sh quikstart", without a name, reads as a word of another use.
 			problems = append(problems, fmt.Sprintf("%s: %q is not a marker: write \"sh quickstart:NAME\", NAME in lower-case letters, digits and -", current.origin(), info))
 		}
 	}
