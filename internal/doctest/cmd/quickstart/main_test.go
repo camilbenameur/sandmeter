@@ -1,0 +1,253 @@
+package main
+
+import (
+	"bytes"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// The two pages of a sound tree. Each holds one marked block, among blocks
+// that are not part of the quick start.
+const (
+	readme = "# Tool\n" +
+		"\n" +
+		"```sh\n" +
+		"sudo apt install ./tool.deb\n" +
+		"```\n" +
+		"\n" +
+		"```sh quickstart:oneshot\n" +
+		"# No sudo from here on.\n" +
+		"tool run -- true\n" +
+		"\n" +
+		"tool verify <in >out\n" +
+		"```\n"
+	guide = "# CI\n" +
+		"\n" +
+		"~~~sh quickstart:ci\n" +
+		"tool run --json -- make test\n" +
+		"~~~\n"
+)
+
+// tree writes the documents of a repository and returns its root.
+func tree(t *testing.T, documents map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	for name, text := range documents {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+// extract runs the command on a tree and returns its status, what it said
+// and the scripts it wrote.
+func extract(t *testing.T, root string) (status int, stderr string, scripts map[string]string) {
+	t.Helper()
+	dir := t.TempDir()
+	var out bytes.Buffer
+	status = run(root, []string{"-o", dir}, &out)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scripts = map[string]string{}
+	for _, e := range entries {
+		text, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		scripts[e.Name()] = string(text)
+	}
+	return status, out.String(), scripts
+}
+
+func TestEachMarkedBlockIsOneScript(t *testing.T) {
+	status, stderr, scripts := extract(t, tree(t, map[string]string{
+		"README.md":   readme,
+		"docs/ci.md":  guide,
+		"docs/mcp.md": "```json\n{}\n```\n",
+	}))
+	if status != statusWritten {
+		t.Fatalf("status %d, stderr %q", status, stderr)
+	}
+	want := map[string]string{
+		"oneshot.sh": "# README.md:7\n# No sudo from here on.\ntool run -- true\n\ntool verify <in >out\n",
+		"ci.sh":      "# docs/ci.md:3\ntool run --json -- make test\n",
+	}
+	if !maps.Equal(scripts, want) {
+		t.Errorf("scripts = %q\nwant %q", scripts, want)
+	}
+}
+
+// TestAChangedCommandIsTheOneThatRuns: the script holds what the page says
+// now, so a command that was edited is the one that is tried.
+func TestAChangedCommandIsTheOneThatRuns(t *testing.T) {
+	root := tree(t, map[string]string{
+		"README.md":  strings.Replace(readme, "tool run -- true", "tool run --new-flag -- true", 1),
+		"docs/ci.md": guide,
+	})
+	status, stderr, scripts := extract(t, root)
+	if status != statusWritten {
+		t.Fatalf("status %d, stderr %q", status, stderr)
+	}
+	if got := scripts["oneshot.sh"]; !strings.Contains(got, "\ntool run --new-flag -- true\n") || strings.Contains(got, "\ntool run -- true\n") {
+		t.Errorf("oneshot.sh = %q", got)
+	}
+}
+
+// TestRefusals: a quick start that vanished, or that a user without root
+// could not paste, is an error that names the place, and no script is
+// written: the job must not run the half that is left.
+func TestRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		readme, guide string
+		want          string
+	}{
+		{"a block that vanished", readme, "# CI\n", `no block is marked "sh quickstart:ci"`},
+		{"every block vanished", "# Tool\n", "# CI\n", "no block is marked as a quick start"},
+		{"the commands of a block vanished", readme, "```sh quickstart:ci\n# tool run\n\n```\n", "docs/ci.md:1: quickstart:ci holds no command"},
+		{"a marker without a name", readme, guide + "```sh quickstart\ntool\n```\n", `docs/ci.md:6: "sh quickstart" is not a marker`},
+		{"a marker of another language", readme, guide + "```bash quickstart:more\ntool\n```\n", `docs/ci.md:6: "bash quickstart:more" is not a marker`},
+		{"a name that is not one", readme, guide + "```sh quickstart:../more\ntool\n```\n", `docs/ci.md:6: "sh quickstart:../more" is not a marker`},
+		{"a marker in capitals", readme, guide + "```sh QuickStart:more\ntool\n```\n", `docs/ci.md:6: "sh QuickStart:more" is not a marker`},
+		{"a name used twice", readme, guide + "```sh quickstart:oneshot\ntool\n```\n", "docs/ci.md:6: quickstart:oneshot is already at README.md:7"},
+		{"a fence that is not closed", strings.TrimSuffix(readme, "```\n"), guide, "README.md:7: the fence is not closed"},
+		{"sudo", readme, "```sh quickstart:ci\ntool a\nsudo tool b\n```\n", "docs/ci.md:3: sudo in quickstart:ci"},
+		{"sudo by its path", readme, "```sh quickstart:ci\ntool a && /usr/bin/sudo tool b\n```\n", "docs/ci.md:2: sudo in quickstart:ci"},
+		{"a placeholder", readme, "```sh quickstart:ci\ntool verify receipts/<id>-1.json\n```\n", "docs/ci.md:2: <id> in quickstart:ci"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, stderr, scripts := extract(t, tree(t, map[string]string{"README.md": tc.readme, "docs/ci.md": tc.guide}))
+			if status != statusRefused {
+				t.Errorf("status %d, want %d", status, statusRefused)
+			}
+			if !strings.Contains(stderr, tc.want) {
+				t.Errorf("stderr = %q\nwant %q in it", stderr, tc.want)
+			}
+			if len(scripts) != 0 {
+				t.Errorf("scripts were written: %q", scripts)
+			}
+		})
+	}
+}
+
+// TestABlockShownInsideAnother: a page may show what a marked block looks
+// like without having it run. Only a fence of the same character, and at
+// least as long, closes the one around it.
+func TestABlockShownInsideAnother(t *testing.T) {
+	for name, shown := range map[string]string{
+		"in a longer fence":            "````text\n```text\n```\n```sh quickstart:shown\nsudo tool <id>\n```\n````\n",
+		"in a fence of the other kind": "```text\n~~~~\n~~~sh quickstart:shown\nsudo tool <id>\n~~~\n```\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			status, stderr, scripts := extract(t, tree(t, map[string]string{"README.md": readme + shown, "docs/ci.md": guide}))
+			if status != statusWritten || len(scripts) != 2 {
+				t.Errorf("status %d, stderr %q, scripts %q", status, stderr, scripts)
+			}
+		})
+	}
+}
+
+// TestABlockOfAList: a block below a list item is indented with its fence.
+// Left in, the indentation would keep a here-document from ending.
+func TestABlockOfAList(t *testing.T) {
+	list := "1. Try it:\n\n   ```sh quickstart:ci\n   cat <<END\n     two spaces\n   END\n   ```\n"
+	status, stderr, scripts := extract(t, tree(t, map[string]string{"README.md": readme, "docs/ci.md": list}))
+	if want := "# docs/ci.md:3\ncat <<END\n  two spaces\nEND\n"; status != statusWritten || scripts["ci.sh"] != want {
+		t.Errorf("status %d, stderr %q\nci.sh = %q\nwant    %q", status, stderr, scripts["ci.sh"], want)
+	}
+}
+
+// TestCommandLine: a mistake of the caller is not a finding about the
+// documents.
+func TestCommandLine(t *testing.T) {
+	sound := tree(t, map[string]string{"README.md": readme, "docs/ci.md": guide})
+	for _, tc := range []struct {
+		name string
+		root string
+		args []string
+	}{
+		{"no directory", sound, nil},
+		{"an argument too many", sound, []string{"-o", t.TempDir(), "more"}},
+		{"an unknown flag", sound, []string{"-x"}},
+		{"a directory that does not exist", sound, []string{"-o", filepath.Join(t.TempDir(), "gone")}},
+		{"not the root of the repository", t.TempDir(), []string{"-o", t.TempDir()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			if status := run(tc.root, tc.args, &stderr); status != statusFailed || stderr.Len() == 0 {
+				t.Errorf("status %d, want %d; stderr %q", status, statusFailed, stderr.String())
+			}
+		})
+	}
+}
+
+// TestABrokenQuickStartFails runs the scripts the way scripts/ci/quickstart.sh
+// does, on commands that need nothing: what the page says is what passes or
+// fails.
+func TestABrokenQuickStartFails(t *testing.T) {
+	const page = "```sh quickstart:oneshot\necho hello > out.txt\ngrep -q hello out.txt\nrm out.txt\n```\n"
+	for _, tc := range []struct {
+		name  string
+		page  string
+		fails bool
+	}{
+		{"as written", page, false},
+		{"a command that no longer works", strings.Replace(page, "hello out.txt", "goodbye out.txt", 1), true},
+		{"a command that does not exist", strings.Replace(page, "grep -q", "no-such-command", 1), true},
+		{"a variable that is not set", strings.Replace(page, "echo hello", `echo "$NO_SUCH_VARIABLE"`, 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, stderr, scripts := extract(t, tree(t, map[string]string{"README.md": tc.page, "docs/ci.md": guide}))
+			if status != statusWritten {
+				t.Fatalf("status %d, stderr %q", status, stderr)
+			}
+			script := filepath.Join(t.TempDir(), "oneshot.sh")
+			if err := os.WriteFile(script, []byte(scripts["oneshot.sh"]), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("sh", "-eu", script)
+			cmd.Dir = t.TempDir()
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != tc.fails {
+				t.Errorf("err = %v, want a failure: %t; output %q", err, tc.fails, out)
+			}
+		})
+	}
+}
+
+// TestTheDocumentsOfThisRepository holds the pages themselves to the rules,
+// in the unit tests, from the first marked block on. The commands are run by
+// the job quickstart alone, against the installed package.
+func TestTheDocumentsOfThisRepository(t *testing.T) {
+	root := filepath.Join("..", "..", "..", "..")
+	found, _, err := read(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(found) == 0 {
+		t.Skip("no document marks a quick start yet")
+	}
+	status, stderr, scripts := extract(t, root)
+	if status != statusWritten {
+		t.Fatalf("status %d:\n%s", status, stderr)
+	}
+	for _, name := range slices.Sorted(maps.Keys(scripts)) {
+		cmd := exec.Command("sh", "-n")
+		cmd.Stdin = strings.NewReader(scripts[name])
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("%s is not valid shell: %v: %s", name, err, out)
+		}
+	}
+}

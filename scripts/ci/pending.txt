@@ -12,7 +12,7 @@
 # or a moving runner image).
 
 kill-tests       # until "sudo sandmeter run" starts its worker itself and "sandmeterd gc" exists
-quickstart       # until the quick start of the documents can be extracted (internal/doctest/cmd/quickstart) and the service answers an unprivileged user
+quickstart       # until the documents mark their quick start ("sh quickstart:NAME", see internal/doctest/cmd/quickstart) and the service answers an unprivileged user
 e2e              # until test/e2e/ci.sh exists
 package-service  # until the package holds the service and its socket unit is enabled by the install
 
