@@ -69,6 +69,11 @@ sandmeter has not been audited by a third party.
   some (no root, no `runsc`, no swap accounting).
 - The summary of a receipt with network mode `none` says that nothing recorded
   connections, instead of "0 allowed, 0 denied".
+- A command with an argument that is not valid UTF-8, or that holds a NUL byte,
+  is refused before it runs, and `run` exits 125. A byte that is not UTF-8
+  used to become U+FFFD without a word: the command acted on another name, and
+  its receipt signed that name. The name can still be built inside the
+  sandbox: `sh -c 'rm "$(printf "caf\351")"'`.
 - `verify` reads the members of an envelope under their exact names, and
   refuses an envelope that is not UTF-8 or names a member twice. It used to
   take `Payload` for `payload` and the last of two, so that one file could

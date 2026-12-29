@@ -3,6 +3,7 @@ package receipt
 import (
 	"crypto/ed25519"
 	"fmt"
+	"unicode/utf8"
 )
 
 // This file is the writer and the reader of schema v1 in terms of Receipt,
@@ -13,7 +14,16 @@ import (
 // Sign returns the DSSE envelope JSON for a v1 receipt, signed with key. The
 // signature covers the canonical receipt bytes only; see the package comment
 // for what that does and does not prove.
+//
+// An argument that is not valid UTF-8 is refused: JSON would write U+FFFD in
+// the place of its bad bytes, and the signature would vouch for a command
+// that nobody gave.
 func Sign(r Receipt, key ed25519.PrivateKey) ([]byte, error) {
+	for i, a := range r.Argv {
+		if !utf8.ValidString(a) {
+			return nil, fmt.Errorf("sign receipt: argv[%d] is not valid UTF-8", i)
+		}
+	}
 	body, err := Canonical(r)
 	if err != nil {
 		return nil, fmt.Errorf("canonicalize receipt: %w", err)
