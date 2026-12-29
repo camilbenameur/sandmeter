@@ -56,6 +56,9 @@ sandmeter has not been audited by a third party.
   It says `truncated`, and marks such a directory `too_large`. A receipt made
   before this change from such a tree replays with a different diff. A receipt
   over 64 MiB, the most that `verify` reads, is not signed.
+- The diff of a receipt lists a directory that the image or a snapshot already
+  had, as `modify`, when its mode or its owner changed. A receipt made before
+  this change by a command that changed one replays with a different diff.
 - An image can stack only as many distinct layers as the mount options of its
   overlay can name: 33 with the default directories and 4 KiB pages. About 35
   used to fit. `pull` refuses such an image, and a `snapshot` that could not
@@ -113,6 +116,8 @@ sandmeter has not been audited by a third party.
 - A command could write a false `opaque` entry into the diff of its receipt by
   setting `user.overlay.opaque` on a directory. Only the mark that the kernel
   sets, `trusted.overlay.opaque`, is read.
+- A command could change the mode or the owner of a directory of the image,
+  `/workspace` and `/tmp` included, and its signed diff did not list it.
 - Documented in the threat model, not fixed: a crash in a native sandbox can
   start a piped core handler of the host as root, and a reload of the host
   firewall during a command removes the egress rules.

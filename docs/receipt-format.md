@@ -852,6 +852,11 @@ the bare image, such as the only command of a session.
 | `truncated` | boolean | True when the list is incomplete or holds entries without a content hash: the entry limit, the bound of 32 MiB on the encoded entries, the bound of 1,000,000 names examined or a hashing budget was reached, a directory past the depth, path or open file bound was not entered, or the walk was cancelled. |
 | `entries` | list of objects | The changed paths. |
 
+A directory that the image or a snapshot already had is listed, as `modify`, when its mode or its owner changed.
+An entry has no owner: after a `chown` alone, the entry shows the mode the directory had all along. A change of
+the root directory `/` itself is not recorded, nor is one of the extended attributes or the access control list
+of a directory.
+
 <!-- members: EntryV1 -->
 | Member | Type | Meaning |
 |---|---|---|

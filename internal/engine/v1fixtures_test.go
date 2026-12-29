@@ -122,6 +122,8 @@ func v1Scenarios() []v1Scenario {
 				w.dir("var/cache/apk", 0o755)
 				w.opaque("var/cache/apk")
 				w.file("var/cache/apk/index.new", "index\n", 0o644)
+				// A directory that is copied up keeps its mode.
+				w.dir("tmp", 0o777|os.ModeSticky)
 				// A name and a link target that are not valid UTF-8.
 				w.file("tmp/caf\xe9.txt", "latin-1 name\n", 0o600)
 				w.symlink("tmp/latin1", "caf\xe9.txt")
@@ -174,6 +176,7 @@ func v1Scenarios() []v1Scenario {
 			argv: []string{"sh", "-c", "echo started > /tmp/state; truncate -s 2G /tmp/big.img; while :; do echo spinning; done"},
 			writes: func(t *testing.T, upper string) {
 				w := tree{t, upper}
+				w.dir("tmp", 0o777|os.ModeSticky)
 				w.file("tmp/state", "started\n", 0o644)
 				w.sparse("tmp/big.img", 2<<30, 0o644)
 			},
@@ -218,11 +221,12 @@ type tree struct {
 
 func (w tree) path(rel string) string {
 	w.t.Helper()
-	p := filepath.Join(w.root, rel)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		w.t.Fatal(err)
+	if parent := filepath.Dir(rel); parent == "." {
+		w.check(os.MkdirAll(w.root, 0o755))
+	} else if _, err := os.Lstat(filepath.Join(w.root, parent)); err != nil {
+		w.dir(parent, 0o755)
 	}
-	return p
+	return filepath.Join(w.root, rel)
 }
 
 func (w tree) check(err error) {

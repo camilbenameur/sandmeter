@@ -215,6 +215,51 @@ func TestDiffUpperUserOpaqueXattr(t *testing.T) {
 	}
 }
 
+// The mode of a directory of the image is a change like any other, compared
+// with the lower that overlayfs would take it from.
+func TestDiffUpperDirectoryModes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		upper  os.FileMode
+		lowers []os.FileMode // topmost first; 0 for a lower without the directory
+		opaque bool
+		want   string
+	}{
+		{"the same", 0o750, []os.FileMode{0o750}, false, ""},
+		{"changed", 0o777, []os.FileMode{0o755}, false, "modify dir 777"},
+		{"only the sticky bit", 0o777, []os.FileMode{0o777 | os.ModeSticky}, false, "modify dir 777"},
+		{"changed and opaque", 0o700, []os.FileMode{0o755}, true, "opaque dir 700"},
+		{"the same as the topmost lower", 0o700, []os.FileMode{0, 0o700, 0o755}, false, ""},
+		{"the same as a lower further down", 0o755, []os.FileMode{0, 0o700, 0o755}, false, "modify dir 755"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newFakeXattrs()
+			upper := t.TempDir()
+			dir := mkdir(t, upper, "d", tc.upper)
+			if tc.opaque {
+				x.markOpaque(t, dir)
+			}
+			var lowers []string
+			for _, mode := range tc.lowers {
+				l := t.TempDir()
+				if mode != 0 {
+					mkdir(t, l, "d", mode)
+				}
+				lowers = append(lowers, l)
+			}
+			d, err := DiffUpperWith(t.Context(), upper, lowers, 0, x)
+			must(t, err)
+			var got []string
+			for _, e := range d.Entries {
+				got = append(got, fmt.Sprintf("%s %s %o", e.Op, e.Type, e.Mode&0o777))
+			}
+			if strings.Join(got, ", ") != tc.want {
+				t.Errorf("entries %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDiffUpperTrustedOpaqueXattr(t *testing.T) {
 	lower, upper := t.TempDir(), t.TempDir()
 	mkdir(t, lower, "d", 0o755)

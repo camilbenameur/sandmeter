@@ -80,12 +80,15 @@ type v1dir struct {
 //   - A whiteout (character device 0:0) is a "delete" of that name.
 //   - A non-directory is "modify" if its path exists in any lower, else "add".
 //   - A directory is an entry only if it does not exist in any lower ("add"),
-//     or replaces a non-directory ("modify"). Directories that exist in a
-//     lower are walked but not listed.
-//   - A directory with trusted.overlay.opaque=y gets an extra "opaque" entry.
-//     An unreadable xattr counts as not opaque. user.overlay.opaque means
-//     nothing: the layers are never mounted with userxattr, and any command
-//     can set it. Paths below an opaque directory are still compared
+//     replaces a non-directory ("modify"), or has another mode or owner than
+//     in the topmost lower that has it ("modify"). An entry holds no owner, so
+//     one that lists a new owner shows the mode the directory had. Other
+//     directories are walked but not listed, and the root never is.
+//   - A directory with trusted.overlay.opaque=y gets an "opaque" entry: after
+//     the entry above when no lower has the directory, instead of it when one
+//     does. An unreadable xattr counts as not opaque. user.overlay.opaque
+//     means nothing: the layers are never mounted with userxattr, and any
+//     command can set it. Paths below an opaque directory are still compared
 //     with the lowers by name, so they can read "modify" although overlayfs
 //     hides the lower content; the opaque entry is the signal for that.
 //   - Existence in a lower is checked one path component at a time. Like
@@ -297,7 +300,7 @@ func (d *differ) visit(dir *v1dir, name string) error {
 
 	switch e.Type {
 	case "dir":
-		return d.visitDir(dir, name, e, low)
+		return d.visitDir(dir, name, &st, e, low)
 	case "symlink":
 		var target [unix.PathMax + 1]byte
 		n, err := unix.Readlinkat(dir.fd, name, target[:])
@@ -334,7 +337,7 @@ func (d *differ) notEntered(e receipt.Entry) error {
 	return d.emit(e)
 }
 
-func (d *differ) visitDir(dir *v1dir, name string, e receipt.Entry, low *unix.Stat_t) error {
+func (d *differ) visitDir(dir *v1dir, name string, st *unix.Stat_t, e receipt.Entry, low *unix.Stat_t) error {
 	if d.outOfBounds(dir, e.Path, low) {
 		return d.notEntered(e)
 	}
@@ -369,12 +372,14 @@ func (d *differ) visitDir(dir *v1dir, name string, e receipt.Entry, low *unix.St
 			return fmt.Errorf("open lower dir %q: %w", e.Path, err)
 		}
 	}
-	if low == nil || low.Mode&unix.S_IFMT != unix.S_IFDIR {
+	opaque := d.isOpaque(fd)
+	merged := low != nil && low.Mode&unix.S_IFMT == unix.S_IFDIR
+	if !merged || (!opaque && dirChanged(st, low)) {
 		if err := d.emit(e); err != nil {
 			return err
 		}
 	}
-	if d.isOpaque(fd) {
+	if opaque {
 		op := e
 		op.Op = "opaque"
 		if err := d.emit(op); err != nil {
