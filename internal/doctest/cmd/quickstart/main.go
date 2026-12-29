@@ -142,6 +142,11 @@ func scan(file, text string) (blocks []block, problems []string) {
 	)
 	for i, line := range strings.Split(text, "\n") {
 		if open {
+			// A line less indented than its block ends the list item that
+			// holds the block, and the block with it.
+			if strings.TrimSpace(line) != "" && !strings.HasPrefix(line, strings.Repeat(" ", len(indent))) {
+				problems = append(problems, fmt.Sprintf("%s:%d: less indented than the block of line %d: in a list, the block ends here", file, i+1, current.line))
+			}
 			m := closing.FindStringSubmatch(line)
 			// Further in than its block, a fence is a line of a here-document.
 			if m != nil && len(m[1]) <= max(3, len(indent)) && strings.HasPrefix(m[2], border) && strings.TrimSpace(m[3]) == "" {

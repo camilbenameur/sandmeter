@@ -199,6 +199,24 @@ func TestAMarkedBlockThatIsNotTaken(t *testing.T) {
 	}
 }
 
+// TestABlockThatItsListItemEnds: the page shows such a block cut short, and
+// takes the fence that was to close it for one that opens a block. What the
+// reader sees is not what would run.
+func TestABlockThatItsListItemEnds(t *testing.T) {
+	for _, tc := range []struct{ name, more, want string }{
+		{"a command", "- ```sh quickstart:more\ntool\n  ```\n", "docs/ci.md:7: less indented than the block of line 6"},
+		{"the closing fence", "1. Try:\n\n   ```sh quickstart:more\n   tool\n```\n", "docs/ci.md:10: less indented than the block of line 8"},
+		{"a block that is not marked", "10. ```sh\n   tool\n    ```\n", "docs/ci.md:7: less indented than the block of line 6"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, stderr, scripts := extract(t, tree(t, map[string]string{"README.md": readme, "docs/ci.md": guide + tc.more}))
+			if status != statusRefused || !strings.Contains(stderr, tc.want) || len(scripts) != 0 {
+				t.Errorf("status %d, stderr %q, scripts %q\nwant status %d and %q", status, stderr, scripts, statusRefused, tc.want)
+			}
+		})
+	}
+}
+
 // TestAFenceOnTheLineOfAListItem: taken for text, such a fence would turn
 // the one that closes it into one that opens a block.
 func TestAFenceOnTheLineOfAListItem(t *testing.T) {
