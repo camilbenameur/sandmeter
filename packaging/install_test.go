@@ -96,7 +96,7 @@ func TestHostChangingScriptsRefuseOutsideCI(t *testing.T) {
 }
 
 // TestDocumentedCommandsStartAtTheMargin: the installation and verification
-// pages are built from these scripts, by taking the commands that start at
+// pages are held to these scripts, by taking the commands that start at
 // the left margin. A command an administrator must run that is indented, or
 // split over two lines, would silently drop out of the page.
 func TestDocumentedCommandsStartAtTheMargin(t *testing.T) {
@@ -147,6 +147,45 @@ func TestDocumentedCommandsStartAtTheMargin(t *testing.T) {
 		if len(margin(verify, prefix)) != 1 {
 			t.Errorf("%s: want exactly one command at the margin that starts with %q", verify, prefix)
 		}
+	}
+}
+
+// TestInstallationPage: the commands an administrator reads are the ones the
+// install job runs, in the same order and with nothing added, followed by the
+// command of the footprint for each thing that stays.
+func TestInstallationPage(t *testing.T) {
+	var want []string
+	for _, path := range []string{"packaging/ci/install.sh", "packaging/ci/uninstall.sh"} {
+		for _, line := range strings.Split(read(t, path), "\n") {
+			if strings.HasPrefix(line, "sudo ") {
+				want = append(want, strings.NewReplacer(`"$deb"`, "sandmeter_<version>_linux_<arch>.deb", `"$user"`, "<user>").Replace(line))
+			}
+		}
+	}
+	page := read(t, "docs/install.md")
+	for _, line := range strings.Split(read(t, "packaging/footprint.txt"), "\n") {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		if _, command, ok := strings.Cut(line, "Remove it with: "); ok {
+			want = append(want, "sudo "+command)
+			item := strings.TrimPrefix(strings.Fields(line)[0], "group:")
+			if !strings.Contains(page, "`"+item+"`") {
+				t.Errorf("docs/install.md does not name %s, which stays", item)
+			}
+		}
+	}
+	var got []string
+	for _, line := range strings.Split(page, "\n") {
+		if line = strings.TrimSpace(line); strings.HasPrefix(line, "sudo ") {
+			got = append(got, line)
+		}
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("commands of docs/install.md:\n%s\nwant those of the scripts and of the footprint:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if !strings.Contains(read(t, "README.md"), "](docs/install.md)") {
+		t.Error("README.md does not link docs/install.md")
 	}
 }
 
@@ -255,7 +294,7 @@ func TestServiceCheckExcusesOnlyTheUnbuiltService(t *testing.T) {
 		t.Fatal("service-check.sh does not say what an unbuilt service prints")
 	}
 	if !strings.Contains(read(t, "cmd/sandmeterd/main.go"), m[1]) {
-		t.Errorf("cmd/sandmeterd no longer prints %q: if the service is built, remove the exception from service-check.sh and package-service from scripts/ci/pending.txt", m[1])
+		t.Errorf("cmd/sandmeterd no longer prints %q: if the service is built, remove the exception from service-check.sh, package-service from scripts/ci/pending.txt and the second section of docs/install.md", m[1])
 	}
 }
 

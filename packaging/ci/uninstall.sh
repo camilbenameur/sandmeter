@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Removes the package from a CI runner the way the installation page tells
-# an administrator to: the five commands that start at the left margin
-# below, in this order.
+# Removes the package from a CI runner the way the installation page
+# (docs/install.md) tells an administrator to: the five commands that start
+# at the left margin below, in this order.
 #
 #   packaging/ci/uninstall.sh
 #

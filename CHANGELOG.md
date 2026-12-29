@@ -15,7 +15,8 @@ sandmeter has not been audited by a third party.
 
 ### Added
 
-- Nothing yet.
+- `docs/install.md`: the commands that install and remove the Debian package,
+  and what the removal leaves, a private key included.
 
 ### Changed
 
