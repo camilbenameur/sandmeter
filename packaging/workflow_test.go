@@ -1,6 +1,7 @@
 package packaging
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -115,6 +116,86 @@ func TestReleaseReady(t *testing.T) {
 	}
 }
 
+// TestCIPassed: a commit is released only when the newest run of the
+// continuous integration on it, as a commit of main, ended and succeeded.
+// Everything else is a refusal, the answer nobody can read included.
+func TestCIPassed(t *testing.T) {
+	passed := script(t, "ci/ci-passed.sh")
+	const commit = "1111111111111111111111111111111111111111"
+	const other = "2222222222222222222222222222222222222222"
+	runOf := func(number int, sha, branch, event, status, conclusion string) string {
+		if conclusion != "null" {
+			conclusion = `"` + conclusion + `"`
+		}
+		return fmt.Sprintf(`{"run_number": %d, "head_sha": %q, "head_branch": %q, "event": %q, "status": %q, "conclusion": %s, "html_url": "https://example.org/run/%d"}`,
+			number, sha, branch, event, status, conclusion, number)
+	}
+	answer := func(runs ...string) string {
+		return fmt.Sprintf(`{"total_count": %d, "workflow_runs": [%s]}`, len(runs), strings.Join(runs, ", "))
+	}
+	green := runOf(7, commit, "main", "push", "completed", "success")
+	for _, c := range []struct {
+		name   string
+		answer string
+		gh     string // what the stand-in does after it printed the answer
+		code   int
+		want   string // in the output
+	}{
+		{name: "one green push", answer: answer(green), code: 0, want: "https://example.org/run/7"},
+		{name: "a green daily run", answer: answer(runOf(8, commit, "main", "schedule", "completed", "success")), code: 0},
+		{name: "a green run started by hand", answer: answer(runOf(8, commit, "main", "workflow_dispatch", "completed", "success")), code: 0},
+		// The order of the answer does not decide, the number of the run does.
+		{name: "green after red", answer: answer(green, runOf(6, commit, "main", "push", "completed", "failure")), code: 0},
+		{name: "red after green", answer: answer(green, runOf(9, commit, "main", "schedule", "completed", "failure")), code: 1, want: "https://example.org/run/9"},
+		{name: "in progress after green", answer: answer(runOf(9, commit, "main", "schedule", "in_progress", "null"), green), code: 1, want: "in_progress"},
+		{name: "cancelled", answer: answer(runOf(7, commit, "main", "push", "completed", "cancelled")), code: 1, want: "cancelled"},
+		{name: "no run", answer: answer(), code: 1, want: "no run"},
+		// A pull request run tests the merge of the branch, not this commit,
+		// and a fork can name its branch "main".
+		{name: "only a pull request", answer: answer(runOf(7, commit, "main", "pull_request", "completed", "success")), code: 1, want: "no run"},
+		{name: "only another branch", answer: answer(runOf(7, commit, "next/x", "push", "completed", "success")), code: 1, want: "no run"},
+		{name: "only another commit", answer: answer(runOf(7, other, "main", "push", "completed", "success")), code: 1, want: "no run"},
+		{name: "the query fails", answer: answer(green), gh: "exit 1", code: 1, want: "cannot ask"},
+		{name: "not JSON", answer: "<html>", code: 1, want: "cannot read"},
+		{name: "an error object", answer: `{"message": "Not Found"}`, code: 1, want: "cannot read"},
+		{name: "an empty answer", answer: "", code: 1, want: "no run"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tools := toolbox(t, "bash", "jq", "cat")
+			dir := t.TempDir()
+			write(t, filepath.Join(dir, "answer"), c.answer)
+			stub(t, tools, "gh", `printf '%s\n' "$*" > "`+dir+`/args"; cat "`+dir+`/answer"; `+c.gh)
+			env := []string{"PATH=" + tools, "GITHUB_REPOSITORY=someone/project"}
+			r := run(t, ".", env, passed, commit)
+			if r.code != c.code || !strings.Contains(r.stdout+r.stderr, c.want) {
+				t.Errorf("status %d, want %d and %q\n%s%s", r.code, c.code, c.want, r.stdout, r.stderr)
+			}
+			args, _ := os.ReadFile(filepath.Join(dir, "args"))
+			for _, want := range []string{"repos/someone/project/actions/workflows/ci.yml/runs?", "head_sha=" + commit, "branch=main"} {
+				if !strings.Contains(string(args), want) {
+					t.Errorf("the query %q lacks %q", args, want)
+				}
+			}
+			// A dry run prints the same finding and goes on.
+			if r := run(t, ".", env, passed, "--report", commit); r.code != 0 || !strings.Contains(r.stdout+r.stderr, c.want) {
+				t.Errorf("--report: status %d, want 0 and %q\n%s%s", r.code, c.want, r.stdout, r.stderr)
+			}
+		})
+	}
+	// Not the full hash of a commit, or no repository to ask about: a
+	// mistake of the caller, also in a dry run.
+	tools := toolbox(t, "bash", "jq")
+	stub(t, tools, "gh", "exit 0")
+	for _, args := range [][]string{{}, {""}, {"main"}, {commit[:12]}, {commit, "extra"}, {"--report"}} {
+		if r := run(t, ".", []string{"PATH=" + tools, "GITHUB_REPOSITORY=someone/project"}, passed, args...); r.code != 2 || !strings.Contains(r.stderr, "usage:") {
+			t.Errorf("ci-passed.sh %q: status %d, stderr %q; want status 2 and the usage", args, r.code, r.stderr)
+		}
+	}
+	if r := run(t, ".", []string{"PATH=" + tools}, passed, "--report", commit); r.code != 2 || !strings.Contains(r.stderr, "GITHUB_REPOSITORY") {
+		t.Errorf("without GITHUB_REPOSITORY: status %d, stderr %q", r.code, r.stderr)
+	}
+}
+
 // TestReleaseWorkflow holds the workflow that signs a release to the rules
 // that make its signature worth something.
 func TestReleaseWorkflow(t *testing.T) {
@@ -169,7 +250,8 @@ func TestReleaseWorkflow(t *testing.T) {
 		t.Error("the job does not run on the stated runner image")
 	}
 	// Nothing is granted to the workflow as a whole, and the job gets the
-	// three permissions a signed release needs.
+	// three permissions a signed release needs, and the right to read the
+	// result of the continuous integration.
 	if !strings.Contains(body, "\npermissions: {}\n") {
 		t.Error("the workflow grants permissions at the top level")
 	}
@@ -178,7 +260,7 @@ func TestReleaseWorkflow(t *testing.T) {
 		granted = append(granted, m[1]+":"+m[2])
 	}
 	sort.Strings(granted)
-	if got, want := strings.Join(granted, " "), "attestations:write contents:write id-token:write"; got != want {
+	if got, want := strings.Join(granted, " "), "actions:read attestations:write contents:write id-token:write"; got != want {
 		t.Errorf("job permissions %q, want %q", got, want)
 	}
 	// It starts on a version tag, or by hand as a dry run.
@@ -187,6 +269,8 @@ func TestReleaseWorkflow(t *testing.T) {
 	}
 	// Every step belongs to one of the two modes, except the set-up.
 	for _, step := range []string{
+		`packaging/ci/ci-passed.sh "$GITHUB_SHA"`,
+		`packaging/ci/ci-passed.sh --report "$GITHUB_SHA"`,
 		`packaging/ci/release-ready.sh "$GITHUB_REF_NAME"`,
 		`packaging/release-notes.sh "$GITHUB_REF_NAME"`,
 		"args: release --clean --release-notes ",
@@ -208,6 +292,11 @@ func TestReleaseWorkflow(t *testing.T) {
 		if signs && !strings.Contains(step, "if: github.event_name == 'push'") {
 			t.Errorf("a step that signs or publishes is not limited to tags:\n%s", step)
 		}
+		// The other way round, a tag is never let through by the mode that
+		// only reports.
+		if strings.Contains(step, "--report") && !strings.Contains(step, "if: github.event_name == 'workflow_dispatch'") {
+			t.Errorf("a step that reports without refusing is not limited to the dry run:\n%s", step)
+		}
 	}
 	// Invariant: the files that are attested are the files that were
 	// checked. The assertions of the snapshot build run on the release
@@ -223,6 +312,12 @@ func TestReleaseWorkflow(t *testing.T) {
 	onMain := strings.Index(body, `merge-base --is-ancestor "$GITHUB_SHA" origin/main`)
 	if onMain < 0 || onMain > build {
 		t.Errorf("no check that the tagged commit is on main before the build (found at %d, build at %d)", onMain, build)
+	}
+	// The continuous integration passed on that commit: asked right after,
+	// before any tool of the release is installed.
+	green := strings.Index(body, `packaging/ci/ci-passed.sh "$GITHUB_SHA"`)
+	if first := strings.Index(body, "actions/setup-go@"); green < onMain || green > first {
+		t.Errorf("the result of the continuous integration is asked for at %d, want it after the check of main (%d) and before the first tool (%d)", green, onMain, first)
 	}
 	if !strings.Contains(body, "\n    environment: release\n") {
 		t.Error("the job does not run in the protected environment \"release\"")

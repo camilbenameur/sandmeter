@@ -142,8 +142,9 @@ party.
 - **A release workflow** that signs the checksum file with the workflow's
   own identity, writes an SBOM for each archive and records build
   provenance, after checking the files it built (static, stamped, exact
-  contents) and that the tagged commit is on `main`, with a script that
-  holds the commands to verify a download
+  contents), that the tagged commit is on `main` and that the continuous
+  integration passed on it, with a script that holds the commands to verify
+  a download
   (`packaging/verify/verify-release.sh`).
 - **`sandmeterd`**, the program that will hold everything that runs as
   root. In this tree it is a skeleton: it answers only to the internal

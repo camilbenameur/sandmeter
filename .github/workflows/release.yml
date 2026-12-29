@@ -24,11 +24,12 @@ name: release
 # back is outside the repository and must be set by its owner before the
 # first release:
 #   - a tag ruleset that lets only the maintainers create tags matching v*;
-#   - the environment "release" below, with required reviewers.
-# The check of the first step, that the tagged commit is on main, catches a
-# tag put on the wrong commit by mistake. It does not stop a copy of this
-# file that leaves the step out, and neither does the environment: only the
-# tag ruleset does.
+#   - the environment "release" below, with required reviewers;
+#   - a ruleset of main that requires the check "ci-ok" of ci.yml.
+# The first checks below, that the tagged commit is on main and that the
+# continuous integration passed on it, catch a tag put on the wrong commit
+# by mistake. They do not stop a copy of this file that leaves them out, and
+# neither does the environment: only the tag ruleset does.
 
 on:
   push:
@@ -54,6 +55,7 @@ jobs:
       contents: write # create the draft release and upload its files
       id-token: write # the identity cosign and the attestation sign with
       attestations: write # store the provenance attestation
+      actions: read # read the result of ci.yml on the tagged commit
     steps:
       - name: Check out the tagged commit with its history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,6 +72,16 @@ jobs:
             echo "::error::$GITHUB_REF_NAME names $GITHUB_SHA, which is not on main: nothing is built or signed"
             exit 1
           fi
+
+      # Invariant: a release is made from a commit that the continuous
+      # integration passed on, as a commit of main: the root tests and the
+      # escape suite run there and not here. A tag pushed right after a merge
+      # is refused until that run has ended; run this job again then.
+      - name: Refuse a commit the continuous integration did not pass on
+        if: github.event_name == 'push'
+        run: packaging/ci/ci-passed.sh "$GITHUB_SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Install the Go toolchain that go.mod names
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -132,6 +144,12 @@ jobs:
           SANDMETER_VERIFY_REPO: ${{ github.repository }}
 
       # --- started by hand: a dry run ---------------------------------------
+
+      - name: Say whether the continuous integration passed on this commit
+        if: github.event_name == 'workflow_dispatch'
+        run: packaging/ci/ci-passed.sh --report "$GITHUB_SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Say what would stop a release of this commit
         if: github.event_name == 'workflow_dispatch'
