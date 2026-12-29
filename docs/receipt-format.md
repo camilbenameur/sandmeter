@@ -226,8 +226,9 @@ sandmeter's verifier refuses a validly signed payload that is not in it.
   when it is not zero, with up to nine digits and no trailing zeros: `2026-11-18T09:30:02.5Z`.
 - `true`, `false` and `null` are written in lower case. `null` appears only where a table says a member can be
   null. **A list is never null**: an empty list is `[]`.
-- The `policy` member holds the bytes of the policy as they were signed, in the same encoding (no white space
-  between tokens, the escapes above). Its keys are not part of this format. A writer that signs a policy it
+- The `policy` member holds the bytes of the policy as they were signed, in the same encoding: no white space
+  between tokens, the escapes above and no others, and no key twice in an object, at any depth. Its keys, their
+  order and the spelling of its numbers are not part of this format. A writer that signs a policy it
   holds as other bytes (indented, or with `<` written raw, for instance) must put it in this form first and
   hash those bytes: the hash is of the bytes in the payload, and a signer that hashed the others finds its record
   refused with "the policy in the record hashes to X".
@@ -649,7 +650,8 @@ The JSON Schema states the shape. A verifier also checks, and refuses a record t
 - exactly the block that `kind` names is present;
 - `chain.seq` is at least 1, and `chain.prev_sha256` is empty exactly when it is 1;
 - every time is in UTC and no list is null;
-- `policy` is an object and `policy_sha256` is the SHA-256 of its bytes;
+- `policy` is an object in that encoding, with no key twice in any object, and `policy_sha256` is the SHA-256 of
+  its bytes;
 - the [outcome table](#54-the-command-block) holds; `wall_limit_ms` is positive or null; no stream delivered more
   bytes than were written;
 - `flows` is empty when `recorded` is false; `incomplete` is empty when `complete` is true;

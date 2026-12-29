@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"reflect"
@@ -306,14 +307,34 @@ func checkChain(c ChainV2) error {
 	return nil
 }
 
+// checkPolicyEncoding checks that a policy is in the encoding of a record. It
+// is embedded as raw bytes, which decoding and encoding again leaves nearly as
+// they are: a key given twice, or a letter written as an escape, would pass
+// the comparison in decodeV2, and two verifiers could read two policies in one
+// signed record. The names of the keys, their order and the spelling of the
+// numbers belong to the policy format and are left alone.
+func checkPolicyEncoding(policy []byte) error {
+	form := jsontext.Value(bytes.Clone(policy))
+	if err := form.Format(jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true)); err != nil {
+		return bad("the policy is not in the encoding of a record: %s", clip(err.Error()))
+	}
+	if !bytes.Equal(form, policy) {
+		return bad("the policy is not in the encoding of a record: it differs from that encoding at its byte %d", firstDifference(form, policy))
+	}
+	return nil
+}
+
 func checkCommand(c *CommandV2) error {
 	// Invariant: the hash is taken on the policy bytes exactly as they
-	// stand in the signed payload. Nothing here decodes the policy: its keys
-	// belong to the policy format, which changes on its own schedule, and a
-	// receipt must keep verifying after it has.
+	// stand in the signed payload. Nothing here decodes the policy into a Go
+	// type: its keys belong to the policy format, which changes on its own
+	// schedule, and a receipt must keep verifying after it has.
 	policy := bytes.TrimSpace(c.Policy)
 	if len(policy) == 0 || policy[0] != '{' {
 		return at(bad("a command record embeds its policy as a JSON object"), "policy")
+	}
+	if err := checkPolicyEncoding(c.Policy); err != nil {
+		return at(err, "policy")
 	}
 	sum := sha256.Sum256(c.Policy)
 	if got := hex.EncodeToString(sum[:]); got != c.PolicySHA256 {
