@@ -1,7 +1,9 @@
 package packaging
 
 import (
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -87,7 +89,7 @@ func TestHostChangingScriptsRefuseOutsideCI(t *testing.T) {
 		}
 	}
 	sort.Strings(privileged)
-	want := []string{"ci/install-check.sh", "ci/install.sh", "ci/service-check.sh", "ci/uninstall.sh"}
+	want := []string{"ci/install-check.sh", "ci/install.sh", "ci/socket-check.sh", "ci/uninstall.sh"}
 	if strings.Join(privileged, " ") != strings.Join(want, " ") {
 		t.Errorf("scripts that call sudo: %v, want %v: a new one needs the same care, and a script that only builds or verifies needs no privilege", privileged, want)
 	}
@@ -197,6 +199,48 @@ exec sh -c "$3"`)
 	stub(t, tools, "getent", `exit 2`)
 	if r := run(t, ".", []string{"PATH=" + tools}, member, "show", "x"); r.code != 1 || r.stdout != "" || !strings.Contains(r.stderr, "does not exist") {
 		t.Errorf("no group: status %d, output %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+}
+
+// TestConnectTellsARefusalFromAFailure: socket-check.sh concludes that the
+// mode of the socket keeps an outsider out, and lets a member in, from the
+// status of this program alone. A socket that is not there must not read as
+// a refusal.
+func TestConnectTellsARefusalFromAFailure(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is not installed")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("root connects whatever the mode of the socket is")
+	}
+	program := read(t, "packaging/ci/connect.py")
+	socket := filepath.Join(t.TempDir(), "s.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	for _, c := range []struct {
+		what string
+		path string
+		mode os.FileMode
+		want int
+	}{
+		{"a socket that lets this user in", socket, 0o600, 0},
+		{"a socket that keeps this user out", socket, 0, 3},
+		{"no socket", socket + ".gone", 0, 1},
+	} {
+		if c.path == socket {
+			if err := os.Chmod(socket, c.mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The way the scripts call it: the text, not the file.
+		if r := run(t, ".", os.Environ(), python, "-I", "-c", program, c.path); r.code != c.want {
+			t.Errorf("%s: status %d, want %d; stderr %q", c.what, r.code, c.want, r.stderr)
+		}
 	}
 }
 

@@ -136,6 +136,11 @@ if [ "$("$here/as-member.sh" id -Gn | tr ' ' '\n' | grep -c -x -F sandmeter)" -n
 fi
 
 # --- who reaches the socket ------------------------------------------------
+if ! "$here/socket-check.sh"; then
+  fail "the socket check failed"
+fi
+
+# --- whether a service answers behind it -----------------------------------
 if ! "$root/scripts/ci/gate.sh" package-service -- "$here/service-check.sh"; then
   fail "the service check failed"
 fi
