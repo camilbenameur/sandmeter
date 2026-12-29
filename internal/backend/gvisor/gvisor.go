@@ -551,7 +551,9 @@ func ociConfig(spec sandbox.Spec, rootfs string, argv []string, cgroupsPath, net
 	}
 	resources := map[string]any{}
 	if l := spec.Limits; l.MemoryBytes > 0 {
-		resources["memory"] = map[string]int64{"limit": l.MemoryBytes, "swap": l.MemoryBytes}
+		// No swap limit: cgroup.New has set it on the group, where the host
+		// can. runsc would write it again, and fail where the host cannot.
+		resources["memory"] = map[string]int64{"limit": l.MemoryBytes}
 	}
 	if l := spec.Limits; l.CPU > 0 {
 		resources["cpu"] = map[string]int64{"quota": int64(l.CPU*100000 + 0.5), "period": 100000}

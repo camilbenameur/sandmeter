@@ -70,6 +70,9 @@ sandmeter has not been audited by a third party.
   a snapshot, and the next command sees it. It used to disappear with the
   command. A receipt made before this change by a command that wrote there
   replays with a different diff.
+- The gVisor backend no longer asks `runsc` to limit swap: the control group
+  it hands over has the limit already. On a host without swap accounting,
+  that request could fail every command of a policy with a memory limit.
 - `check` says "accepts" and lists the notes of the backend when there are
   some (no root, no `runsc`, no swap accounting).
 - The summary of a receipt with network mode `none` says that nothing recorded

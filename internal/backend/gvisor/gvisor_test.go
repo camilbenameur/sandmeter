@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -85,6 +86,9 @@ type ociSpec struct {
 		Options     []string `json:"options"`
 	} `json:"mounts"`
 	Linux struct {
+		Resources struct {
+			Memory map[string]int64 `json:"memory"`
+		} `json:"resources"`
 		Seccomp *struct {
 			DefaultAction string    `json:"defaultAction"`
 			Syscalls      []ociRule `json:"syscalls"`
@@ -178,5 +182,14 @@ func TestOCIConfigBindsTheWritableDirectories(t *testing.T) {
 		if !slices.Equal(got, c.want) {
 			t.Errorf("read-only root %v: %v bound, want %v", c.readOnlyRoot, got, c.want)
 		}
+	}
+}
+
+// The group that runsc is given already limits swap where the host can. runsc
+// would write the limit again, and fail on a host that has no such file.
+func TestOCIConfigLeavesSwapToTheGroup(t *testing.T) {
+	c := parseOCI(t, sandbox.Spec{Limits: sandbox.Limits{MemoryBytes: 1 << 29}})
+	if want := map[string]int64{"limit": 1 << 29}; !maps.Equal(c.Linux.Resources.Memory, want) {
+		t.Errorf("memory %v, want %v", c.Linux.Resources.Memory, want)
 	}
 }
