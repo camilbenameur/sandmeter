@@ -146,6 +146,12 @@ func TestV2Rules(t *testing.T) {
 		"status error, no error":   {byKind[KindCommand], diff(func(d *DiffV2) { d.Status = DiffError; d.Counts.Exact = false }), "command.diff.error: an error is given exactly when"},
 		"exact after an error":     {byKind[KindCommand], diff(func(d *DiffV2) { d.Status = DiffError; d.Error = "walk failed" }), "command.diff.counts.exact: the walk stopped early"},
 		"exact after a cut walk":   {truncated, diff(func(d *DiffV2) { d.Reasons = []string{DiffReasonScan} }), "command.diff.counts.exact: the walk stopped early"},
+		"exact, too deep a layer":  {truncated, diff(func(d *DiffV2) { d.Reasons = []string{DiffReasonDepth} }), "command.diff.counts.exact: a directory was not entered"},
+		"exact, a dir not entered": {byKind[KindCommand], entryAt(1, func(e *DiffEntryV2) { e.Skipped = SkipTooDeep }), "command.diff.counts.exact: entry 1 is a directory that was not entered"},
+		"exact, too long a path": {truncated, diff(func(d *DiffV2) {
+			d.Reasons = []string{DiffReasonPath}
+			d.Entries = []DiffEntryV2{{Path: "a", Op: OpModify, Type: TypeDir, SinceSeq: 1, Skipped: SkipPathTooLong, Xattrs: []string{}}}
+		}), "command.diff.counts.exact: entry 0 is a directory that was not entered"},
 		"entries out of order":     {byKind[KindCommand], diff(func(d *DiffV2) { d.Entries[0], d.Entries[1] = d.Entries[1], d.Entries[0] }), "command.diff.entries[1]: the list is not sorted"},
 		"a name twice":             {byKind[KindCommand], diff(func(d *DiffV2) { d.Entries[1] = d.Entries[0] }), "command.diff.entries[1]: the list is not sorted, or holds a name twice"},
 		"escaped before plain":     {byKind[KindCommand], diff(func(d *DiffV2) { d.Entries[0], d.Entries[5] = d.Entries[5], d.Entries[0] }), "command.diff.entries[1]: the list is not sorted"},
@@ -206,6 +212,19 @@ func TestV2RulesAccept(t *testing.T) {
 		"an allowed flow, failed": {base, func(c *CommandV2) { c.Network.Flows[0].Reason = FlowDialFailed }},
 		"every budget": {short, func(c *CommandV2) {
 			c.Diff.Reasons, c.Diff.Counts.Exact = append([]string(nil), diffReasonsV2...), false
+		}},
+		// Too long a path leaves the counts exact, unless it is the path of a
+		// directory that is still there to be entered.
+		"a file with too long a path": {short, func(c *CommandV2) {
+			c.Diff.Reasons, c.Diff.Entries[0].Skipped = []string{DiffReasonPath}, SkipPathTooLong
+		}},
+		"a deleted directory with too long a path": {short, func(c *CommandV2) {
+			c.Diff.Reasons = []string{DiffReasonPath}
+			c.Diff.Entries = []DiffEntryV2{{Path: "a", Op: OpDelete, Type: TypeDir, SinceSeq: 1, Skipped: SkipPathTooLong}}
+		}},
+		"a directory not entered": {short, func(c *CommandV2) {
+			c.Diff.Reasons, c.Diff.Counts.Exact = []string{DiffReasonDepth}, false
+			c.Diff.Entries = []DiffEntryV2{{Path: "a", Op: OpAdd, Type: TypeDir, SinceSeq: 1, Skipped: SkipTooDeep}}
 		}},
 		"diff error":            {base, func(c *CommandV2) { c.Diff = DiffV2{Base: c.Diff.Base, Status: DiffError, Error: "upper layer gone"} }},
 		"diff since a snapshot": {base, func(c *CommandV2) { c.Diff.Base = DiffBaseV2{Kind: BaseSnapshot, Snapshot: strings.Repeat("5a", 16)} }},

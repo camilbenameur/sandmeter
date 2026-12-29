@@ -543,7 +543,7 @@ that is not in strictly ascending order, which is also what guarantees that no n
 <!-- members: DiffCountsV2 -->
 | Member | Type | Source | Meaning |
 |---|---|---|---|
-| `exact` | boolean | service | True when the whole writable layer was walked: the counts are then the true numbers, whatever the list holds. False when the walk stopped early (`scan`, `cancelled`, status `error`): the counts are lower bounds. |
+| `exact` | boolean | service | True when the whole writable layer was walked: the counts are then the true numbers, whatever the list holds. False when the walk stopped early (`scan`, `cancelled`, status `error`) or did not enter a directory (`depth`, or an entry of type `dir` with `skipped` set that is not a `delete`): the counts are lower bounds. |
 | `added` | integer | service | Number of paths added. |
 | `modified` | integer | service | Number of paths modified. |
 | `deleted` | integer | service | Number of paths deleted. |
@@ -658,8 +658,8 @@ The JSON Schema states the shape. A verifier also checks, and refuses a record t
   (unescaped names first, then escaped ones, each compared as bytes), then by `layer` compared as bytes, and
   strictly ascending: an entry that sorts before its predecessor, or equal to it, is refused;
 - a diff or export names budgets exactly when its status is `truncated`, each once and in order; a diff has an
-  `error` exactly when its status is `error`; `counts.exact` is false when the walk stopped early; a complete
-  export has `omitted` 0;
+  `error` exactly when its status is `error`; `counts.exact` is false when the walk stopped early or did not enter a
+  directory, as [its row](#55-the-diff) says; a complete export has `omitted` 0;
 - a diff base names a snapshot exactly when its kind is `snapshot`;
 - diff entries are in strictly ascending order; attribute names are in strictly ascending order;
 - every escaped name is in its one form, and `xattrs_escaped` matches the list;

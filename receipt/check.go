@@ -540,10 +540,20 @@ func checkDiff(d DiffV2) error {
 	if stoppedEarly && d.Counts.Exact {
 		return at(at(bad("the walk stopped early, so the counts are lower bounds"), "exact"), "counts")
 	}
+	// The budget of depth is only ever met at a directory, which is then not
+	// entered. The budget of path length says less: a file, or the deletion of
+	// a directory, with too long a path is counted like any other. What tells
+	// is the entry, below.
+	if d.Counts.Exact && slices.Contains(d.Reasons, DiffReasonDepth) {
+		return at(at(bad("a directory was not entered, so the counts are lower bounds"), "exact"), "counts")
+	}
 	for i := range d.Entries {
 		e := &d.Entries[i]
 		if err := checkEntry(e); err != nil {
 			return atIndex(err, "entries", i)
+		}
+		if d.Counts.Exact && e.Type == TypeDir && e.Op != OpDelete && e.Skipped != "" {
+			return at(at(bad("entry %d is a directory that was not entered, so the counts are lower bounds", i), "exact"), "counts")
 		}
 		// Invariant: each name is listed once. Strictly ascending order is
 		// what shows it, and what lets a reader look a path up.
