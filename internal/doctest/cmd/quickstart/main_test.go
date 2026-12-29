@@ -136,6 +136,10 @@ func TestRefusals(t *testing.T) {
 		{"sudo", readme, "```sh quickstart:ci\ntool a\nsudo tool b\n```\n", "docs/ci.md:3: sudo in quickstart:ci"},
 		{"sudo by its path", readme, "```sh quickstart:ci\ntool a && /usr/bin/sudo tool b\n```\n", "docs/ci.md:2: sudo in quickstart:ci"},
 		{"a placeholder", readme, "```sh quickstart:ci\ntool verify receipts/<id>-1.json\n```\n", "docs/ci.md:2: <id> in quickstart:ci"},
+		{"a placeholder of two words", readme, "```sh quickstart:ci\ntool verify receipts/<session id>-1.json\n```\n", "docs/ci.md:2: <session id> in quickstart:ci"},
+		{"a placeholder of a path", readme, "```sh quickstart:ci\ncd <path/to/project>\n```\n", "docs/ci.md:2: <path/to/project> in quickstart:ci"},
+		{"a redirection that reads as a placeholder", readme, "```sh quickstart:ci\nsort <in>out\n```\n", "a redirection takes a space: <in >out"},
+		{"sudo in a comment after a command", readme, "```sh quickstart:ci\ntool # no sudo\n```\n", "docs/ci.md:2: sudo in quickstart:ci"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			status, stderr, scripts := extract(t, tree(t, map[string]string{"README.md": tc.readme, "docs/ci.md": tc.guide}))
@@ -231,6 +235,17 @@ func TestWhereABlockEnds(t *testing.T) {
 				t.Errorf("status %d, stderr %q\nci.sh = %q\nwant    %q", status, stderr, scripts["ci.sh"], want)
 			}
 		})
+	}
+}
+
+// TestRedirections: angle brackets that a shell reads as intended are no
+// placeholder.
+func TestRedirections(t *testing.T) {
+	for _, command := range []string{"tool <in >out", "tool <in 2>err", "tool <in 2>&1", "tool <in | sort>out", "tool <in; tool>out", "cat <<END >out\nEND"} {
+		page := "```sh quickstart:ci\n" + command + "\n```\n"
+		if status, stderr, _ := extract(t, tree(t, map[string]string{"README.md": readme, "docs/ci.md": page})); status != statusWritten {
+			t.Errorf("%q: status %d, stderr %q", command, status, stderr)
+		}
 	}
 }
 

@@ -57,8 +57,9 @@ var (
 	marked = regexp.MustCompile("(?i)(?:`{3,}|~{3,})[^`]*quickstart")
 	marker = regexp.MustCompile(`^sh quickstart:([a-z0-9][a-z0-9-]*)$`)
 	sudo   = regexp.MustCompile(`\bsudo\b`)
-	// One word between angle brackets. "cmd <in >out" is not one.
-	placeholder = regexp.MustCompile(`<[A-Za-z][A-Za-z0-9_.-]*>`)
+	// Words between angle brackets. "cmd <in >out" is none, and neither is
+	// "cmd <in 2>err". "cmd <in>out" cannot be told from one, and is refused.
+	placeholder = regexp.MustCompile(`<[A-Za-z][^\s<>|&;]*(?: +[^\s<>|&;]*[^\s<>|&;0-9][^\s<>|&;]*)*>`)
 )
 
 // block is one marked block. Its first command is on the line after line.
@@ -207,11 +208,13 @@ func check(blocks []block) (problems []string) {
 			}
 			commands++
 			at := fmt.Sprintf("%s:%d", b.file, b.line+1+i)
+			// In a comment after a command too: only a shell can tell where one
+			// begins.
 			if sudo.MatchString(line) {
 				problems = append(problems, fmt.Sprintf("%s: sudo in quickstart:%s, which is for a user without root", at, b.name))
 			}
 			if p := placeholder.FindString(line); p != "" {
-				problems = append(problems, fmt.Sprintf("%s: %s in quickstart:%s: a placeholder cannot be pasted", at, p, b.name))
+				problems = append(problems, fmt.Sprintf("%s: %s in quickstart:%s: a placeholder cannot be pasted (a redirection takes a space: <in >out)", at, p, b.name))
 			}
 		}
 		if commands == 0 {
