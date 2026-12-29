@@ -6,11 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
+	"github.com/camilbenameur/sandmeter/internal/claim"
 	"github.com/camilbenameur/sandmeter/internal/layers"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/internal/seccomp"
@@ -22,6 +24,11 @@ func TestAFailedStopCanBeRetried(t *testing.T) {
 	}
 	ctx := context.Background()
 	s := &Sandbox{b: &Backend{opts: Options{StateDir: t.TempDir()}}, stack: &layers.Stack{}}
+	lock := filepath.Join(s.b.opts.StateDir, "g000000000001.lock")
+	var err error
+	if s.claim, err = claim.Take(lock); err != nil {
+		t.Fatal(err)
+	}
 	nullNetns := filepath.Join(s.b.opts.StateDir, "runsc", "null-netns")
 	if err := os.MkdirAll(nullNetns, 0o700); err != nil {
 		t.Fatal(err)
@@ -29,6 +36,10 @@ func TestAFailedStopCanBeRetried(t *testing.T) {
 	for range 2 {
 		if err := s.Stop(ctx); err == nil {
 			t.Fatal("the refused unmount was not reported")
+		}
+		// What is left still has an owner.
+		if _, err := claim.Abandoned(lock); !errors.Is(err, claim.ErrHeld) {
+			t.Errorf("the claim after a failed Stop: %v, want ErrHeld", err)
 		}
 	}
 	if _, err := s.Exec(ctx, []string{"true"}); err == nil {
@@ -39,6 +50,9 @@ func TestAFailedStopCanBeRetried(t *testing.T) {
 	}
 	if err := s.Stop(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := claim.Abandoned(lock); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the claim after Stop: %v, want none", err)
 	}
 }
 

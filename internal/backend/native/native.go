@@ -31,6 +31,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/camilbenameur/sandmeter/internal/cgroup"
+	"github.com/camilbenameur/sandmeter/internal/claim"
 	"github.com/camilbenameur/sandmeter/internal/iox"
 	"github.com/camilbenameur/sandmeter/internal/layers"
 	"github.com/camilbenameur/sandmeter/internal/layout"
@@ -161,9 +162,14 @@ func (b *Backend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox
 	for _, h := range s.hosts {
 		hosts = append(hosts, fmt.Sprintf("%s %s\n", h.IP, h.Name)...)
 	}
-	s.stack, err = layers.New(s.dir, spec.Layers, b.opts.IDShift, hosts)
+	// Before the first thing on the host that a killed process would leave.
+	s.claim, err = claim.Take(s.dir + ".lock")
 	if err != nil {
 		return nil, fmt.Errorf("native: %w", err)
+	}
+	s.stack, err = layers.New(s.dir, spec.Layers, b.opts.IDShift, hosts)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("native: %w", err), s.claim.Release())
 	}
 	return s, nil
 }
@@ -213,6 +219,7 @@ type Sandbox struct {
 	id    string
 	spec  sandbox.Spec
 	dir   string
+	claim *claim.Claim // held for as long as the sandbox has anything on the host
 	stack filesystem
 	dests []netpolicy.Dest
 	hosts []netpolicy.HostEntry
@@ -269,7 +276,7 @@ func (s *Sandbox) Stop(ctx context.Context) error {
 		return err
 	}
 	s.closed = true
-	return nil
+	return s.claim.Release()
 }
 
 // Exec runs argv in fresh namespaces on top of the sandbox filesystem.

@@ -5,7 +5,11 @@ package native
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"path/filepath"
 	"testing"
+
+	"github.com/camilbenameur/sandmeter/internal/claim"
 )
 
 // busyFS is a filesystem whose first release fails.
@@ -24,10 +28,19 @@ func (f *busyFS) Close() error {
 
 func TestAFailedStopCanBeRetried(t *testing.T) {
 	ctx := context.Background()
-	fs := &busyFS{}
-	s := &Sandbox{stack: fs}
+	files := &busyFS{}
+	lock := filepath.Join(t.TempDir(), "000000000001.lock")
+	held, err := claim.Take(lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Sandbox{stack: files, claim: held}
 	if err := s.Stop(ctx); err == nil {
 		t.Fatal("the failure was not reported")
+	}
+	// What is left still has an owner.
+	if _, err := claim.Abandoned(lock); !errors.Is(err, claim.ErrHeld) {
+		t.Errorf("the claim after a failed Stop: %v, want ErrHeld", err)
 	}
 	// The filesystem may be half released: nothing runs on it.
 	if _, err := s.Exec(ctx, []string{"true"}); err == nil {
@@ -44,7 +57,10 @@ func TestAFailedStopCanBeRetried(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if fs.closes != 2 {
-		t.Errorf("%d releases, want 2", fs.closes)
+	if files.closes != 2 {
+		t.Errorf("%d releases, want 2", files.closes)
+	}
+	if _, err := claim.Abandoned(lock); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the claim after Stop: %v, want none", err)
 	}
 }

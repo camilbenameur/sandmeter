@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/netip"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 
+	"github.com/camilbenameur/sandmeter/internal/claim"
 	"github.com/camilbenameur/sandmeter/internal/netpolicy"
 )
 
@@ -25,51 +27,54 @@ import (
 const maxNetIndex = 16384
 
 // Pair is the network of one Exec: a veth pair, an address pair, an
-// nftables table, and a lock file reserving the address index.
+// nftables table, and the claim that reserves the address index.
 type Pair struct {
 	index int
-	lock  string
+	claim *claim.Claim
 	host  string
 	// Table is the nftables table holding the ruleset and connection log.
 	Table   string
 	created bool
 }
 
-// reserveIndex takes the first free index with an O_EXCL lock file, so two
-// sandmeter processes on the same host never share an address pair.
-func reserveIndex(stateDir string) (int, string, error) {
-	dir := filepath.Join(stateDir, "net")
+// claimDir is the directory under the state directory that holds one claim per
+// index in use, named after it.
+const claimDir = "net"
+
+// reserveIndex claims the first index that nobody has a claim on, so two
+// sandmeter processes on the same host never share an address pair. A claim
+// that a killed process left is not taken again: its table and its link may
+// still be there.
+func reserveIndex(stateDir string) (int, *claim.Claim, error) {
+	dir := filepath.Join(stateDir, claimDir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return 0, "", err
+		return 0, nil, err
 	}
 	for i := 0; i < maxNetIndex; i++ {
-		p := filepath.Join(dir, strconv.Itoa(i))
-		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if errors.Is(err, os.ErrExist) {
+		c, err := claim.Take(filepath.Join(dir, strconv.Itoa(i)))
+		if errors.Is(err, fs.ErrExist) {
 			continue
 		}
 		if err != nil {
-			return 0, "", err
+			return 0, nil, err
 		}
-		fmt.Fprintf(f, "%d\n", os.Getpid())
-		f.Close()
-		return i, p, nil
+		return i, c, nil
 	}
-	return 0, "", errors.New("no free network index")
+	return 0, nil, errors.New("no free network index")
 }
 
 // Setup creates the veth pair, moves one end into the network namespace ns
 // as eth0, configures addresses and the default route, and applies the
 // egress ruleset. On error everything created so far is removed. stateDir
-// holds the lock files that reserve address indexes.
+// holds the claims that reserve address indexes.
 func Setup(ctx context.Context, stateDir string, ns netns.NsHandle, dests []netpolicy.Dest) (vp *Pair, err error) {
-	idx, lock, err := reserveIndex(stateDir)
+	idx, reserved, err := reserveIndex(stateDir)
 	if err != nil {
 		return nil, err
 	}
 	vp = &Pair{
 		index: idx,
-		lock:  lock,
+		claim: reserved,
 		host:  fmt.Sprintf("rf%dh", idx),
 		Table: fmt.Sprintf("sandmeter_%d", idx),
 	}
@@ -148,7 +153,7 @@ func prefixToIPNet(p netip.Prefix) *net.IPNet {
 	return &net.IPNet{IP: ip, Mask: net.CIDRMask(p.Bits(), len(ip)*8)}
 }
 
-// Close removes the ruleset, the veth pair and the lock, in that order.
+// Close removes the ruleset, the veth pair and the claim, in that order.
 // Deleting the host end deletes both ends.
 func (vp *Pair) Close() {
 	// Also after a failed load: a cancel can kill nft once the kernel has
@@ -159,7 +164,5 @@ func (vp *Pair) Close() {
 			_ = netlink.LinkDel(l)
 		}
 	}
-	if vp.lock != "" {
-		os.Remove(vp.lock)
-	}
+	_ = vp.claim.Release()
 }
