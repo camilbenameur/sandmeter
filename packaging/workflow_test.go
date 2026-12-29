@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-// TestReleaseReady: the three things that stop a release, each alone.
+// TestReleaseReady: the things that stop a release, each alone.
 func TestReleaseReady(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
@@ -57,7 +57,8 @@ func TestReleaseReady(t *testing.T) {
 		return run(t, repo, env, filepath.Join(repo, "packaging/ci/release-ready.sh"), args...)
 	}
 	git("init", "--quiet")
-	const notes = "# Changelog\n\n## [Unreleased]\n\n- Next.\n\n## [0.1.0] - 2026-12-01\n\n- First.\n"
+	const released = "\n## [0.1.0] - 2026-12-01\n\n- First.\n"
+	const notes = "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Nothing yet.\n" + released
 	const none = "# Every gate is enforced.\n\n"
 
 	commit(none, notes)
@@ -98,6 +99,21 @@ func TestReleaseReady(t *testing.T) {
 	if r := ready("--report", "Unreleased"); r.code != 0 || strings.Contains(r.stdout, "finding") {
 		t.Errorf("--report Unreleased on a ready tree: status %d\n%s%s", r.code, r.stdout, r.stderr)
 	}
+	// Entries that wait under [Unreleased] are in this commit and in no
+	// notes: the section of the version was written before them.
+	commit(none, strings.Replace(notes, "- Nothing yet.\n", "- Nothing yet.\n\n### Changed\n\n- Next.\n", 1))
+	if r := ready("v0.1.0"); r.code != 1 || !strings.Contains(r.stderr, "[Unreleased]") || !strings.Contains(r.stderr, "  - Next.\n") {
+		t.Errorf("entries under Unreleased: status %d\n%s", r.code, r.stderr)
+	}
+	if r := ready("--report", "Unreleased"); r.code != 0 || strings.Contains(r.stdout, "finding") {
+		t.Errorf("--report Unreleased with entries: status %d\n%s%s", r.code, r.stdout, r.stderr)
+	}
+	// A changelog without that section has nothing waiting in it.
+	commit(none, "# Changelog\n"+released)
+	if r := ready("v0.1.0"); r.code != 0 {
+		t.Errorf("no Unreleased section: status %d\n%s", r.code, r.stderr)
+	}
+	commit(none, notes)
 	// A file that is not committed.
 	write(t, filepath.Join(repo, "stray"), "x\n")
 	if r := ready("v0.1.0"); r.code != 1 || !strings.Contains(r.stderr, "not clean") || !strings.Contains(r.stderr, "stray") {

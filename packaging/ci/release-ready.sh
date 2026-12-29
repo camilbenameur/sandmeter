@@ -10,7 +10,9 @@
 #   - scripts/ci/pending.txt still names a gate: a check the continuous
 #     integration reports without enforcing. A release is made only from a
 #     tree where every check is enforced;
-#   - CHANGELOG.md has no section for VERSION;
+#   - CHANGELOG.md has no section for VERSION, or still has entries under
+#     "[Unreleased]": they describe what is in this commit, and the notes of
+#     the version would not hold them;
 #   - the working tree is not clean: what is built would not be the commit
 #     the tag names.
 #
@@ -60,7 +62,13 @@ fi
 # and then fail the check of its own signature.
 tag='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 if [[ $version =~ $tag ]]; then
-  :
+  # A section that has nothing to say yet holds headings and the line
+  # "- Nothing yet."; anything else is an entry that waits.
+  waiting=$("$root/packaging/release-notes.sh" Unreleased 2>/dev/null | grep -v -E '^(#.*|[[:space:]]*|- Nothing yet\.)$' || true)
+  if [ -n "$waiting" ]; then
+    problem "CHANGELOG.md still has entries under [Unreleased]: move them into the section of $version. They start with:"
+    printf '%s\n' "$waiting" | sed -n '1,3s/^/  /p' >&2
+  fi
 elif [ "$version" = Unreleased ]; then
   # A dry run has no version: it is held to the notes written so far.
   if [ "$report" -ne 1 ]; then problem "\"Unreleased\" can only be reported on, not released"; fi
