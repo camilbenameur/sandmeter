@@ -223,11 +223,21 @@ func TestABlockOfAList(t *testing.T) {
 	}
 }
 
+// TestCodeInASentence: a line that begins with code between runs of
+// backticks opens no block, and the marked block below it is taken.
+func TestCodeInASentence(t *testing.T) {
+	status, stderr, scripts := extract(t, tree(t, map[string]string{"README.md": readme, "docs/ci.md": "```tool a``` is a command.\n\n```sh quickstart:ci\ntool a\n```\n"}))
+	if status != statusWritten || len(scripts) != 2 {
+		t.Errorf("status %d, stderr %q, scripts %q", status, stderr, scripts)
+	}
+}
+
 // TestWhereABlockEnds: a block that is cut short passes for a quick start
 // that works, without the commands that were lost.
 func TestWhereABlockEnds(t *testing.T) {
 	for _, tc := range []struct{ name, page, want string }{
 		{"not at a fence further in", "```sh quickstart:ci\ncat <<END\n    ```\n    x\n    ```\nEND\ntool\n```\n", "cat <<END\n    ```\n    x\n    ```\nEND\ntool\n"},
+		{"not at a fence with a word after it", "```sh quickstart:ci\ncat <<END\n```text\nEND\ntool\n```\n", "cat <<END\n```text\nEND\ntool\n"},
 		{"at a fence that is a little in", "```sh quickstart:ci\ntool\n   ```\n", "tool\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
