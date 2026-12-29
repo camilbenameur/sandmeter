@@ -258,6 +258,13 @@ and 2 for a wrong command line. On the native backend, a command that cannot
 be found or started in the sandbox also ends with 125, not with the 127 or 126
 of a shell.
 
+A sandmeter that is killed (`kill -9`, the out-of-memory killer) leaves its
+sandbox on the host: a cgroup, a directory under `/run/sandmeter`, and with an
+allowlist a network link and an nftables table. `sudo sandmeterd gc` removes
+that and prints what it removed. It leaves live sandboxes alone, so it can run
+at any time. The work directories of a killed `sandmeter escape` or
+`sandmeter-lab`, `/run/sandmeter-escape` and `/run/sandmeter-eval`, stay.
+
 `sandmeter caps -backend native` prints what a backend declares, with notes on
 what this host lacks; `sandmeter check policy.toml` compares a policy with that
 declaration without running anything, and prints the same notes.
@@ -272,6 +279,7 @@ The policy these commands read is schema version 1, as in
 | Path | What |
 |---|---|
 | `cmd/sandmeter/` | the CLI and the MCP server command |
+| `cmd/sandmeterd/` | the root service, a skeleton in this version, and its `gc` command |
 | `cmd/sandmeter-lab/` | the benchmark and the agent escape eval commands |
 | `cmd/sandmeter-probe/` | the probe helper the escape cases call inside the sandbox (its code is in `internal/escape/probe/`) |
 | `policy/` | TOML policy, validation against capabilities |
@@ -284,6 +292,7 @@ The policy these commands read is schema version 1, as in
 | `internal/seccomp/` | seccomp-BPF assembled by hand (amd64, arm64) |
 | `internal/cgroup/` | cgroup v2 groups, limits, counters |
 | `internal/vnet/`, `internal/netpolicy/` | veth pair, addressing, nftables ruleset and flow log |
+| `internal/claim/`, `internal/reclaim/` | who owns what on the host, and the removal of what killed owners left |
 | `internal/image/` | OCI pull, safe layer extraction, layer cache |
 | `internal/differ/` | diff of the writable layer |
 | `internal/engine/` | glue, replay |

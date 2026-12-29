@@ -209,7 +209,8 @@ snapshot renames, cleanup) is a host compromise. Run it on a throwaway VM.
 - No disk quota on the writable layer.
 - Under the gVisor backend the Sentry and the gofer are host root: a compromise
   of the Sentry does not land on an unprivileged uid.
-- Stale network lock files after a crash are not reclaimed.
+- What a killed sandmeter leaves stays on the host until root runs
+  `sandmeterd gc`, which nothing does by itself.
 - No per-sandbox user namespace ranges: all sandboxes share host uids
   1879048192-1879113727, so two concurrent sandboxes could signal each other's processes
   if they could see them (PID namespaces prevent seeing them).

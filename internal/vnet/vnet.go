@@ -18,6 +18,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
+	"golang.org/x/sys/unix"
 
 	"github.com/camilbenameur/sandmeter/internal/claim"
 	"github.com/camilbenameur/sandmeter/internal/netpolicy"
@@ -63,6 +64,10 @@ func reserveIndex(stateDir string) (int, *claim.Claim, error) {
 	return 0, nil, errors.New("no free network index")
 }
 
+func hostName(index int) string { return fmt.Sprintf("rf%dh", index) }
+
+func tableName(index int) string { return fmt.Sprintf("sandmeter_%d", index) }
+
 // Setup creates the veth pair, moves one end into the network namespace ns
 // as eth0, configures addresses and the default route, and applies the
 // egress ruleset. On error everything created so far is removed. stateDir
@@ -75,8 +80,8 @@ func Setup(ctx context.Context, stateDir string, ns netns.NsHandle, dests []netp
 	vp = &Pair{
 		index: idx,
 		claim: reserved,
-		host:  fmt.Sprintf("rf%dh", idx),
-		Table: fmt.Sprintf("sandmeter_%d", idx),
+		host:  hostName(idx),
+		Table: tableName(idx),
 	}
 	defer func() {
 		if err != nil {
@@ -165,4 +170,58 @@ func (vp *Pair) Close() {
 		}
 	}
 	_ = vp.claim.Release()
+}
+
+// Reclaim removes the networks whose owner was killed. It returns their
+// indexes, and the files that reserve an index without saying whether it is
+// in use, as 0.1.0-alpha.1 made them.
+func Reclaim(ctx context.Context, stateDir string) (removed []int, unknown []string, err error) {
+	return reclaim(stateDir, func(index int) error { return removeNetwork(ctx, index) })
+}
+
+func reclaim(stateDir string, remove func(index int) error) (removed []int, unknown []string, err error) {
+	dir := filepath.Join(stateDir, claimDir)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	index := map[string]int{}
+	var paths []string
+	for _, e := range entries {
+		// Only a name that reserveIndex gives.
+		i, err := strconv.Atoi(e.Name())
+		if err != nil || strconv.Itoa(i) != e.Name() || i < 0 || i >= maxNetIndex {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		index[path] = i
+		paths = append(paths, path)
+	}
+	collected, unknown, err := claim.Collect(paths, func(path string) error {
+		if err := remove(index[path]); err != nil {
+			return fmt.Errorf("network %d: %w", index[path], err)
+		}
+		return nil
+	})
+	for _, path := range collected {
+		removed = append(removed, index[path])
+	}
+	return removed, unknown, err
+}
+
+// removeNetwork removes the link first: whatever could still run in the
+// sandbox is cut off before the rules that hold it back are gone.
+func removeNetwork(ctx context.Context, index int) error {
+	link, err := netlink.LinkByName(hostName(index))
+	if err == nil {
+		err = netlink.LinkDel(link)
+	}
+	// The kernel removes the link by itself with the namespace at its other end.
+	if err != nil && !errors.As(err, new(netlink.LinkNotFoundError)) && !errors.Is(err, unix.ENODEV) {
+		return fmt.Errorf("remove the link %s: %w", hostName(index), err)
+	}
+	return netpolicy.Delete(ctx, tableName(index))
 }

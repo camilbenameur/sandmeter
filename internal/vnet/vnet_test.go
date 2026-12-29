@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -70,5 +71,53 @@ func TestCloseDeletesTheTableOfAFailedLoad(t *testing.T) {
 	got, err := os.ReadFile(calls)
 	if err != nil || strings.TrimSpace(string(got)) != "delete table inet sandmeter_0" {
 		t.Errorf("nft calls %q, %v", got, err)
+	}
+}
+
+func TestReclaimTakesTheNetworksOfDeadOwnersOnly(t *testing.T) {
+	state := t.TempDir()
+	if removed, unknown, err := reclaim(state, nil); err != nil || removed != nil || unknown != nil {
+		t.Errorf("before the first network: %v, %q, %v", removed, unknown, err)
+	}
+	var claims []*claim.Claim
+	for range 4 {
+		_, c, err := reserveIndex(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claims = append(claims, c)
+	}
+	defer claims[1].Close()
+	for _, i := range []int{0, 2, 3} {
+		claims[i].Close()
+	}
+	dir := filepath.Join(state, "net")
+	if err := os.WriteFile(filepath.Join(dir, "4"), []byte("4242\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Not names of an index, whatever they hold.
+	for _, name := range []string{"05", "+6", "-1", "16384", "x"} {
+		c, err := claim.Take(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+	}
+	busy := errors.New("device busy")
+	removed, unknown, err := reclaim(state, func(i int) error {
+		if i == 2 {
+			return busy
+		}
+		return nil
+	})
+	if !slices.Equal(removed, []int{0, 3}) || !slices.Equal(unknown, []string{filepath.Join(dir, "4")}) || !errors.Is(err, busy) {
+		t.Errorf("removed %v, unknown %q, %v", removed, unknown, err)
+	}
+	removed, _, err = reclaim(state, func(int) error { return nil })
+	if !slices.Equal(removed, []int{2}) || err != nil {
+		t.Errorf("the second time: removed %v, %v, want the one that failed", removed, err)
+	}
+	if left, err := os.ReadDir(dir); err != nil || len(left) != 7 {
+		t.Errorf("left %v, %v, want the live index, the one of an older version and the other names", left, err)
 	}
 }

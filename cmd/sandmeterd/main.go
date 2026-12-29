@@ -6,9 +6,8 @@
 // It links neither the MCP SDK nor a model SDK: nothing that parses what an
 // agent or a model wrote runs as root. A test of the import graph holds that.
 //
-// The service and the operator's commands are not built yet: this file is
-// the skeleton they replace. Today the binary answers to the hidden entry
-// points only.
+// The service is not built yet, nor are the operator's commands but gc: this
+// file is the skeleton they replace.
 package main
 
 import (
@@ -21,11 +20,18 @@ import (
 
 func main() {
 	dispatchHidden()
-	os.Exit(run(os.Args[1:], os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
 // run is the visible command line.
-func run(args []string, stderr io.Writer) int {
-	fmt.Fprintln(stderr, "sandmeterd: the root service is not built in this version")
-	return exit.Failure
+func run(args []string, stdout, stderr io.Writer) int {
+	switch {
+	case len(args) == 0, args[0] == "serve":
+		fmt.Fprintln(stderr, "sandmeterd: the root service is not built in this version")
+		return exit.Failure
+	case args[0] == "gc":
+		return gc(args[1:], stdout, stderr)
+	}
+	fmt.Fprintf(stderr, "sandmeterd: unknown command %q; this version has gc, which removes what killed sandboxes left\n", args[0])
+	return exit.Usage
 }

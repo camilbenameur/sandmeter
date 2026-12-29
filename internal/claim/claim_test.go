@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -213,5 +214,47 @@ func TestNoClaimHoldsNothing(t *testing.T) {
 	var c *Claim
 	if err := errors.Join(c.Close(), c.Release()); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestCollect(t *testing.T) {
+	dir := t.TempDir()
+	path := func(name string) string { return filepath.Join(dir, name) }
+	live := mustTake(t, path("live"))
+	defer live.Close()
+	for _, name := range []string{"dead", "stuck"} {
+		if err := mustTake(t, path(name)).Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(path("other"), []byte("4242\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	all := []string{path("absent"), path("dead"), path("live"), path("other"), path("stuck")}
+	busy := errors.New("device busy")
+	var removed []string
+	remove := func(p string) error {
+		removed = append(removed, filepath.Base(p))
+		// Nobody else collects it meanwhile.
+		if _, err := Abandoned(p); !errors.Is(err, ErrHeld) {
+			t.Errorf("%s while it is removed: %v, want ErrHeld", p, err)
+		}
+		if p == path("stuck") {
+			return busy
+		}
+		return nil
+	}
+	collected, unknown, err := Collect(all, remove)
+	if !errors.Is(err, busy) || !slices.Equal(collected, all[1:2]) || !slices.Equal(unknown, all[3:4]) || !slices.Equal(removed, []string{"dead", "stuck"}) {
+		t.Errorf("collected %q, unknown %q, removed %q, %v", collected, unknown, removed, err)
+	}
+	// What failed is there for the next time.
+	collected, _, err = Collect(all, func(string) error { return nil })
+	if err != nil || !slices.Equal(collected, all[4:]) {
+		t.Errorf("the second time: collected %q, %v, want the one that failed", collected, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 2 {
+		t.Errorf("left %v, %v, want the live claim and the other file", entries, err)
 	}
 }

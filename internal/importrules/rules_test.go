@@ -210,7 +210,7 @@ func checkLayers(t *testing.T, g map[string]pkg) {
 	}{
 		{
 			why:       "the lower layers do not know the engine, the service or the clients above them",
-			from:      []string{"internal/backend", "internal/layers", "internal/state", "internal/cgroup", "internal/fsx", "internal/seccomp", "internal/caps", "internal/egress", "internal/image", "internal/untar", "internal/differ", "internal/sandbox", "internal/hostprobe"},
+			from:      []string{"internal/backend", "internal/layers", "internal/state", "internal/cgroup", "internal/fsx", "internal/seccomp", "internal/caps", "internal/egress", "internal/image", "internal/untar", "internal/differ", "internal/sandbox", "internal/hostprobe", "internal/claim", "internal/reclaim"},
 			forbidden: []string{"internal/engine", "internal/serve", "internal/client", "internal/mcpserver", "internal/ctl"},
 			atLeast:   []string{"internal/backend/native", "internal/backend/gvisor", "internal/layers", "internal/seccomp", "internal/egress", "internal/image", "internal/differ"},
 		},
@@ -314,7 +314,7 @@ func checkRootSideParsesNoAgentOrModelText(t *testing.T, g map[string]pkg) {
 var clientMustNotLink = []string{
 	"internal/engine", "internal/backend", "internal/serve=", "internal/hidden=",
 	"internal/layers", "internal/state", "internal/cgroup", "internal/seccomp", "internal/egress",
-	"internal/image", "internal/differ", "internal/config", "internal/escape/probe",
+	"internal/image", "internal/differ", "internal/config", "internal/escape/probe", "internal/reclaim",
 	"internal/agenteval", "internal/bench",
 	"github.com/google/go-containerregistry", "github.com/anthropics/", "github.com/openai/",
 }

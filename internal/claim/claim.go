@@ -151,3 +151,35 @@ func (c *Claim) Close() error {
 	}
 	return c.file.Close()
 }
+
+// Collect takes over, one after the other, the claims among paths whose owner
+// is gone, calls remove with the path, and releases the claim once remove has
+// removed everything it stands for. When remove fails the claim stays, for
+// the next call. Claims of live owners are passed over. It returns the paths
+// it is done with, and those that are not claims.
+func Collect(paths []string, remove func(path string) error) (collected, unknown []string, err error) {
+	var errs []error
+	for _, path := range paths {
+		c, err := Abandoned(path)
+		switch {
+		case errors.Is(err, ErrHeld), errors.Is(err, fs.ErrNotExist):
+			continue
+		case errors.Is(err, ErrNotAClaim):
+			unknown = append(unknown, path)
+			continue
+		case err != nil:
+			errs = append(errs, err)
+			continue
+		}
+		if err := remove(path); err != nil {
+			errs = append(errs, err, c.Close())
+			continue
+		}
+		if err := c.Release(); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		collected = append(collected, path)
+	}
+	return collected, unknown, errors.Join(errs...)
+}
