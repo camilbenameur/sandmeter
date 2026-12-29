@@ -84,6 +84,11 @@ sandmeter has not been audited by a third party.
 - Code in a sandbox could make the diff of its receipt very large or very
   deep, which exhausted the memory of the root process or held it long after
   the command, or gave a receipt that `verify` refused. The diff is bounded.
+- After a snapshot, a few megabytes of deeply nested directories could keep the
+  root process busy with the diff of a command for a very long time. A name now
+  costs the same at any depth. A diff examines at most 1,000,000 names and
+  holds at most 16,384 directories open, fewer where the limit on open files is
+  low, and says `truncated` past that.
 - A policy file with a long table name could take gigabytes of memory to
   parse. A table name, or a key that holds a table or an array, is limited to
   64 bytes, any other key to 288, and the file to 256 KiB.

@@ -127,9 +127,10 @@ type DiffV1 struct {
 	// indentation) of Entries, an empty list being "[]".
 	SHA256 string `json:"sha256"`
 	// Truncated is set when the list is incomplete or holds entries without
-	// a content hash: the entry limit, the bound on the encoded entries or a
-	// hashing budget was reached, a directory past the depth or path bound
-	// was not entered, or the walk was cancelled.
+	// a content hash: the entry limit, the bound on the encoded entries, the
+	// bound on the names examined or a hashing budget was reached, a
+	// directory past the depth, path or open file bound was not entered, or
+	// the walk was cancelled.
 	Truncated bool      `json:"truncated"`
 	Entries   []EntryV1 `json:"entries"`
 }
@@ -158,7 +159,8 @@ type EntryV1 struct {
 
 	// Skipped is empty for a normal entry. Otherwise the entry was recorded
 	// without content: "unreadable" or "too_large". The latter also marks a
-	// directory that was not entered, being too deep or its path too long.
+	// directory that was not entered: too deep, its path too long, or no more
+	// directories to be held open.
 	Skipped string `json:"skipped,omitempty"`
 }
 

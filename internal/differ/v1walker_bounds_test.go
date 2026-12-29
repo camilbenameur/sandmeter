@@ -1,10 +1,14 @@
 package differ
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/camilbenameur/sandmeter/receipt"
 )
@@ -63,5 +67,79 @@ func TestDiffUpperEntryBytesBound(t *testing.T) {
 	}
 	if int64(size) > maxEntryBytes {
 		t.Errorf("the entries take %d bytes, the bound is %d", size, maxEntryBytes)
+	}
+}
+
+// A name costs the same at any depth and in any layer. When each was looked up
+// from the root again, one level after the other, these few directories kept
+// the walk busy for minutes, and a layer of a few megabytes for an hour.
+func TestDiffUpperCostDoesNotGrowWithDepth(t *testing.T) {
+	lower, upper := t.TempDir(), t.TempDir()
+	for _, root := range []string{lower, upper} {
+		deep := mkdir(t, root, strings.Repeat("d/", 119), 0o755)
+		for i := range 2000 {
+			must(t, os.Mkdir(filepath.Join(deep, fmt.Sprintf("%04d", i)), 0o755))
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	d, err := DiffUpper(ctx, upper, []string{lower}, 0)
+	must(t, err)
+	if d.Truncated || len(d.Entries) != 0 {
+		t.Errorf("truncated %v with %d entries after %v, want a complete walk that finds nothing", d.Truncated, len(d.Entries), time.Since(start))
+	}
+}
+
+// A directory that a lower holds makes no entry, so the bound on the entries
+// does not stop a walk over any number of them.
+func TestDiffUpperNameBound(t *testing.T) {
+	defer func(old int64) { maxNames = old }(maxNames)
+	maxNames = 5
+
+	lower, upper := t.TempDir(), t.TempDir()
+	for i := range 6 {
+		mkdir(t, lower, fmt.Sprint(i), 0o755)
+		mkdir(t, upper, fmt.Sprint(i), 0o755)
+	}
+	d, err := DiffUpper(t.Context(), upper, []string{lower}, 0)
+	must(t, err)
+	if !d.Truncated || len(d.Entries) != 0 {
+		t.Errorf("6 names under a bound of 5: truncated %v, entries %+v", d.Truncated, d.Entries)
+	}
+	must(t, os.Remove(filepath.Join(upper, "5")))
+	if d, err = DiffUpper(t.Context(), upper, []string{lower}, 0); err != nil || d.Truncated {
+		t.Errorf("5 names under a bound of 5: truncated %v, error %v", d.Truncated, err)
+	}
+}
+
+// The walk holds one descriptor per level and per layer that has the
+// directory. Past the bound it does not enter a directory, says so, and goes
+// on beside it.
+func TestDiffUpperDescriptorBound(t *testing.T) {
+	defer func(old int64) { maxDescriptors = old }(maxDescriptors)
+	// Two for the roots, two for each level, one for a file being read.
+	maxDescriptors = 2 + 3*2 + 1
+
+	lower, upper := t.TempDir(), t.TempDir()
+	mkdir(t, lower, "a/b/c/d", 0o755)
+	write(t, upper, "a/b/c/d/unseen", "x")
+	want := []string{"a/b/c/d"}
+	for i := range 10 {
+		mkdir(t, lower, fmt.Sprintf("n%d/n", i), 0o755)
+		write(t, upper, fmt.Sprintf("n%d/n/f", i), "x")
+		want = append(want, fmt.Sprintf("n%d/n/f", i))
+	}
+	d, err := DiffUpper(t.Context(), upper, []string{lower}, 0)
+	must(t, err)
+	var got []string
+	for _, e := range d.Entries {
+		got = append(got, e.Path)
+	}
+	if !d.Truncated || strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("truncated %v, entries %v, want %v", d.Truncated, got, want)
+	}
+	if e := d.Entries[0]; e.Skipped != receipt.SkipTooLarge || e.Op != "modify" {
+		t.Errorf("the directory past the bound is %+v", e)
 	}
 }

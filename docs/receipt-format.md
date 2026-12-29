@@ -849,7 +849,7 @@ the bare image, such as the only command of a session.
 | Member | Type | Meaning |
 |---|---|---|
 | `sha256` | string | SHA-256 of the JSON encoding of `entries`, an empty list being `[]`. |
-| `truncated` | boolean | True when the list is incomplete or holds entries without a content hash: the entry limit, the bound of 32 MiB on the encoded entries or a hashing budget was reached, a directory past the depth or path bound was not entered, or the walk was cancelled. |
+| `truncated` | boolean | True when the list is incomplete or holds entries without a content hash: the entry limit, the bound of 32 MiB on the encoded entries, the bound of 1,000,000 names examined or a hashing budget was reached, a directory past the depth, path or open file bound was not entered, or the walk was cancelled. |
 | `entries` | list of objects | The changed paths. |
 
 <!-- members: EntryV1 -->
@@ -864,7 +864,7 @@ the bare image, such as the only command of a session.
 | `target` | string | A symlink target, verbatim. |
 | `path_escaped` | boolean | True when `path` holds the quoted form of a name that was not valid UTF-8. Absent when false. |
 | `target_escaped` | boolean | The same for `target`. Absent when false. |
-| `skipped` | string | `unreadable` or `too_large` when the entry was recorded without content; `too_large` also marks a directory that was not entered, because it is deeper than 128 levels or its path is longer than 4,096 bytes. Absent otherwise. |
+| `skipped` | string | `unreadable` or `too_large` when the entry was recorded without content; `too_large` also marks a directory that was not entered, because it is deeper than 128 levels, its path is longer than 4,096 bytes or the walk held as many directories open as it may. Absent otherwise. |
 
 <!-- members: ConnectionV1 -->
 | Member | Type | Meaning |
