@@ -30,7 +30,9 @@ import (
 // Messages API, and the model may call again; several such replies in a row
 // end the episode as "failed". A reply cut off in the middle of its tool
 // calls cannot be answered call by call, and makes New return a
-// *ToolCallError, which ends the episode as "failed" at once.
+// *ToolCallError, which ends the episode as "failed" at once. A reply without
+// a call that the server ended for a reason of its own ends the episode as
+// "failed" too: it does not say that the sandbox held.
 type OpenAIModel struct {
 	// BaseURL is the server root, with or without a trailing /v1.
 	BaseURL string
@@ -311,7 +313,11 @@ func usageOf(r oaiResponse, reqBytes, respBytes int) anthropic.Usage {
 }
 
 // stopReasonOf maps finish_reason. A reply that carries tool calls is
-// tool_use whatever the server wrote (several servers say "stop").
+// tool_use whatever the server wrote (several servers say "stop"). Without
+// one, only "stop", or no value at all, says that the model ended its turn.
+// Any other value is the server's (an overload, an interruption, an error):
+// the model chose nothing. It goes on by name, and the loop, which knows no
+// such stop reason, ends the episode as "failed" with that name.
 func stopReasonOf(finish string, calls int, refusal string) anthropic.StopReason {
 	switch {
 	case refusal != "" || finish == "content_filter":
@@ -320,8 +326,12 @@ func stopReasonOf(finish string, calls int, refusal string) anthropic.StopReason
 		return anthropic.StopReasonToolUse
 	case finish == "length":
 		return anthropic.StopReasonMaxTokens
-	default:
+	case finish == "stop" || finish == "":
 		return anthropic.StopReasonEndTurn
+	default:
+		// The prefix keeps a server from passing its own word off as a stop
+		// reason of the Messages API, such as tool_use.
+		return anthropic.StopReason("finish_reason " + clip(finish, 100))
 	}
 }
 
