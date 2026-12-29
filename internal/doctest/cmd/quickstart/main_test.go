@@ -207,6 +207,22 @@ func TestABlockOfAList(t *testing.T) {
 	}
 }
 
+// TestWhereABlockEnds: a block that is cut short passes for a quick start
+// that works, without the commands that were lost.
+func TestWhereABlockEnds(t *testing.T) {
+	for _, tc := range []struct{ name, page, want string }{
+		{"not at a fence further in", "```sh quickstart:ci\ncat <<END\n    ```\n    x\n    ```\nEND\ntool\n```\n", "cat <<END\n    ```\n    x\n    ```\nEND\ntool\n"},
+		{"at a fence that is a little in", "```sh quickstart:ci\ntool\n   ```\n", "tool\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, stderr, scripts := extract(t, tree(t, map[string]string{"README.md": readme, "docs/ci.md": tc.page}))
+			if want := "# docs/ci.md:1\n" + tc.want; status != statusWritten || scripts["ci.sh"] != want {
+				t.Errorf("status %d, stderr %q\nci.sh = %q\nwant    %q", status, stderr, scripts["ci.sh"], want)
+			}
+		})
+	}
+}
+
 // TestCommandLine: a mistake of the caller is not a finding about the
 // documents.
 func TestCommandLine(t *testing.T) {

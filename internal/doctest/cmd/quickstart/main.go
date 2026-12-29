@@ -142,7 +142,8 @@ func scan(file, text string) (blocks []block, problems []string) {
 	for i, line := range strings.Split(text, "\n") {
 		if open {
 			m := closing.FindStringSubmatch(line)
-			if m != nil && strings.HasPrefix(m[2], border) && strings.TrimSpace(m[3]) == "" {
+			// Further in than its block, a fence is a line of a here-document.
+			if m != nil && len(m[1]) <= max(3, len(indent)) && strings.HasPrefix(m[2], border) && strings.TrimSpace(m[3]) == "" {
 				open = false
 				if current.name != "" {
 					blocks = append(blocks, current)
