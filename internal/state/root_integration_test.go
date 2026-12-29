@@ -142,6 +142,10 @@ func ownerHelper() int {
 // closed by its finalizer.
 var inheritedFile *os.File
 
+// guardEnv is the variable that marks the process in the new namespace until
+// EnterPrivateMountNS returns.
+const guardEnv = "SANDMETER_PRIVATE_MOUNT_NS"
+
 // enterHelper is run by the tests of EnterPrivateMountNS in the mount
 // namespace of the host, through nsenter. SANDMETER_STATE_ROOT_TEST_MODE
 // says what the process that ends up in the new namespace does:
