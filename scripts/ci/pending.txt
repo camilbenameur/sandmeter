@@ -14,7 +14,7 @@
 kill-tests       # until "sudo sandmeter run" starts its worker itself and "sandmeterd gc" exists
 quickstart       # until the quick start of the documents can be extracted (internal/doctest/cmd/quickstart) and the service answers an unprivileged user
 e2e              # until test/e2e/ci.sh exists
-package-service  # until the package holds the service and its socket unit is enabled by the install
+package-service  # until "sandmeterd serve" is built: the package holds its units, and a program that ends at once
 
 leak:internal/differ     # until its root tests call testhost.AssertClean, or its TestMain calls testhost.Main
 leak:internal/engine     # same as internal/differ

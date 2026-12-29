@@ -89,7 +89,7 @@ func TestHostChangingScriptsRefuseOutsideCI(t *testing.T) {
 		}
 	}
 	sort.Strings(privileged)
-	want := []string{"ci/install-check.sh", "ci/install.sh", "ci/socket-check.sh", "ci/uninstall.sh"}
+	want := []string{"ci/install-check.sh", "ci/install.sh", "ci/service-check.sh", "ci/socket-check.sh", "ci/uninstall.sh"}
 	if strings.Join(privileged, " ") != strings.Join(want, " ") {
 		t.Errorf("scripts that call sudo: %v, want %v: a new one needs the same care, and a script that only builds or verifies needs no privilege", privileged, want)
 	}
@@ -241,6 +241,21 @@ func TestConnectTellsARefusalFromAFailure(t *testing.T) {
 		if r := run(t, ".", os.Environ(), python, "-I", "-c", program, c.path); r.code != c.want {
 			t.Errorf("%s: status %d, want %d; stderr %q", c.what, r.code, c.want, r.stderr)
 		}
+	}
+}
+
+// TestServiceCheckExcusesOnlyTheUnbuiltService: service-check.sh reads as
+// "absent" when the service says that it is not built, in the words of
+// cmd/sandmeterd. If the words of the program change, a service that is not
+// there reads as a broken one; once the service is built, the exception must
+// go, and the line of the gate in pending.txt with it.
+func TestServiceCheckExcusesOnlyTheUnbuiltService(t *testing.T) {
+	m := regexp.MustCompile(`(?m)^not_built="(.+)"$`).FindStringSubmatch(read(t, "packaging/ci/service-check.sh"))
+	if m == nil {
+		t.Fatal("service-check.sh does not say what an unbuilt service prints")
+	}
+	if !strings.Contains(read(t, "cmd/sandmeterd/main.go"), m[1]) {
+		t.Errorf("cmd/sandmeterd no longer prints %q: if the service is built, remove the exception from service-check.sh and package-service from scripts/ci/pending.txt", m[1])
 	}
 }
 
