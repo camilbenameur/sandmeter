@@ -10,7 +10,8 @@ package gvisor
 //   - the error log has an entry for each failure that runsc meets once it has
 //     read its flags. The Sentry closes it before the command starts;
 //   - the debug log has endLine on the one path that ends with the status of
-//     the sandbox.
+//     the sandbox. When runsc lost its Sentry, that is the status the Sentry
+//     died with, and the log has sentryLost.
 
 import (
 	"bytes"
@@ -22,7 +23,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 	"unicode"
 
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
@@ -31,13 +34,20 @@ import (
 const (
 	errorLog = "runsc-error.log"
 	debugLog = "runsc-debug.log"
+	// panicLog is where the Go runtime of the Sentry writes when it crashes.
+	panicLog = "sentry-panic.log"
 
 	// maxLog is how much of a log is read, maxMessage how much an error quotes.
 	maxLog     = 64 << 10
 	maxMessage = 1 << 10
 )
 
-var endLine = regexp.MustCompile(`(?m)\] Exiting with status: \d+$`)
+// endLine holds the wait status that runsc ends with.
+var endLine = regexp.MustCompile(`(?m)\] Exiting with status: (\d+)$`)
+
+// sentryLost is what runsc logs before it takes the status of the Sentry for
+// the command's.
+const sentryLost = "Will try waiting on the sandbox process instead"
 
 // endingFlags has the logs written in the bundle, which only root enters and
 // which goes with the command. They are for "runsc run" alone.
@@ -47,6 +57,7 @@ func endingFlags(bundle string) []string {
 		"--debug-log", filepath.Join(bundle, debugLog),
 		// Not the Sentry's: a command can make that one grow.
 		"--debug-command", "run",
+		"--panic-log", filepath.Join(bundle, panicLog),
 	}
 }
 
@@ -65,10 +76,42 @@ func checkEnding(bundle string, res sandbox.Result) error {
 	if err != nil {
 		return err
 	}
-	if !endLine.Match(data) {
+	end := endLine.FindSubmatch(data)
+	if end == nil {
 		last := bytes.TrimSpace(res.Stderr)
 		last = last[max(0, len(last)-maxMessage):]
 		return fmt.Errorf("gvisor: runsc ended with status %d, which it did not report as the command's; the last output is %q", res.ExitCode, last)
+	}
+	// The task limit of the group counts the threads of the Sentry too, and one
+	// that is refused a thread crashes: the limit ended the command then.
+	if !bytes.Contains(data, []byte(sentryLost)) || res.Stats.PIDsMaxHits > 0 {
+		return nil
+	}
+	status, err := strconv.ParseUint(string(end[1]), 10, 32)
+	if err != nil {
+		return fmt.Errorf("gvisor: status of runsc: %w", err)
+	}
+	return checkSentry(bundle, syscall.WaitStatus(status))
+}
+
+// checkSentry returns how the Sentry died, nil when it ended by itself. That is
+// no failure: a short command can be over, and its Sentry with it, before runsc
+// asks for its status, and the Sentry ends with the same one. It then exits,
+// also when a signal ended the command.
+func checkSentry(bundle string, status syscall.WaitStatus) error {
+	if status.Signaled() {
+		return fmt.Errorf("gvisor: signal %d killed the Sentry", status.Signal())
+	}
+	// A crash of the Go runtime ends with 2, as a command can, and says why.
+	if status.ExitStatus() != 2 {
+		return nil
+	}
+	report, err := readPart(bundle, panicLog, false)
+	if err != nil {
+		return err
+	}
+	if len(report) > 0 {
+		return fmt.Errorf("gvisor: the Sentry crashed: %s", clean(string(report)))
 	}
 	return nil
 }

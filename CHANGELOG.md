@@ -72,7 +72,9 @@ sandmeter has not been audited by a third party.
   replays with a different diff.
 - Under the gVisor backend, a failure of `runsc` itself, such as a program that
   is not in the image, is an error with no receipt, and `run` exits 125. It
-  used to be signed as a command that ended with status 128 or 2.
+  used to be signed as a command that ended with status 128 or 2. The death of
+  the gVisor kernel under a running command is an error too, unless the command
+  had reached the `pids` limit.
 - The gVisor backend no longer asks `runsc` to limit swap: the control group
   it hands over has the limit already. On a host without swap accounting,
   that request could fail every command of a policy with a memory limit.

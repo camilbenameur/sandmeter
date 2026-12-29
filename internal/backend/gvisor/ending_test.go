@@ -15,13 +15,14 @@ import (
 )
 
 // fakeRunsc stands in for runsc. Its "run" does what the test says, with
-// two words for what runsc writes in its logs: "fails MESSAGE" and "ends
-// WAIT-STATUS".
+// three words for what runsc writes in its logs: "fails MESSAGE", "warns
+// MESSAGE" and "ends WAIT-STATUS".
 const fakeRunsc = `#!/bin/sh
 for a in "$@"; do
 	case "$before" in
 	--log) log=$a ;;
 	--debug-log) debug=$a ;;
+	--panic-log) panic=$a ;;
 	esac
 	case "$a" in run | kill) sub=$a ;; esac
 	before=$a
@@ -31,6 +32,7 @@ fails() {
 	echo "$1" >&2
 	printf '{"msg":"%s","level":"error","time":"2026-12-29T10:00:00Z"}' "$1" >> "${log:-/dev/null}"
 }
+warns() { echo "W1229 10:00:00.000000       1 sandbox.go:1] $1" >> "${debug:-/dev/null}"; }
 ends() { echo "I1229 10:00:00.000000       1 cli.go:1] Exiting with status: $1" >> "${debug:-/dev/null}"; }
 if [ "$sub" = kill ]; then
 	kill -9 "$(cat "$0.pid")"
@@ -143,4 +145,34 @@ func TestALimitIsNotAFailureOfRunsc(t *testing.T) {
 			t.Errorf("killed %q, error %v", res.Killed, err)
 		}
 	})
+}
+
+// runsc ends with the status of its Sentry when it lost it.
+func TestADeadSentryIsAnError(t *testing.T) {
+	const lost = `warns 'Wait RPC to container "test-1" failed: EOF. Will try waiting on the sandbox process instead.'; `
+	for name, c := range map[string]struct {
+		body, pids string
+		wantErr    string
+		want       int
+	}{
+		"killed":                        {body: lost + `ends 9; exit 137`, wantErr: "signal 9"},
+		"crashed":                       {body: lost + `echo 'fatal error: sentry bug' >> "${panic:-/dev/null}"; ends 512; exit 2`, wantErr: "fatal error: sentry bug"},
+		"at the task limit":             {body: lost + `echo 'runtime: failed to create new OS thread' >> "${panic:-/dev/null}"; ends 512; exit 2`, pids: "max 5", want: 2},
+		"ended before the wait, with 0": {body: lost + `echo 'a warning' >> "${panic:-/dev/null}"; ends 0; exit 0`},
+		"ended before the wait, with 2": {body: lost + `ends 512; exit 2`, want: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			group := map[string]string{}
+			if c.pids != "" {
+				group["pids.events"] = c.pids
+			}
+			_, res, err := startFake(t, t.Context(), c.body, 0, group)
+			switch {
+			case c.wantErr == "" && (err != nil || res.ExitCode != c.want):
+				t.Errorf("exit %d, error %v, want exit %d", res.ExitCode, err, c.want)
+			case c.wantErr != "" && (err == nil || !strings.Contains(err.Error(), c.wantErr)):
+				t.Errorf("exit %d, error %v, want %q", res.ExitCode, err, c.wantErr)
+			}
+		})
+	}
 }

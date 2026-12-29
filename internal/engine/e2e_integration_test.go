@@ -16,6 +16,7 @@ import (
 
 	"github.com/camilbenameur/sandmeter/internal/backend/gvisor"
 	"github.com/camilbenameur/sandmeter/internal/backend/native"
+	"github.com/camilbenameur/sandmeter/internal/cgroup"
 	"github.com/camilbenameur/sandmeter/internal/hidden"
 	"github.com/camilbenameur/sandmeter/internal/image"
 	"github.com/camilbenameur/sandmeter/internal/layout"
@@ -175,6 +176,38 @@ func TestAProgramThatIsNotInTheImage(t *testing.T) {
 			t.Errorf("the next command: exit %d, stderr %q", o.Result.ExitCode, o.Result.Stderr)
 		}
 	})
+}
+
+// TestASentryKilledUnderACommand takes the processes of a gVisor command away:
+// the status that is left is that of the Sentry, and nothing is signed.
+func TestASentryKilledUnderACommand(t *testing.T) {
+	e, _ := newTestEngine(t)
+	if _, ok := e.Backends["gvisor"]; !ok {
+		t.Skip("no runsc in PATH")
+	}
+	s := start(t, e, "gvisor", policy.Default())
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	killed := make(chan error, 1)
+	go func() {
+		started := filepath.Join(s.Sandbox().(*gvisor.Sandbox).Merged(), "workspace", "started")
+		for ctx.Err() == nil {
+			if _, err := os.Stat(started); err == nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		killed <- os.WriteFile(filepath.Join(cgroup.DefaultParent, s.Sandbox().ID()+"-1", "cgroup.kill"), []byte("1"), 0)
+	}()
+	o, err := s.Run(ctx, []string{"sh", "-c", "touch /workspace/started; sleep 60"})
+	cancel()
+	if kerr := <-killed; kerr != nil {
+		t.Fatalf("kill: %v, run: %v", kerr, err)
+	}
+	if err == nil {
+		t.Errorf("no error, exit %d, killed %q, stderr %q", o.Result.ExitCode, o.Result.Killed, o.Result.Stderr)
+	}
+	noReceipt(t, e, s)
 }
 
 func noReceipt(t *testing.T, e *Engine, s *Session) {
