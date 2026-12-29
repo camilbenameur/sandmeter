@@ -324,13 +324,20 @@ func TestReleaseWorkflow(t *testing.T) {
 		t.Errorf("found %d actions, want the six the release needs", uses)
 	}
 	// The tools the release is made with are inputs of the release.
-	for _, version := range []string{"version: v2.", "cosign-release: v3.", "syft-version: v1."} {
+	for _, version := range []string{"version: v2.", "cosign-release: v3."} {
 		if !strings.Contains(body, version) {
 			t.Errorf("the workflow does not fix %q", version)
 		}
 	}
 	if strings.Contains(body, "latest") || strings.Contains(body, "~>") {
 		t.Error("the workflow asks for a moving version of a tool")
+	}
+
+	// syft comes from an archive whose checksum is in this repository. The
+	// action of its vendor is pinned to a commit and then runs a script it
+	// takes from a tag.
+	if !strings.Contains(body, "packaging/ci/install-syft.sh ") || strings.Contains(body, "anchore/") {
+		t.Error("syft is not installed by packaging/ci/install-syft.sh")
 	}
 
 	// Invariant: the job that holds the signing identity runs no test and
@@ -475,5 +482,115 @@ func TestSnapshotCheckOnly(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(empty, "metadata.json")); err == nil {
 		t.Error("the check wrote into the directory it was given")
+	}
+
+	// One SBOM per archive, each in the checksum file, so that the signature
+	// covers it. The directories below hold no binary, so the script always
+	// fails in the end: what counts is what it says about the SBOMs.
+	tools = toolbox(t, "bash", "go", "dpkg-deb", "tar", "readelf", "sha256sum", "dirname", "sed", "mktemp", "rm", "grep", "find", "sort")
+	const lab = "sandmeter-lab_0.1.0_linux_arm64.tar.gz.sbom.json"
+	for _, c := range []struct {
+		name    string
+		prepare func(t *testing.T, dist string)
+		want    string // "" when nothing is wrong with the SBOMs
+	}{
+		{"every archive has one", func(*testing.T, string) {}, ""},
+		{"one is missing", func(t *testing.T, dist string) { os.Remove(filepath.Join(dist, lab)) }, lab + " is missing or empty"},
+		{"one is empty", func(t *testing.T, dist string) { write(t, filepath.Join(dist, lab), "") }, lab + " is missing or empty"},
+		{"one is something else", func(t *testing.T, dist string) { write(t, filepath.Join(dist, lab), "{}\n") }, lab + " is not an SPDX document"},
+		{"one is not in the checksum file", func(t *testing.T, dist string) {
+			b, err := os.ReadFile(filepath.Join(dist, "checksums.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(dist, "checksums.txt"), strings.Replace(string(b), lab, "other", 1))
+		}, "does not list " + lab},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dist := t.TempDir()
+			write(t, filepath.Join(dist, "metadata.json"), `{"project_name":"sandmeter","version":"0.1.0"}`+"\n")
+			listed := ""
+			for _, name := range []string{"sandmeter", "sandmeter-lab"} {
+				for _, arch := range []string{"amd64", "arm64"} {
+					file := name + "_0.1.0_linux_" + arch + ".tar.gz.sbom.json"
+					write(t, filepath.Join(dist, file), `{"spdxVersion":"SPDX-2.3"}`+"\n")
+					listed += strings.Repeat("0", 64) + "  " + file + "\n"
+				}
+			}
+			write(t, filepath.Join(dist, "checksums.txt"), listed)
+			c.prepare(t, dist)
+			r := run(t, ".", []string{"PATH=" + tools}, snapshot, "--check-only", dist)
+			if r.code == 0 {
+				t.Errorf("a directory without binaries passed:\n%s", r.stdout)
+			}
+			if c.want == "" && strings.Contains(r.stderr, "sbom") {
+				t.Errorf("complete SBOMs were refused:\n%s", r.stderr)
+			}
+			if c.want != "" && (!strings.Contains(r.stderr, c.want) || strings.Count(r.stderr, "FAIL") != 1) {
+				t.Errorf("want one failure that says %q, got:\n%s", c.want, r.stderr)
+			}
+		})
+	}
+}
+
+// TestInstallSyft: the tool that writes the SBOMs is installed only from the
+// archive whose checksum is committed, and by no script of its vendor.
+func TestInstallSyft(t *testing.T) {
+	// The release the script names has its line in the real list.
+	text := read(t, "packaging/ci/install-syft.sh")
+	m := regexp.MustCompile(`(?m)^SYFT_RELEASE=(\d+\.\d+\.\d+)$`).FindStringSubmatch(text)
+	if m == nil {
+		t.Fatal("install-syft.sh names no release")
+	}
+	archive := "syft_" + m[1] + "_linux_amd64.tar.gz"
+	if !regexp.MustCompile(`(?m)^[0-9a-f]{64}  ` + regexp.QuoteMeta(archive) + `$`).MatchString(read(t, "packaging/ci/syft.sha256")) {
+		t.Errorf("syft.sha256 has no line for %s", archive)
+	}
+
+	// A copy of the script beside a list of its own, and a stand-in for curl
+	// that hands out an archive made here.
+	src := t.TempDir()
+	write(t, filepath.Join(src, "syft"), "#!/bin/sh\n")
+	if r := run(t, src, os.Environ(), "tar", "-czf", "good.tar.gz", "syft"); r.code != 0 {
+		t.Fatalf("tar: %s", r.stderr)
+	}
+	sum := run(t, src, os.Environ(), "sha256sum", "good.tar.gz")
+	good := strings.Replace(sum.stdout, "good.tar.gz", archive, 1)
+	write(t, filepath.Join(src, "altered.tar.gz"), "another archive\n")
+	for _, c := range []struct {
+		name string
+		list string
+		curl string // what the stand-in does; $out is the file to write
+		code int
+		want string
+	}{
+		{"the committed archive", good, `cat "` + src + `/good.tar.gz" > "$out"`, 0, ""},
+		{"an altered archive", good, `cat "` + src + `/altered.tar.gz" > "$out"`, 1, "FAILED"},
+		{"no line for this release", strings.Replace(good, m[1], "0.0.1", 1), `cat "` + src + `/good.tar.gz" > "$out"`, 1, "has no line for " + archive},
+		{"the download fails", good, "exit 22", 22, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			here := t.TempDir()
+			if err := os.WriteFile(filepath.Join(here, "install-syft.sh"), []byte(text), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(here, "syft.sha256"), c.list)
+			tools := toolbox(t, "bash", "dirname", "awk", "mktemp", "mkdir", "rm", "cat", "sha256sum", "tar", "gzip", "install")
+			stub(t, tools, "curl", `while [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done
+case "$1" in https://github.com/anchore/syft/releases/download/v`+m[1]+`/`+archive+`) ;; *) echo "unexpected URL $1" >&2; exit 9 ;; esac
+`+c.curl)
+			dir := filepath.Join(t.TempDir(), "bin")
+			r := run(t, ".", []string{"PATH=" + tools}, filepath.Join(here, "install-syft.sh"), dir)
+			if r.code != c.code || !strings.Contains(r.stdout+r.stderr, c.want) {
+				t.Errorf("status %d, want %d and %q\n%s%s", r.code, c.code, c.want, r.stdout, r.stderr)
+			}
+			info, err := os.Stat(filepath.Join(dir, "syft"))
+			if installed := err == nil && info.Mode().Perm() == 0o755; installed != (c.code == 0) {
+				t.Errorf("syft is installed = %v after status %d (%v)", installed, r.code, err)
+			}
+		})
+	}
+	if r := run(t, ".", os.Environ(), script(t, "ci/install-syft.sh")); r.code != 2 || !strings.Contains(r.stderr, "usage:") {
+		t.Errorf("without a directory: status %d, stderr %q", r.code, r.stderr)
 	}
 }

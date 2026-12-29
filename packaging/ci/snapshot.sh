@@ -29,6 +29,8 @@
 #     them are the ones that were checked, and nothing has a setuid, setgid
 #     or sticky bit or is writable by group or others;
 #   - the package has no maintainer script;
+#   - every archive has its SBOM, listed in the checksum file (a build
+#     without syft has none, and says so);
 #   - THIRD_PARTY_NOTICES matches what the binaries link;
 #   - the checksum file verifies.
 set -euo pipefail
@@ -105,6 +107,25 @@ if [ -z "$version" ]; then
   exit 1
 fi
 note "version $version"
+
+# --- SBOMs -----------------------------------------------------------------
+# One SPDX document per archive, in the checksum file, so that the signature
+# of that file covers it. The files of a release always have them; a build
+# has them when syft was there to write them.
+if [ "$check_only" -eq 1 ] || command -v syft >/dev/null; then
+  for arch in $architectures; do
+    for name in sandmeter sandmeter-lab; do
+      sbom="${name}_${version}_linux_${arch}.tar.gz.sbom.json"
+      if [ ! -s "$dist/$sbom" ]; then
+        fail "$dist/$sbom is missing or empty"
+      elif ! grep -q -F '"spdxVersion"' "$dist/$sbom"; then
+        fail "$dist/$sbom is not an SPDX document"
+      elif ! grep -q -E "^[0-9a-f]{64}  $sbom\$" "$dist/checksums.txt"; then
+        fail "$dist/checksums.txt does not list $sbom"
+      fi
+    done
+  done
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

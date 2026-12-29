@@ -95,10 +95,10 @@ jobs:
         with:
           cosign-release: v3.1.4
 
-      - name: Install syft
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
-        with:
-          syft-version: v1.57.2
+      - name: Install syft (a pinned release, checked against a committed checksum)
+        run: |
+          packaging/ci/install-syft.sh "$RUNNER_TEMP/syft"
+          echo "$RUNNER_TEMP/syft" >> "$GITHUB_PATH"
 
       # --- a version tag: the release ---------------------------------------
 
