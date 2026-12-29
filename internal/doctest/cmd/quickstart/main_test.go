@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -273,10 +274,28 @@ func TestCommandLine(t *testing.T) {
 	}
 }
 
-// TestABrokenQuickStartFails runs the scripts the way scripts/ci/quickstart.sh
-// does, on commands that need nothing: what the page says is what passes or
-// fails.
-func TestABrokenQuickStartFails(t *testing.T) {
+// shellOfTheJob returns the command that scripts/ci/quickstart.sh gives a
+// script to.
+func shellOfTheJob(t *testing.T) []string {
+	t.Helper()
+	text, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "scripts", "ci", "quickstart.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`as-member\.sh" (sh [^"]*)"\$script"`).FindSubmatch(text)
+	if m == nil {
+		t.Fatal(`scripts/ci/quickstart.sh does not run as-member.sh with sh and "$script"`)
+	}
+	return strings.Fields(string(m[1]))
+}
+
+// TestTheScriptOfABrokenBlockFails runs the scripts with the shell and the
+// flags of scripts/ci/quickstart.sh, on commands that need nothing: what the
+// page says is what passes or fails. What the job makes of a script that
+// fails is not tried here, because quickstart.sh only runs in the continuous
+// integration.
+func TestTheScriptOfABrokenBlockFails(t *testing.T) {
+	shell := shellOfTheJob(t)
 	const page = "```sh quickstart:oneshot\necho hello > out.txt\ngrep -q hello out.txt\nrm out.txt\n```\n"
 	for _, tc := range []struct {
 		name  string
@@ -297,7 +316,7 @@ func TestABrokenQuickStartFails(t *testing.T) {
 			if err := os.WriteFile(script, []byte(scripts["oneshot.sh"]), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.Command("sh", "-eu", script)
+			cmd := exec.Command(shell[0], append(shell[1:], script)...)
 			cmd.Dir = t.TempDir()
 			out, err := cmd.CombinedOutput()
 			if (err != nil) != tc.fails {
