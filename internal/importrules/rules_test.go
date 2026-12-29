@@ -145,8 +145,8 @@ func checkImportablePackagesStandAlone(t *testing.T, g map[string]pkg) {
 	for path := range g {
 		switch {
 		case path == "policy", path == "receipt", under(path, "internal"), under(path, "cmd"):
-		case path == "packaging":
-			// Tests only: the package has no code to import.
+		case path == "packaging", path == "test/e2e":
+			// Tests only: these packages have no code to import.
 		default:
 			t.Errorf("package %s can be imported from outside the module: only policy and receipt may", path)
 		}
