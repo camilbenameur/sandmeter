@@ -41,6 +41,10 @@ type Engine struct {
 	ReceiptDir string
 	Version    string
 
+	// xattrs reads the overlay marks of the layers. Nil means the kernel;
+	// tests replace it.
+	xattrs differ.XattrReader
+
 	mu       sync.Mutex
 	sessions map[string]*Session
 }
@@ -252,7 +256,7 @@ func (s *Session) receipt(ctx context.Context, argv []string, res sandbox.Result
 	}
 	if l, ok := s.sb.(sandbox.Layered); ok {
 		upper, lowers := l.Layers()
-		diff, err = differ.DiffUpper(ctx, upper, lowers, DiffLimit)
+		diff, err = differ.DiffUpperWith(ctx, upper, lowers, DiffLimit, s.e.xattrs)
 		if err != nil {
 			return receipt.Receipt{}, fmt.Errorf("diff: %w", err)
 		}

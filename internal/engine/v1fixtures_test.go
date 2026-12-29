@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -268,8 +269,8 @@ func (w tree) sparse(rel string, size int64, mode os.FileMode) {
 	w.check(os.Chmod(p, mode))
 }
 
-// opaque marks a directory the way overlayfs does for a mount made from a
-// user namespace. The trusted.* form needs root; the diff reads both.
+// opaque marks a directory as overlayfs does, but in the user namespace: the
+// trusted.* form needs root. userMarks reads it back.
 func (w tree) opaque(rel string) {
 	w.t.Helper()
 	if err := unix.Setxattr(filepath.Join(w.root, rel), "user.overlay.opaque", []byte("y"), 0); err != nil {
@@ -279,6 +280,15 @@ func (w tree) opaque(rel string) {
 		w.t.Skipf("user xattrs unsupported in %s: %v", w.root, err)
 	}
 }
+
+// userMarks reads the overlay marks where tree.opaque writes them.
+type userMarks struct{}
+
+func (userMarks) Get(fd int, name string, buf []byte) (int, error) {
+	return unix.Fgetxattr(fd, strings.Replace(name, "trusted.", "user.", 1), buf)
+}
+
+func (userMarks) List(fd int, buf []byte) (int, error) { return unix.Flistxattr(fd, buf) }
 
 // standIn takes the place of a backend. It starts nothing.
 type standIn struct {
@@ -477,6 +487,7 @@ func TestEngineEmitsTheRecordedV1Receipts(t *testing.T) {
 				// What a binary built without a version stamp reports, as
 				// every build before the first release does.
 				Version: "dev",
+				xattrs:  userMarks{},
 			}
 			ctx := context.Background()
 			s, err := e.Start(ctx, sc.backend, v1FixtureImage, sc.policy)

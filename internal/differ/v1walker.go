@@ -17,15 +17,8 @@ import (
 	"syscall"
 	"unicode/utf8"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/camilbenameur/sandmeter/receipt"
 )
-
-// Overlayfs stores the opaque marker as a trusted.* xattr for mounts made by
-// root, and as user.* for mounts made from an unprivileged user namespace
-// (the "userxattr" mount option).
-var opaqueXattrs = []string{"trusted.overlay.opaque", "user.overlay.opaque"}
 
 // Hashing budgets. They bound the I/O a hostile upper layer can cost the host
 // (for example a sparse multi-exabyte file). Variables so tests can lower them.
@@ -45,6 +38,7 @@ type differ struct {
 	ctx    context.Context
 	upper  *os.Root
 	lowers []*os.Root
+	xattrs XattrReader
 	limit  int
 	out    []receipt.Entry
 
@@ -67,9 +61,10 @@ type differ struct {
 //   - A directory is an entry only if it does not exist in any lower ("add"),
 //     or replaces a non-directory ("modify"). Directories that exist in a
 //     lower are walked but not listed.
-//   - A directory with trusted.overlay.opaque=y (or user.overlay.opaque=y, used
-//     by userns mounts) gets an extra "opaque" entry. An unreadable xattr
-//     counts as not opaque. Paths below an opaque directory are still compared
+//   - A directory with trusted.overlay.opaque=y gets an extra "opaque" entry.
+//     An unreadable xattr counts as not opaque. user.overlay.opaque means
+//     nothing: the layers are never mounted with userxattr, and any command
+//     can set it. Paths below an opaque directory are still compared
 //     with the lowers by name, so they can read "modify" although overlayfs
 //     hides the lower content; the opaque entry is the signal for that.
 //   - Existence in a lower is checked one path component at a time with
@@ -93,13 +88,23 @@ type differ struct {
 // the first entries in name order, so it is deterministic. A limit <= 0 means
 // no limit on their number.
 func DiffUpper(ctx context.Context, upper string, lowers []string, limit int) (receipt.Diff, error) {
+	return DiffUpperWith(ctx, upper, lowers, limit, nil)
+}
+
+// DiffUpperWith is DiffUpper with a reader of the opaque marks. Nil means the
+// kernel's own calls; tests replace it, because writing a trusted attribute
+// needs privilege.
+func DiffUpperWith(ctx context.Context, upper string, lowers []string, limit int, xattrs XattrReader) (receipt.Diff, error) {
+	if xattrs == nil {
+		xattrs = kernelXattrs{}
+	}
 	u, err := os.OpenRoot(upper)
 	if err != nil {
 		return receipt.Diff{}, fmt.Errorf("open upper %q: %w", upper, err)
 	}
 	defer u.Close()
 
-	d := &differ{ctx: ctx, upper: u, limit: limit}
+	d := &differ{ctx: ctx, upper: u, xattrs: xattrs, limit: limit}
 	for _, l := range lowers {
 		r, err := os.OpenRoot(l)
 		if err != nil {
@@ -314,22 +319,17 @@ func (d *differ) visitDir(p string, e receipt.Entry, lowerInfo fs.FileInfo) erro
 	return d.walk(p, names)
 }
 
-// isOpaque reads the opaque xattrs through an fd, so no path is resolved again.
+// isOpaque reads the opaque mark through an fd, so no path is resolved again.
 func (d *differ) isOpaque(p string) bool {
 	f, err := d.upper.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
-	buf := make([]byte, 2)
-	for _, name := range opaqueXattrs {
-		n, err := unix.Fgetxattr(int(f.Fd()), name, buf)
-		// ENODATA, EPERM, ENOTSUP, ERANGE and the like all mean "not opaque".
-		if err == nil && n == 1 && buf[0] == 'y' {
-			return true
-		}
-	}
-	return false
+	var value [1]byte
+	n, err := d.xattrs.Get(int(f.Fd()), opaqueMark, value[:])
+	// ENODATA, EPERM, ENOTSUP, ERANGE and the like all mean "not opaque".
+	return err == nil && n == 1 && value[0] == 'y'
 }
 
 // inLowers returns the Lstat result from the first lower holding p, or nil.

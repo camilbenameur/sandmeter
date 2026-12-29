@@ -105,6 +105,9 @@ sandmeter has not been audited by a third party.
 - A command could nest directories deeper than the limit on open files of the
   root process. Every restore and stop of its session then failed, and what it
   had written stayed under `/run`. The depth no longer matters.
+- A command could write a false `opaque` entry into the diff of its receipt by
+  setting `user.overlay.opaque` on a directory. Only the mark that the kernel
+  sets, `trusted.overlay.opaque`, is read.
 - Documented in the threat model, not fixed: a crash in a native sandbox can
   start a piped core handler of the host as root, and a reload of the host
   firewall during a command removes the egress rules.
