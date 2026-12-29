@@ -849,7 +849,7 @@ the bare image, such as the only command of a session.
 | Member | Type | Meaning |
 |---|---|---|
 | `sha256` | string | SHA-256 of the JSON encoding of `entries`, an empty list being `[]`. |
-| `truncated` | boolean | True when the list is incomplete or holds entries without a content hash: the entry limit, the bound of 32 MiB on the encoded entries, the bound of 1,000,000 names examined or a hashing budget was reached, a directory past the depth, path or open file bound was not entered, or the walk was cancelled. |
+| `truncated` | boolean | True when the list is incomplete or holds entries without a content hash: the entry limit, the bound of 32 MiB on the encoded entries, the bound of 1,000,000 names examined or a hashing budget was reached, a directory past the depth, path or open file bound was not entered, the walk was cancelled, or it took more than 30 seconds after a command that was itself cancelled. |
 | `entries` | list of objects | The changed paths. |
 
 A directory that the image or a snapshot already had is listed, as `modify`, when its mode or its owner changed.

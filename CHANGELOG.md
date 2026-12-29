@@ -59,6 +59,8 @@ sandmeter has not been audited by a third party.
 - The diff of a receipt lists a directory that the image or a snapshot already
   had, as `modify`, when its mode or its owner changed. A receipt made before
   this change by a command that changed one replays with a different diff.
+- The diff of a command that was cancelled stops after 30 seconds and says
+  `truncated`. Nothing could stop it before.
 - An image can stack only as many distinct layers as the mount options of its
   overlay can name: 33 with the default directories and 4 KiB pages. About 35
   used to fit. `pull` refuses such an image, and a `snapshot` that could not
