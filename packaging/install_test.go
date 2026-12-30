@@ -353,6 +353,63 @@ func TestFootprintListsTheStateDirectory(t *testing.T) {
 	}
 }
 
+// TestFootprintRemovesWhatARunLeaves: the commands of sandmeter leave things
+// behind that the install check never sees, since it runs none of them. Each
+// is listed, and the command given for the run directory removes it with what
+// the two backends leave in it: the directory of the address locks
+// (internal/vnet) and the directory of runsc with the file it bind-mounts as
+// an empty network namespace (internal/backend/gvisor).
+func TestFootprintRemovesWhatARunLeaves(t *testing.T) {
+	remove := map[string][]string{}
+	for _, line := range strings.Split(read(t, "packaging/footprint.txt"), "\n") {
+		if item, command, ok := strings.Cut(line, "Remove it with: "); ok && !strings.HasPrefix(line, "#") {
+			remove[strings.Fields(item)[0]] = strings.Fields(command)
+		}
+	}
+	constant := func(path, pattern string) string {
+		m := regexp.MustCompile(pattern).FindStringSubmatch(read(t, path))
+		if m == nil {
+			t.Fatalf("%s no longer holds %s", path, pattern)
+		}
+		return m[1]
+	}
+	runDir := constant("cmd/sandmeter/setup.go", `(?m)^const stateDir = "([^"]+)"$`)
+	for _, item := range []string{
+		runDir,
+		constant("cmd/sandmeter/escape.go", `WorkDir: "([^"]+)"`),
+		constant("internal/cgroup/legacy.go", `(?m)^const DefaultParent = "([^"]+)"$`),
+	} {
+		if remove[item] == nil {
+			t.Errorf("packaging/footprint.txt does not list %s, which a run leaves behind", item)
+		}
+	}
+
+	command := remove[runDir]
+	if len(command) < 2 || (command[0] != "rm" && command[0] != "rmdir") || command[len(command)-1] != runDir {
+		t.Fatalf("the command for %s is %q: want rm or rmdir of that directory", runDir, command)
+	}
+	// The directory as a run leaves it, under the test's own directory.
+	left := filepath.Join(t.TempDir(), "sandmeter")
+	for _, dir := range []string{"net", "runsc"} {
+		if err := os.MkdirAll(filepath.Join(left, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(left, "runsc", "null-netns"), "")
+	args := append(append([]string{}, command[1:len(command)-1]...), left)
+	for _, a := range args[:len(args)-1] {
+		if !strings.HasPrefix(a, "-") {
+			t.Fatalf("the command for %s names something else than its options and that directory: %q", runDir, command)
+		}
+	}
+	if r := run(t, ".", os.Environ(), command[0], args...); r.code != 0 {
+		t.Errorf("%q fails on what a run leaves: status %d, %s", strings.Join(command, " "), r.code, r.stderr)
+	}
+	if _, err := os.Stat(left); !os.IsNotExist(err) {
+		t.Errorf("%q leaves the directory: %v", strings.Join(command, " "), err)
+	}
+}
+
 // TestPackagedPathsAreTheOnesTheCodeUses: the package puts the probe under
 // /usr/lib/sandmeter, out of PATH, for the escape command to find. Any Go
 // source that names a path under that directory must name a file the

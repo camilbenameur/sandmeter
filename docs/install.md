@@ -62,9 +62,11 @@ sudo systemctl reset-failed 'sandmeter.*'
 
 ## What stays
 
-The removal leaves these on purpose. The list is
-[`packaging/footprint.txt`](../packaging/footprint.txt), and the run on every
-push fails when it finds anything else.
+The removal leaves these on purpose, and the commands of sandmeter leave some
+of them too. The list is
+[`packaging/footprint.txt`](../packaging/footprint.txt). The run on every push
+installs and removes the package, and fails when it finds anything else; it
+runs no sandbox, and it does not look below `/sys`.
 
 - The group `sandmeter`. Files or members may still refer to it.
 
@@ -72,11 +74,27 @@ push fails when it finds anything else.
   sudo groupdel sandmeter
   ```
 
-- `/run/sandmeter`, where the socket and the running sandboxes were: an empty
+- `/run/sandmeter`, where the socket and the running sandboxes were, gone at
+  the next boot. It is empty if only the service used it; `sudo sandmeter run`
+  leaves directories of the network and gVisor backends in it. Let every
+  `sandmeter` command end first.
+
+  ```sh
+  sudo rm -r --one-file-system /run/sandmeter
+  ```
+
+- `/run/sandmeter-escape`, once `sudo sandmeter escape` has run: an empty
   directory, gone at the next boot.
 
   ```sh
-  sudo rmdir /run/sandmeter
+  sudo rmdir /run/sandmeter-escape
+  ```
+
+- `/sys/fs/cgroup/sandmeter`, once `sudo sandmeter` has started a sandbox:
+  the cgroup above those of the sandboxes, gone at the next boot.
+
+  ```sh
+  sudo rmdir /sys/fs/cgroup/sandmeter
   ```
 
 - `/var/lib/sandmeter`, once the service or `sudo sandmeter run` has run. It
