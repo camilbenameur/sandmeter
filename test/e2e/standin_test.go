@@ -211,6 +211,14 @@ var policyFaults = map[string]func(*receipt.PolicyV1){
 	"the default policy filters no syscall":  func(p *receipt.PolicyV1) { p.Syscalls.Filter = "off" },
 }
 
+// standInRace is the GORACE of the stand-in. Under the race detector a
+// program waits a second before it ends, which the many commands of the
+// checks add up to minutes. What GORACE already says follows, and has the
+// last word.
+func standInRace() string {
+	return strings.TrimSpace("atexit_sleep_ms=0 " + os.Getenv("GORACE"))
+}
+
 // standInChecker returns a checker of the stand-in with a fault.
 func standInChecker(t *testing.T, fault string) *checker {
 	t.Helper()
@@ -224,7 +232,7 @@ func standInChecker(t *testing.T, fault string) *checker {
 		home:    filepath.Join(work, "home"),
 		work:    work,
 		hostIP:  "127.0.0.1",
-		env:     []string{envFault + "=" + fault},
+		env:     []string{envFault + "=" + fault, "GORACE=" + standInRace()},
 		backend: "native",
 		log:     func(string) {},
 		made:    map[string]bool{},
@@ -317,6 +325,22 @@ func TestChecksFailWhenTheyCannotRun(t *testing.T) {
 	c.checkNetwork()
 	if len(c.found) != 1 || c.found[0].id != brokenID {
 		t.Errorf("without a listener the network check reports %q, want that it could not be made", c.found)
+	}
+}
+
+// TestStandInDoesNotWaitAtExit: the stand-in is told not to, and keeps what
+// GORACE already asks for.
+func TestStandInDoesNotWaitAtExit(t *testing.T) {
+	t.Setenv("GORACE", "halt_on_error=1")
+	c := standInChecker(t, noFault)
+	got := ""
+	for _, v := range c.environ(c.home) {
+		if value, ok := strings.CutPrefix(v, "GORACE="); ok {
+			got = value // the last one counts
+		}
+	}
+	if want := "atexit_sleep_ms=0 halt_on_error=1"; got != want {
+		t.Errorf("the stand-in runs with GORACE=%q, want %q", got, want)
 	}
 }
 
