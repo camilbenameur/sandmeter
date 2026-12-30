@@ -221,3 +221,12 @@ snapshot renames, cleanup) is a host compromise. Run it on a throwaway VM.
   the native backend, where guest processes are host tasks, the same limit
   refuses the guest's fork. Case 13 of the escape suite reads `contained` on
   both, from the host counters.
+- Under the native backend, a command can outlive a sandmeter that dies without
+  cleaning up: SIGKILL, SIGQUIT, the out-of-memory killer, a crash. All that
+  ties the two is the parent-death signal of the command, which the command can
+  clear with `prctl` and which the kernel clears when a program changes its
+  user or group id. The command then runs without its time limit, keeps the
+  network access that its policy allows, and no receipt says so. Its cpu,
+  memory and task limits still hold. To end it, write 1, as root, to
+  `cgroup.kill` in its group under `/sys/fs/cgroup/sandmeter`. For the
+  sandboxes under `/run/sandmeter`, `sudo sandmeterd gc` does that.

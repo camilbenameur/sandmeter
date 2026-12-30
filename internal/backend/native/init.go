@@ -28,8 +28,16 @@ const InitArg = "__sandmeter_init"
 
 const (
 	configFD = 3 // parent -> init: JSON config; reading it is also the "go" signal
-	errorFD  = 4 // init -> parent: setup error text; closed by execve on success
+	errorFD  = 4 // init -> parent: startMark, then closed by execve; or the setup error text
 )
+
+// startMark is what the init writes on errorFD as its last act before the
+// execve. The pipe closes without it when the init died first, for example
+// at a limit of the policy: no command ran then, and nothing is signed. The
+// text of an error begins with "init:", never with the mark. An init killed
+// between the mark and the end of the execve still passes for a command that
+// started.
+const startMark = "\x00"
 
 // initConfig is everything the init needs. It crosses a pipe as JSON.
 type initConfig struct {
@@ -62,8 +70,9 @@ func Init() {
 
 func initMain() error {
 	// The command gets standard input, output and error, and nothing else: not
-	// errorFD, and not a directory or a file that whoever started sandmeter
-	// left open without close-on-exec, which would be a way to the host.
+	// errorFD. This only marks the descriptors. One that whoever started
+	// sandmeter left open would still be there for the paths resolved below:
+	// startInit is what keeps those out.
 	if err := closeOnExecFrom(configFD); err != nil {
 		return fmt.Errorf("init: close inherited descriptors: %w", err)
 	}
@@ -87,8 +96,8 @@ func initMain() error {
 		return err
 	}
 	if cfg.Workdir != "" {
-		if err := unix.Chdir(cfg.Workdir); err != nil {
-			return fmt.Errorf("init: chdir %s: %w", cfg.Workdir, err)
+		if err := enterWorkdir(cfg.Workdir); err != nil {
+			return err
 		}
 	}
 	for _, rl := range []struct {
@@ -117,6 +126,9 @@ func initMain() error {
 		}
 	} else if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return fmt.Errorf("init: no_new_privs: %w", err)
+	}
+	if _, err := unix.Write(errorFD, []byte(startMark)); err != nil {
+		return fmt.Errorf("init: report the start: %w", err)
 	}
 	return fmt.Errorf("init: exec %s: %w", path, unix.Exec(path, cfg.Argv, cfg.Env))
 }
@@ -147,6 +159,21 @@ func closeOnExecListed(first int) error {
 		if fd, err := strconv.Atoi(entry.Name()); err == nil && fd >= first {
 			unix.CloseOnExec(fd)
 		}
+	}
+	return nil
+}
+
+// enterWorkdir changes to the working directory of the command, after
+// pivot_root. An earlier command of the session may have put a link in its
+// place, and a link of /proc can lead out of the sandbox. The kernel has no
+// path to give for a directory that the root does not hold.
+func enterWorkdir(dir string) error {
+	if err := unix.Chdir(dir); err != nil {
+		return fmt.Errorf("init: chdir %s: %w", dir, err)
+	}
+	// Not os.Getwd, which believes $PWD.
+	if _, err := unix.Getwd(); err != nil {
+		return fmt.Errorf("init: chdir %s: not a directory of the sandbox: %w", dir, err)
 	}
 	return nil
 }

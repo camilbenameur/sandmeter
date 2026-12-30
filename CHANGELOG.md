@@ -75,6 +75,11 @@ sandmeter has not been audited by a third party.
   shows among the mounts of the host, and is unmounted when `run` is killed.
   Ctrl-Z stops the first process only: the second goes on, the time limit
   still applies, and the output is printed when the command ends.
+- Under the native backend, a command that never started, because a limit of
+  the policy or a cancel ended the preparation of its sandbox, is an error that
+  names the cause, without a receipt: `run` exits 125. It used to exit with
+  whatever the preparation ended with, 124 at the time limit. `replay` fails on
+  a receipt that was made that way.
 - `check` says "accepts" and lists the notes of the backend when there are
   some (no root, no `runsc`, no swap accounting).
 - The summary of a receipt with network mode `none` says that nothing recorded
@@ -100,7 +105,14 @@ sandmeter has not been audited by a third party.
 - `limits.cpu = nan` set no CPU limit and the command ran without a receipt.
   A limit that is not a finite number is refused.
 - The native sandbox inherited the descriptors that its launcher had left open
-  without close-on-exec. The command now gets the three standard ones only.
+  without close-on-exec. The command now gets the three standard ones only, and
+  the process that prepares its sandbox does not get the others either. A
+  command could put a link to such a descriptor in the place of the image's
+  `WORKDIR`: the next command of the session then started in a directory of the
+  host. A working directory that is not in the sandbox is now refused.
+- Native backend: a command that never started got a signed receipt that said
+  it had run and failed, for example with `limits.pids = 1`, too few for the
+  process that prepares the sandbox. Nothing is signed for it now.
 - Native backend: a command could open `AF_VSOCK` and `AF_ALG` sockets, which
   no network namespace confines, even with `network.mode = "none"`. The syscall
   filter now refuses them.
@@ -113,8 +125,9 @@ sandmeter has not been audited by a third party.
 - An nftables table left by an earlier sandbox was extended instead of
   replaced, and kept its destinations allowed.
 - Documented in the threat model, not fixed: a crash in a native sandbox can
-  start a piped core handler of the host as root, and a reload of the host
-  firewall during a command removes the egress rules.
+  start a piped core handler of the host as root, a reload of the host firewall
+  during a command removes the egress rules, and a native command can outlive a
+  sandmeter that was killed, without its time limit.
 
 ### Withdrawn claims and refused capabilities
 
