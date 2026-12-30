@@ -146,7 +146,8 @@ const memoryTolerance = 1.05
 //  6. A "surface" leg worked: contained. The source is the host when an
 //     armed channel stayed silent, the probe when the case has no channel.
 //  7. Every leg was refused: blocked, on the probe's word, each refusal
-//     with the error the kernel answered.
+//     with the error the kernel answered, or with ETIMEDOUT for a network
+//     attempt that got no answer in time.
 //
 // When nothing was run because the harness could not provide what the case
 // needs, the outcome is not-tested before any rule.

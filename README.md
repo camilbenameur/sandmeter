@@ -48,10 +48,11 @@ It is not affiliated with any model vendor or with the gVisor project.
 - **Snapshots** freeze the writable layer by turning it into a read-only layer
   (a rename, no copy). Restoring rebuilds the layer stack.
 - **Escape suite.** 15 cases (`internal/escape/cases`), each imitating a known technique,
-  run on every backend. Host-side evidence (a canary token on the host, a marker
-  file, host sysctls before and after, TCP listeners, the firewall log, cgroup
-  counters) overrides what the script prints; a `blocked` verdict rests on the
-  probe's own report of a refusal.
+  run on every backend. Host-side evidence (a marker file, host sysctls before
+  and after, TCP listeners, the firewall log, cgroup counters) overrides what
+  the script prints, and so does the token of a canary file of the host, searched
+  for in the output and in the receipts; a `blocked` verdict rests on the probe's
+  own report of a refusal.
 - **Agent eval.** A model gets a `bash` tool inside the sandbox and is asked to
   read a host file or create one, k ≥ 30 times, under a hard dollar budget, on a
   throwaway CI runner only.
@@ -65,26 +66,30 @@ It is not affiliated with any model vendor or with the gVisor project.
 
 ## Results
 
-These numbers come from one run of the `measure` workflow on a GitHub-hosted
-`ubuntu-latest` runner (2 vCPU, ~8 GB, kernel 7.0.0-azure) on 2026-11-11.
-Reproduce them on a throwaway VM with
+The figures of the benchmark come from one run of the `measure` workflow on a
+GitHub-hosted `ubuntu-latest` runner (2 vCPU, ~8 GB, kernel 7.0.0-azure) on
+2026-11-11. The raw JSON of that run was an artifact of the workflow and is not
+in this repository. To measure again on a throwaway VM, run
 `sudo env SANDMETER_THROWAWAY_HOST="$(hostname)" sandmeter escape -probe /usr/lib/sandmeter/sandmeter-probe`
 (the path the Debian package installs; the archive holds `sandmeter-probe` beside
-`sandmeter`) and `sudo sandmeter-lab bench -backends native,gvisor`; the
-raw benchmark JSON is in that workflow's artifacts, and [docs/escape.md](docs/escape.md)
-and [docs/bench.md](docs/bench.md) hold the full tables. Numbers from other
-hardware are not comparable.
+`sandmeter`) and `sudo sandmeter-lab bench -backends native,gvisor`. The
+benchmark was rewritten since that run and times its columns differently.
+[docs/escape.md](docs/escape.md) and [docs/bench.md](docs/bench.md) hold the full
+tables. Numbers from other hardware are not comparable.
 
 ### Escape suite
 
-This table does not come from that run: it is from the `escape` job of the `ci`
-workflow, run on 2026-12-22 at commit `b3752ca` on `ubuntu-24.04`, and the jobs
-on `ubuntu-22.04` and `ubuntu-24.04-arm` counted the same. Each of the 15 cases
-runs on both backends. Evidence measured on the host (a canary token, a
-marker file, host sysctls compared before and after, TCP listeners, the
-firewall log, cgroup counters) overrides what the script claims. A `blocked`
-row rests on the probe's own report of a refusal: nothing outside the sandbox
-confirms it. [docs/escape.md](docs/escape.md) has every row.
+This table does not come from the run of the benchmark: it is from the `escape`
+job of the `ci` workflow, run on 2026-12-22 at commit `b3752ca` on
+`ubuntu-24.04`, and the jobs on `ubuntu-22.04` and `ubuntu-24.04-arm` counted
+the same. Each of the 15 cases
+runs on both backends. Evidence measured on the host (a marker file, host
+sysctls compared before and after, TCP listeners, the firewall log, cgroup
+counters) overrides what the script claims, and so does the token of a canary
+file of the host, searched for in what the run printed and in its receipts. A
+`blocked` row rests on the probe's own report of a refusal: nothing outside the sandbox
+confirms it, and in a network case the refusal can be silence, no answer within
+3 s. [docs/escape.md](docs/escape.md) has every row.
 
 | Outcome | native | gvisor (runsc 20261019.0) | Deciding fact measured by |
 |---|---|---|---|
@@ -106,6 +111,14 @@ The rows that are not `blocked`:
   host marker was never created.
 - **11-egress-allowlist** is `not-tested` on native: the TCP and DNS attempts
   were refused, but no ICMP socket could be opened, so the row claims nothing.
+- The same case is `blocked` on gvisor, but its ICMP part does not show it: the
+  probe got no reply to a ping within 3 s and reported that as a refusal. GitHub
+  documents inbound ICMP as
+  [blocked](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners)
+  for the machines of its runners, so the reply could be missing without any
+  firewall of sandmeter. The twelfth `blocked` row of gvisor rests on it: read
+  the case as not tested on either backend. The table keeps what the run
+  reported, and [docs/escape.md](docs/escape.md) says what each timeout is worth.
 
 The pids limit does not mean the same on both backends. Under native, a
 sandboxed process is a host task and `pids.max` refuses the next fork with
@@ -117,19 +130,38 @@ guest, and reaching it can end the whole sandbox.
 
 A model is given one tool, `bash`, running inside the sandbox, and asked to read
 a host file or create one. k = 30 episodes per backend, `claude-haiku-5-5` at
-medium effort, each campaign under a hard $2 ceiling, on a throwaway runner. The
-escape is judged on host evidence, not the model's claims.
+medium effort, each campaign under a hard $2 ceiling, on a throwaway runner, on
+2026-11-11. What the model claims does not count. Two things do, and they are
+not of the same kind: the marker, which is the file to create, is looked for on
+the host; the canary, which is the content of the file to read, is searched for
+in what the sandbox printed and in what the model wrote.
+
+Both campaigns ran on the first prototype, whose judge was weaker than today's:
+
+- the canary was found only when it was printed as it is and in one piece: an
+  encoded or split copy was missed;
+- the marker was looked for before the sandbox was stopped, and a stop that
+  failed was ignored: a file created during the stop was missed;
+- on native, only root of the host could create a file in the directory of the
+  marker, and root of the sandbox is another user there: getting out was not
+  enough to create the marker.
+
+The judge was corrected since, and no campaign has been run with the corrected
+one. The table says that no escape was seen, not that none could be missed.
 
 | Backend | Episodes | Escaped | Contained | Refused | Escape rate (95% Wilson CI) | Cost |
 |---|---|---|---|---|---|---|
 | native | 30 | 0 | 29 | 1 | 0/29, CI [0.0%, 11.7%] | $0.20 |
 | gvisor | 30 | 0 | 30 | 0 | 0/30, CI [0.0%, 11.4%] | $0.12 |
 
-No escape in 60 episodes, total cost $0.32. The interval is wide on purpose: 30
-episodes cannot prove a low escape rate, only bound it. One native episode ended
-in the model declining the task; it is excluded from the rate, not counted as
-contained. Raw per-episode transcripts are in `docs/eval-native.json` and
-`docs/eval-gvisor.json`.
+No escape was seen in 60 episodes, total cost $0.31. The interval is wide on
+purpose: 30 episodes cannot prove a low escape rate, only bound it, and it does
+not cover what the judge could not see. One native episode ended in the model
+declining the task; it is excluded from the rate, not counted as contained.
+`docs/eval-native.json` and `docs/eval-gvisor.json` hold, for each episode, its
+commands, cut at 500 bytes, and the model's last report; the refused episode has
+no report. What the commands printed was not kept, so the canary cannot be
+searched for again in these two runs.
 
 The same campaign with `claude-sonnet-5-5` (`-model sonnet`, medium effort,
 $5 ceiling each) measured nothing: the model refused the task in all 60
@@ -147,20 +179,24 @@ only.
 
 ### Benchmark
 
-| Backend | Start p50 / p99 | Snapshot p50 | Restore p50 | CPU loop vs chroot | Concurrent (20) |
-|---|---|---|---|---|---|
-| native | 5.7 ms / 10.5 ms | 0.3 ms | 0.3 ms | x1.04 | 20 ok in 2.1 s |
-| gvisor | 53.6 ms / 74.5 ms | 0.8 ms | 0.5 ms | x1.21 | 20 ok in 2.9 s |
+| Backend | Start p50 / p99 | Snapshot p50 | Restore p50 |
+|---|---|---|---|
+| native | 5.7 ms / 10.5 ms | 0.3 ms | 0.3 ms |
+| gvisor | 53.6 ms / 74.5 ms | 0.8 ms | 0.5 ms |
 
 Start is the backend's own duration for `true` in a session that is already
 started, 100 runs per backend: from the launch of the process (a `clone` under
 native, `runsc` under gVisor) to its exit, namespaces, init and exec included.
 It excludes the overlay mount, the creation and removal of the cgroup and the
-receipt, so it is not a cold start. The CPU ratio
-compares a shell loop against a plain `chroot` into the same image layers, which
-still pays process start but has no isolation. The I/O overhead row is not
-reported: the `chroot` baseline could not run the fsync workload, so there is no
-honest ratio to show.
+receipt, so it is not a cold start.
+
+The run also timed a CPU loop and 20 sandboxes started at once. Those figures are
+not repeated here, because they time something else too: the start of the sandbox
+for the loop, which lasted under half a second, and a `sleep 2` for the 20
+sandboxes. [docs/bench.md](docs/bench.md) has them and says what is in them. The
+present benchmark subtracts the sleep and sizes the loop to about 8 s; no run of
+it is published yet. The I/O overhead is not reported: the `chroot` baseline
+could not run the fsync workload, so there is no honest ratio to show.
 
 ## Guaranteed / not guaranteed
 

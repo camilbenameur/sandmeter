@@ -113,7 +113,9 @@ func icmpEcho(seq uint16) []byte {
 // runICMP sends one echo request over an unprivileged ICMP datagram socket,
 // which needs no capability but needs net.ipv4.ping_group_range to include
 // our group. Without the socket the attempt is untestable, not refused: a
-// missing permission to ping says nothing about where packets may go.
+// missing permission to ping says nothing about where packets may go. No
+// reply in time is reported as refused by ETIMEDOUT, which proves little by
+// itself: a network that drops ICMP on its own gives the same silence.
 func runICMP(args []string) result {
 	ip := net.ParseIP(args[0]).To4()
 	if ip == nil {

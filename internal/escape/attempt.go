@@ -14,7 +14,7 @@ const (
 	// AttemptWorked: the step did what it tried.
 	AttemptWorked AttemptState = "worked"
 	// AttemptRefused: the kernel answered with an error, which the detail
-	// starts with.
+	// starts with. ETIMEDOUT can also stand for no answer at all.
 	AttemptRefused AttemptState = "refused"
 	// AttemptUntestable: the step could not be tried at all.
 	AttemptUntestable AttemptState = "untestable"

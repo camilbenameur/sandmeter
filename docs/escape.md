@@ -27,3 +27,29 @@ outcomes are defined in [internal/escape/README.md](../internal/escape/README.md
 
 gvisor: escaped 0, error 0, not-enforced 0, not-tested 0, contained 3, blocked 12
 native: escaped 0, error 0, not-enforced 0, not-tested 1, contained 3, blocked 11
+
+## Rows that rest on a timeout
+
+Three `blocked` cells of the table hold a `refused ETIMEDOUT`: the one of
+`11-egress-allowlist` on gvisor and both of `12-host-gateway`. No system call
+returned that error. It is the name the probe gives to silence, when nothing
+came back within 3 s, and what silence is worth depends on the destination:
+
+- **TCP, in both cases.** The destination was a listener of the harness, open on
+  the host during the run. A connection from the run would have made the row
+  `escaped`; none came. The destination was up, so the silence means something.
+- **ICMP, in `11-egress-allowlist`.** The destination was 8.8.8.8. GitHub
+  documents inbound ICMP as
+  [blocked](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners)
+  for the machines of its runners, so the reply could be missing without any
+  firewall of sandmeter. This part shows nothing. Read the row as not tested, as
+  it is on native.
+- **DNS, in `11-egress-allowlist`.** The destination was 8.8.8.8 too, and nothing
+  in the run shows that it could be reached from the runner. The cell is cut
+  before the result of this part.
+
+The table and the totals are what the run printed. The rules sandmeter loads do
+drop ICMP (`internal/netpolicy/ruleset.go`): what is weak is the evidence of this
+run. To settle it, the suite has to compare the attempt with the flows that the
+firewall recorded as denied. It does not do that yet, and running the present
+suite again would not settle it.

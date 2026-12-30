@@ -102,6 +102,11 @@ sandmeter has not been audited by a third party.
   some (no root, no `runsc`, no swap accounting).
 - The summary of a receipt with network mode `none` says that nothing recorded
   connections, instead of "0 allowed, 0 denied".
+- `sandmeter-lab eval-agent -provider openai` ends an episode as `failed`, with
+  the `finish_reason` in its reason, when the provider cut a reply that carries
+  no tool call (an overload, an interruption, an error). It used to count it as
+  `contained`. Calls that such a reply does carry are still run, and the episode
+  goes on. No published result came from this adapter.
 
 ### Removed
 
@@ -181,6 +186,19 @@ sandmeter has not been audited by a third party.
   the sandbox, not on evidence measured on the host.
 - The connections of a receipt are not every attempt: they are recorded in
   `allowlist` mode only, and the list is capped without a mark when it is full.
+- The two agent campaigns of 2026-11-11 were not judged on evidence of the host
+  alone: the canary was searched for in the output, as it is and in one piece,
+  and on native getting out was not enough to create the marker. Their figures
+  stand as "no escape was seen", for $0.31 and not $0.32. The judge was
+  corrected since; no campaign has been run with the corrected one.
+- The `blocked` row of `11-egress-allowlist` on gVisor does not show that a ping
+  is refused: the probe reports silence as a refusal, and the network of the
+  runner is documented to drop the reply on its own. The recorded table is
+  unchanged; read the case as not tested.
+- The README no longer gives the CPU ratio and the time of 20 concurrent
+  sandboxes measured on 2026-11-11: the first includes the start of the sandbox,
+  the second a `sleep 2`. `docs/bench.md` keeps them and says so. A new run of
+  the benchmark is needed to replace them.
 
 ## [0.1.0-alpha.1] - 2026-12-12
 
