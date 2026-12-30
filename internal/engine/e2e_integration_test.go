@@ -22,6 +22,7 @@ import (
 	"github.com/camilbenameur/sandmeter/internal/layout"
 	"github.com/camilbenameur/sandmeter/internal/prototype/policy"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
+	"github.com/camilbenameur/sandmeter/internal/testhost"
 	"github.com/camilbenameur/sandmeter/receipt"
 )
 
@@ -38,14 +39,12 @@ func envOr(k, def string) string {
 func TestMain(m *testing.M) {
 	// The native backend re-executes this test binary as the sandbox init.
 	hidden.DispatchLegacy(os.Args)
-	os.Exit(m.Run())
+	os.Exit(testhost.Main(m))
 }
 
 func newTestEngine(t *testing.T) (*Engine, ed25519.PublicKey) {
 	t.Helper()
-	if os.Geteuid() != 0 {
-		t.Skip("needs root")
-	}
+	testhost.Require(t, testhost.Root, testhost.Cgroup2, testhost.Overlay)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -59,11 +58,27 @@ func newTestEngine(t *testing.T) (*Engine, ed25519.PublicKey) {
 			t.Fatal(err)
 		}
 	}
+	nativeState, gvisorState := filepath.Join(state, "native"), filepath.Join(state, "gvisor")
+	nativeNet, gvisorNet := filepath.Join(nativeState, "net"), filepath.Join(gvisorState, "net")
+	runscRoot := filepath.Join(gvisorState, "runsc")
+	// The backends make these directories on first use and keep them. They
+	// are made before the host is read, so that what the comparison finds in
+	// them is a session, a network lock or a gVisor sandbox that was left.
+	for _, dir := range []string{nativeNet, gvisorNet, runscRoot} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// After the first t.TempDir, whose removal then follows the comparison.
+	testhost.AssertClean(t, testhost.Scope{
+		StateRoots: []string{nativeState, nativeNet, gvisorState, gvisorNet},
+		RunscRoots: []string{runscRoot},
+	})
 	bs := map[string]sandbox.Backend{
-		"native": native.New(native.Options{StateDir: filepath.Join(state, "native")}),
+		"native": native.New(native.Options{StateDir: nativeState}),
 	}
 	if _, err := exec.LookPath("runsc"); err == nil {
-		bs["gvisor"] = gvisor.New(gvisor.Options{StateDir: filepath.Join(state, "gvisor")})
+		bs["gvisor"] = gvisor.New(gvisor.Options{StateDir: gvisorState})
 	}
 	return &Engine{
 		Store:      &image.Store{Root: filepath.Join(home, "images"), IDShift: layout.DefaultIDBase},

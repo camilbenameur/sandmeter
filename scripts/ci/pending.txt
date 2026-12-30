@@ -15,7 +15,5 @@ quickstart       # until the quick start of the documents can be extracted (inte
 e2e              # until test/e2e/ci.sh exists
 package-service  # until the package holds the service and its socket unit is enabled by the install
 
-leak:internal/differ     # until its root tests call testhost.AssertClean, or its TestMain calls testhost.Main
-leak:internal/engine     # same as internal/differ
 leak:internal/netpolicy  # until the package is deleted with the routed network mode
 
