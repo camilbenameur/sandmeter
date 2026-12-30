@@ -60,6 +60,11 @@ sandmeter has not been audited by a third party.
   It says `truncated`, and marks such a directory `too_large`. A receipt made
   before this change from such a tree replays with a different diff. A receipt
   over 64 MiB, the most that `verify` reads, is not signed.
+- The diff of a receipt lists a directory that the image or a snapshot already
+  had, as `modify`, when its mode or its owner changed. A receipt made before
+  this change by a command that changed one replays with a different diff.
+- The diff of a command that was cancelled stops after 30 seconds and says
+  `truncated`. Nothing could stop it before.
 - An image can stack only as many distinct layers as the mount options of its
   overlay can name: 33 with the default directories and 4 KiB pages. About 35
   used to fit. `pull` refuses such an image, and a `snapshot` that could not
@@ -112,6 +117,12 @@ sandmeter has not been audited by a third party.
 - Code in a sandbox could make the diff of its receipt very large or very
   deep, which exhausted the memory of the root process or held it long after
   the command, or gave a receipt that `verify` refused. The diff is bounded.
+- After a snapshot, a few megabytes of deeply nested directories could keep the
+  root process busy with the diff of a command for a very long time. A name now
+  costs the same at any depth. A diff examines at most 1,000,000 names and
+  holds at most 16,384 directories open, fewer where the limit on open files is
+  low, which the diffs computed at the same time then share, and says
+  `truncated` past that.
 - A policy file with a long table name could take gigabytes of memory to
   parse. A table name, or a key that holds a table or an array, is limited to
   64 bytes, any other key to 288, and the file to 256 KiB.
@@ -137,6 +148,14 @@ sandmeter has not been audited by a third party.
   first user account.
 - An nftables table left by an earlier sandbox was extended instead of
   replaced, and kept its destinations allowed.
+- A command could nest directories deeper than the limit on open files of the
+  root process. Every restore and stop of its session then failed, and what it
+  had written stayed under `/run`. The depth no longer matters.
+- A command could write a false `opaque` entry into the diff of its receipt by
+  setting `user.overlay.opaque` on a directory. Only the mark that the kernel
+  sets, `trusted.overlay.opaque`, is read.
+- A command could change the mode or the owner of a directory of the image,
+  `/workspace` and `/tmp` included, and its signed diff did not list it.
 - Documented in the threat model, not fixed: a crash in a native sandbox can
   start a piped core handler of the host as root, a reload of the host firewall
   during a command removes the egress rules, and a native command can outlive a

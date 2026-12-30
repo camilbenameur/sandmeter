@@ -3,7 +3,10 @@
 package layers
 
 import (
+	"errors"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -177,5 +180,127 @@ func TestAFailedMountIsRolledBack(t *testing.T) {
 	checkUntouched(t, s, s.Restore("s1"))
 	if s.parent != "" {
 		t.Errorf("restore: parent %q", s.parent)
+	}
+}
+
+// RemoveTree moves what lies too deep to the top of the tree it removes. Close
+// keeps that top inside rw and snap, which no other user may enter, also when
+// the removal stops half-way.
+func TestAHalfDoneCloseMovesNothingOfTheSandboxIntoTheSessionDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("needs a removal that is refused, which root's are not")
+	}
+	s := unmountedStack(t, 1)
+	// The upper layer and a snapshot, each deeper than RemoveTree holds open,
+	// with at the end a directory that it cannot empty.
+	for _, root := range []string{s.upper(), s.path("snap", "s1")} {
+		locked := filepath.Join(root, strings.Repeat("d/", 40), "locked")
+		if err := os.MkdirAll(locked, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(locked, "tool"), []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(locked, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unlock := func() {
+		_ = filepath.WalkDir(s.dir, func(p string, d fs.DirEntry, _ error) error {
+			if d != nil && d.IsDir() {
+				_ = os.Chmod(p, 0o755)
+			}
+			return nil
+		})
+	}
+	t.Cleanup(unlock)
+
+	if err := s.Close(); err == nil {
+		t.Fatal("want an error")
+	}
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !slices.Contains([]string{"base", "rw", "snap", "merged"}, e.Name()) {
+			t.Errorf("%s was moved into the session directory", e.Name())
+		}
+	}
+
+	unlock()
+	if err := s.Close(); err != nil {
+		t.Errorf("the next call: %v", err)
+	}
+	if _, err := os.Lstat(s.dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the session directory is still there: %v", err)
+	}
+}
+
+// A Stack that was never created owns no rw or snap of the current directory.
+func TestCloseOfAZeroStackRemovesNothing(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, d := range []string{"rw", "snap"} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := (&Stack{}).Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"rw", "snap"} {
+		if _, err := os.Stat(d); err != nil {
+			t.Errorf("Close removed it: %v", err)
+		}
+	}
+}
+
+// deepTreeEnv makes the test below the helper process that it starts: its
+// value is the directory to work in.
+const deepTreeEnv = "SANDMETER_LAYERS_TEST_DEEP_TREE"
+
+// A command chooses how deep its directories go. A removal that holds one
+// descriptor for every level never gets through a tree deeper than the limit
+// on open files, and the session could then neither be restored nor stopped.
+// The limit is lowered in a process of its own.
+func TestStackRemovesATreeDeeperThanTheLimitOnOpenFiles(t *testing.T) {
+	if dir := os.Getenv(deepTreeEnv); dir != "" {
+		removeDeepTrees(t, filepath.Join(dir, "stack"))
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), deepTreeEnv+"="+t.TempDir())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("%v\n%s", err, out)
+	}
+}
+
+func removeDeepTrees(t *testing.T, dir string) {
+	sysMount = func(_, _, _ string, _ uintptr, _ string) error { return nil }
+	s, err := New(dir, []string{"/"}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: 64, Max: 64}); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		name string
+		do   func() error
+		gone string
+	}{
+		{"Restore", func() error { return s.Restore("image") }, s.path("rw", "discarded")},
+		{"Close", s.Close, dir},
+	} {
+		if err := os.MkdirAll(filepath.Join(s.upper(), strings.Repeat("d/", 500)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		s.mounted = false // nothing was: the mount above is a stand-in
+		if err := step.do(); err != nil {
+			t.Errorf("%s: %v", step.name, err)
+		}
+		if _, err := os.Lstat(step.gone); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s left %s behind: %v", step.name, step.gone, err)
+		}
 	}
 }

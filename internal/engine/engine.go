@@ -33,6 +33,10 @@ import (
 // DiffLimit caps the number of entries in a receipt diff.
 const DiffLimit = 100000
 
+// cancelledDiffTime is how long the diff of a cancelled command may take. A
+// variable so tests can lower it.
+var cancelledDiffTime = 30 * time.Second
+
 // Engine runs sandboxes and signs receipts. Fields must be set before use.
 type Engine struct {
 	Store      *image.Store
@@ -40,6 +44,10 @@ type Engine struct {
 	Key        ed25519.PrivateKey
 	ReceiptDir string
 	Version    string
+
+	// xattrs reads the overlay marks of the layers. Nil means the kernel;
+	// tests replace it.
+	xattrs differ.XattrReader
 
 	mu       sync.Mutex
 	sessions map[string]*Session
@@ -245,14 +253,17 @@ func (s *Session) receipt(ctx context.Context, argv []string, res sandbox.Result
 		return receipt.Receipt{}, err
 	}
 	var diff receipt.Diff
-	// A command that was cancelled still has its changes listed, within the
-	// walker's budgets: a cancel cuts the diff only when it comes later.
+	// A command that was cancelled still has its changes listed: a cancel cuts
+	// the diff only when it comes later. Nothing can cancel that diff any
+	// more, so it has a time limit of its own.
 	if ctx.Err() != nil {
-		ctx = context.WithoutCancel(ctx)
+		var stop context.CancelFunc
+		ctx, stop = context.WithTimeout(context.WithoutCancel(ctx), cancelledDiffTime)
+		defer stop()
 	}
 	if l, ok := s.sb.(sandbox.Layered); ok {
 		upper, lowers := l.Layers()
-		diff, err = differ.DiffUpper(ctx, upper, lowers, DiffLimit)
+		diff, err = differ.DiffUpperWith(ctx, upper, lowers, DiffLimit, s.e.xattrs)
 		if err != nil {
 			return receipt.Receipt{}, fmt.Errorf("diff: %w", err)
 		}

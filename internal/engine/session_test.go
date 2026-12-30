@@ -115,6 +115,28 @@ func TestCancelAndTheDiff(t *testing.T) {
 	}
 }
 
+// TestTheDiffOfACancelledCommandEnds: nobody can cancel that diff any more, so
+// it is cut by a time limit, and the receipt is still signed.
+func TestTheDiffOfACancelledCommandEnds(t *testing.T) {
+	defer func(old time.Duration) { cancelledDiffTime = old }(cancelledDiffTime)
+	cancelledDiffTime = time.Millisecond
+
+	sb := &sessionSandbox{upper: t.TempDir(), stopped: make(chan struct{})}
+	if err := os.WriteFile(filepath.Join(sb.upper, "change"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	sb.exec = cancel
+	sb.layers = func() { time.Sleep(20 * time.Millisecond) }
+	out, err := stubSession(t, sb).Run(ctx, []string{"true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Receipt.Diff.Truncated || len(out.Envelope) == 0 {
+		t.Errorf("truncated %v, an envelope of %d bytes; want a signed, truncated diff", out.Receipt.Diff.Truncated, len(out.Envelope))
+	}
+}
+
 func TestAFailedStopCanBeRetried(t *testing.T) {
 	sb := &sessionSandbox{upper: t.TempDir(), stopped: make(chan struct{}), busy: 1}
 	s := stubSession(t, sb)

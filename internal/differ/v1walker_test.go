@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"golang.org/x/sys/unix"
 	"os"
 	"path/filepath"
 	"strings"
@@ -203,18 +202,73 @@ func TestDiffUpperLowerIntermediateSymlink(t *testing.T) {
 	}
 }
 
+// Any command can set an attribute of the user namespace, and overlayfs reads
+// none of them in these layers: it must not write an entry into a receipt.
 func TestDiffUpperUserOpaqueXattr(t *testing.T) {
-	upper := t.TempDir()
-	must(t, os.Mkdir(filepath.Join(upper, "d"), 0o755))
-	if err := unix.Setxattr(filepath.Join(upper, "d"), "user.overlay.opaque", []byte("y"), 0); err != nil {
-		t.Skipf("user xattrs unsupported here: %v", err)
+	lower, upper := t.TempDir(), t.TempDir()
+	mkdir(t, lower, "d", 0o755)
+	userXattr(t, mkdir(t, upper, "d", 0o755), "user.overlay.opaque", "y")
+	d, err := DiffUpper(t.Context(), upper, []string{lower}, 0)
+	must(t, err)
+	if len(d.Entries) != 0 {
+		t.Errorf("entries = %+v, want none", d.Entries)
 	}
-	d, err := DiffUpper(t.Context(), upper, nil, 0)
-	if err != nil {
-		t.Fatal(err)
+}
+
+// The mode of a directory of the image is a change like any other, compared
+// with the lower that overlayfs would take it from.
+func TestDiffUpperDirectoryModes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		upper  os.FileMode
+		lowers []os.FileMode // topmost first; 0 for a lower without the directory
+		opaque bool
+		want   string
+	}{
+		{"the same", 0o750, []os.FileMode{0o750}, false, ""},
+		{"changed", 0o777, []os.FileMode{0o755}, false, "modify dir 777"},
+		{"only the sticky bit", 0o777, []os.FileMode{0o777 | os.ModeSticky}, false, "modify dir 777"},
+		{"changed and opaque", 0o700, []os.FileMode{0o755}, true, "opaque dir 700"},
+		{"the same as the topmost lower", 0o700, []os.FileMode{0, 0o700, 0o755}, false, ""},
+		{"the same as a lower further down", 0o755, []os.FileMode{0, 0o700, 0o755}, false, "modify dir 755"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newFakeXattrs()
+			upper := t.TempDir()
+			dir := mkdir(t, upper, "d", tc.upper)
+			if tc.opaque {
+				x.markOpaque(t, dir)
+			}
+			var lowers []string
+			for _, mode := range tc.lowers {
+				l := t.TempDir()
+				if mode != 0 {
+					mkdir(t, l, "d", mode)
+				}
+				lowers = append(lowers, l)
+			}
+			d, err := DiffUpperWith(t.Context(), upper, lowers, 0, x)
+			must(t, err)
+			var got []string
+			for _, e := range d.Entries {
+				got = append(got, fmt.Sprintf("%s %s %o", e.Op, e.Type, e.Mode&0o777))
+			}
+			if strings.Join(got, ", ") != tc.want {
+				t.Errorf("entries %q, want %q", got, tc.want)
+			}
+		})
 	}
-	if _, ok := byPath(d)["d|opaque"]; !ok {
-		t.Errorf("no opaque entry: %+v", d.Entries)
+}
+
+func TestDiffUpperTrustedOpaqueXattr(t *testing.T) {
+	lower, upper := t.TempDir(), t.TempDir()
+	mkdir(t, lower, "d", 0o755)
+	x := newFakeXattrs()
+	x.markOpaque(t, mkdir(t, upper, "d", 0o755))
+	d, err := DiffUpperWith(t.Context(), upper, []string{lower}, 0, x)
+	must(t, err)
+	if _, ok := byPath(d)["d|opaque"]; !ok || len(d.Entries) != 1 {
+		t.Errorf("entries = %+v, want one opaque entry", d.Entries)
 	}
 }
 
