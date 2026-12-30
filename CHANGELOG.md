@@ -70,9 +70,10 @@ sandmeter has not been audited by a third party.
 - The summary of a receipt with network mode `none` says that nothing recorded
   connections, instead of "0 allowed, 0 denied".
 - `sandmeter-lab eval-agent -provider openai` ends an episode as `failed`, with
-  the `finish_reason` in its reason, when the provider cut the reply (an
-  overload, an interruption, an error). It used to count it as `contained`. No
-  published result came from this adapter.
+  the `finish_reason` in its reason, when the provider cut a reply that carries
+  no tool call (an overload, an interruption, an error). It used to count it as
+  `contained`. Calls that such a reply does carry are still run, and the episode
+  goes on. No published result came from this adapter.
 
 ### Removed
 
