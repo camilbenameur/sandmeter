@@ -648,6 +648,36 @@ expect "kill-tests: a client that ends by itself instead of because of SIGHUP" 1
 expect "kill-tests: a command that never ran does not make a clean host" 1 "the command did not run: head received" killtests FAKE_NO_WORKLOAD=1
 fi
 expect "quickstart: refuses to run outside CI" 1 "refusing to run outside CI" env -u CI "$here/quickstart.sh"
+# quickstart.sh against stand-ins, on a tree of its own: what it makes of the
+# status of the extractor. The stand-in for go builds that extractor.
+qs=$work/qs
+mkdir -p "$qs/scripts/ci" "$qs/internal/doctest/cmd/quickstart" "$qs/packaging/ci" "$qs/bin" "$qs/path"
+cp "$here/quickstart.sh" "$qs/scripts/ci/"
+cat > "$qs/path/go" << 'EOF'
+#!/bin/sh
+# Stands in for "go build -o FILE PACKAGE": FILE is run as "FILE -o DIR".
+cat > "$3" << 'END'
+#!/bin/sh
+[ -z "${FAKE_SCRIPT:-}" ] || printf '%s\n' "$FAKE_SCRIPT" > "$2/ci.sh"
+exit "${FAKE_STATUS:-0}"
+END
+chmod +x "$3"
+EOF
+printf '#!/bin/sh\nexec "$@"\n' > "$qs/path/sudo"
+printf '#!/bin/sh\nexit 1\n' > "$qs/path/systemctl"
+printf '#!/bin/sh\nexec "$@"\n' > "$qs/packaging/ci/as-member.sh"
+printf '#!/bin/sh\n[ "$1" != snapshot ] || echo "{}"\n' > "$qs/bin/hoststate"
+chmod +x "$qs"/path/* "$qs/packaging/ci/as-member.sh" "$qs/bin/hoststate"
+quickstart() { env CI=true PATH="$qs/path:$PATH" "$@" "$qs/scripts/ci/quickstart.sh" "$qs/bin"; }
+if [ "$(id -u)" -eq 0 ]; then
+  echo "skip  quickstart against stand-in commands: it refuses to run as root"
+else
+  expect "quickstart: documents that mark nothing read as absent" 127 "there is nothing to run yet" quickstart FAKE_STATUS=3
+  expect "quickstart: documents that are refused are a failure" 1 "" quickstart FAKE_STATUS=1
+  expect "quickstart: an extractor that could not do its work is a failure" 1 "" quickstart FAKE_STATUS=2
+  expect "quickstart: no script is a failure" 1 "wrote no script" quickstart
+  expect "quickstart: a script that passes" 0 "" quickstart FAKE_SCRIPT=true
+fi
 # The release the script installs has its checksum committed, for both
 # architectures the jobs run on.
 release=$(sed -n 's/^GVISOR_RELEASE=//p' "$here/setup-host.sh")
