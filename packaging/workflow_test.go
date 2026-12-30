@@ -192,6 +192,14 @@ func TestCIPassed(t *testing.T) {
 					t.Errorf("the query %q lacks %q", args, want)
 				}
 			}
+			// The release job refuses on a tag that exists and is never
+			// moved: the advice is what can still be done with it.
+			if c.want == "no run" {
+				said := r.stderr
+				if !strings.Contains(said, "head of main") || !strings.Contains(said, "release the next version") || strings.Contains(said, "tag a commit") {
+					t.Errorf("no run: the advice cannot be followed for a tag that exists\n%s", said)
+				}
+			}
 			// A dry run prints the same finding and goes on.
 			if r := run(t, ".", env, passed, "--report", commit); r.code != 0 || !strings.Contains(r.stdout+r.stderr, c.want) {
 				t.Errorf("--report: status %d, want 0 and %q\n%s%s", r.code, c.want, r.stdout, r.stderr)

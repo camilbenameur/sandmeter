@@ -65,7 +65,8 @@ if ! run=$(jq -r --arg commit "$commit" '
   refuse "cannot read the answer of GitHub about the runs of ci.yml on $commit"
 fi
 if [ -z "$run" ]; then
-  refuse "no run of ci.yml on $commit as a commit of main: tag a commit that has one, or start one by hand if this commit is still the head of main"
+  # A tag is never moved: only the head of main can still be given a run.
+  refuse "no run of ci.yml on $commit as a commit of main: if it is still the head of main, start ci.yml by hand on main and run this job again when that run has ended; if it is not, it can get none: release the next version from a commit that has one"
 fi
 read -r status conclusion url <<<"$run"
 if [ "$status" != completed ]; then
