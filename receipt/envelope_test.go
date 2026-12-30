@@ -171,6 +171,19 @@ func TestEnvelopeIsRefused(t *testing.T) {
 	}
 }
 
+// An envelope that escapes half of a surrogate pair is refused, also in a
+// member that would be ignored, as the page says.
+func TestEnvelopeWithHalfASurrogatePairIsRefused(t *testing.T) {
+	_, env, _ := signedParts(t)
+	b := envelopeJSON(t, env)
+	for member, refused := range map[string]bool{`"x":"\ud800",`: true, `"x":{"\udc00":1},`: true, `"x":"\ud83d\ude00",`: false} {
+		_, err := VerifyRecord(append([]byte("{"+member), b[1:]...), vectorPub())
+		if refused != errors.Is(err, ErrMalformed) || (!refused && err != nil) {
+			t.Errorf("%s: err = %v, refused should be %v", member, err, refused)
+		}
+	}
+}
+
 // twoPayloads returns an envelope that holds the payloads of two signed
 // records of one key under the names first and second, with both signatures.
 func twoPayloads(t testing.TB, first string, a []byte, second string, b []byte) []byte {

@@ -75,9 +75,10 @@ sandmeter has not been audited by a third party.
   its receipt signed that name. The name can still be built inside the
   sandbox: `sh -c 'rm "$(printf "caf\351")"'`.
 - `verify` reads the members of an envelope under their exact names, and
-  refuses an envelope that is not UTF-8 or names a member twice. It used to
-  take `Payload` for `payload` and the last of two, so that one file could
-  verify as one receipt here and as another with `jq` and `openssl`.
+  refuses an envelope that is not UTF-8, escapes half of a surrogate pair or
+  names a member twice. It used to take `Payload` for `payload` and the last
+  of two, so that one file could verify as one receipt here and as another
+  with `jq` and `openssl`.
 
 ### Removed
 

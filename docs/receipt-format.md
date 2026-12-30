@@ -55,7 +55,8 @@ What a verifier accepts, as DSSE requires:
 
 A verifier refuses an envelope whose `payloadType` is anything else, an envelope larger than 64 MiB (before
 decoding anything in it), and an envelope with more than 64 signatures. It also refuses an envelope that is not
-JSON in UTF-8, or in which an object names a member twice: two verifiers could each read another payload.
+JSON in UTF-8, in which a string or a name escapes half of a surrogate pair (in a member it ignores too), or in
+which an object names a member twice: two verifiers could each read another payload.
 
 ## 2. The signed bytes
 
