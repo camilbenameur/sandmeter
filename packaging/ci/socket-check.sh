@@ -13,7 +13,7 @@
 #   4. without the group the socket unit fails and no socket exists: there
 #      is no wider mode to fall back to.
 #
-# Whether a service answers behind the socket is not looked at here: that is
+# Whether a service takes the connections is not looked at here: that is
 # service-check.sh.
 #
 # Step 4 deletes the group and puts it back, with the same number and the

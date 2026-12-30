@@ -2,6 +2,9 @@ package packaging
 
 import (
 	"fmt"
+	"net"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -23,7 +26,8 @@ type host struct {
 // enabled and listens, and the service behind it is of the given kind:
 // "stays" runs, "unbuilt" says that it is not built and ends, "ends" says
 // something else and ends, "silent" ends without a word, "restarts" is
-// running again under another process each time it is looked at.
+// running again under another process each time it is looked at, "deaf" runs
+// and never accepts.
 func newHost(t *testing.T, service string) *host {
 	t.Helper()
 	m := regexp.MustCompile(`(?m)^not_built="(.+)"$`).FindStringSubmatch(read(t, "packaging/ci/service-check.sh"))
@@ -45,7 +49,7 @@ func newHost(t *testing.T, service string) *host {
 	} {
 		h.set(name, content)
 	}
-	tools := toolbox(t, "bash", "cat", "cut", "date", "dirname", "grep", "seq", "sed", "tr")
+	tools := toolbox(t, "awk", "bash", "cat", "cut", "date", "dirname", "grep", "seq", "sed", "tr")
 	for name, body := range map[string]string{
 		"sleep": `exit 0`,
 		// A drop-in of the install check changes what the host does, and
@@ -57,6 +61,7 @@ case $(cat) in
 *SocketMode=0666*) echo 666 > "$SIM/socket-mode" ;;
 *SocketMode=0600*) echo 600 > "$SIM/socket-mode" ;;
 *ExecStart=/bin/false*) echo silent > "$SIM/service" ;;
+*"ExecStart=/bin/sleep 600"*) echo deaf > "$SIM/service" ;;
 *) echo "this drop-in is not simulated" >&2; exit 9 ;;
 esac`,
 		"rm": `echo 660 > "$SIM/socket-mode"; cat "$SIM/service-was" > "$SIM/service"`,
@@ -75,6 +80,13 @@ esac`,
 		"gpasswd":  `read -r line < "$SIM/group"; echo "$line$2" > "$SIM/group"`,
 		"journalctl": `[ "$1" = --sync ] && exit 0
 cat "$SIM/journal"`,
+		// The queue of the listening socket holds the connection of a
+		// service that never accepts.
+		"ss": `[ -s "$SIM/socket-up" ] || exit 0
+read -r service < "$SIM/service"
+queued=0
+[ "$service" != deaf ] || queued=1
+echo "u_str LISTEN $queued 4096 /run/sandmeter/sandmeter.sock 4242 * 0"`,
 		"stat": `case "$3" in
 /var/lib/sandmeter) cat "$SIM/state-directory" ;;
 /run/sandmeter/sandmeter.sock)
@@ -93,7 +105,7 @@ read -r service < "$SIM/service"
 # The journal holds what this start said, as the check reads it since then.
 : > "$SIM/journal"
 case $service in
-stays | restarts) echo active > "$SIM/service-state" ;;
+stays | restarts | deaf) echo active > "$SIM/service-state" ;;
 unbuilt) echo failed > "$SIM/service-state"; echo "sandmeterd: ` + m[1] + `" > "$SIM/journal" ;;
 ends) echo failed > "$SIM/service-state"; echo "sandmeterd: cannot read the operator file" > "$SIM/journal" ;;
 *) echo failed > "$SIM/service-state" ;;
@@ -171,6 +183,7 @@ func TestServiceCheckExcusesOnlyTheUnbuiltService(t *testing.T) {
 		{"a service that ends for another reason", "ends", "", 1, "did not stay up"},
 		{"a service that ends without a word", "silent", "", 1, "did not stay up"},
 		{"a service that is started again and again", "restarts", "", 1, "did not stay up"},
+		{"a service that stays and never accepts", "deaf", "", 1, "has not taken the connection"},
 		{"an unbuilt service and an open state directory", "unbuilt", "directory 755 root root", 1, "must be a directory, mode 700"},
 	} {
 		h := newHost(t, c.service)
@@ -211,6 +224,7 @@ func TestInstallJobBreaksWhatItsChecksLookFor(t *testing.T) {
 		"socket-check.sh fails with sandmeter.socket: [Socket] SocketMode=0666",
 		"socket-check.sh fails with sandmeter.socket: [Socket] SocketMode=0600",
 		"service-check.sh fails with sandmeter.service: [Service] ExecStart= ExecStart=/bin/false",
+		"service-check.sh fails with sandmeter.service: [Service] ExecStart= ExecStart=/bin/sleep 600",
 	}
 	r := run(t, ".", newHost(t, "unbuilt").env, "bash", section)
 	if r.code != 0 || !strings.Contains(r.stdout, "failures: 0\n") {
@@ -226,5 +240,57 @@ func TestInstallJobBreaksWhatItsChecksLookFor(t *testing.T) {
 	r = run(t, ".", append(newHost(t, "unbuilt").env, "SIM_BREAKS_NOTHING=1"), "bash", section)
 	if want := fmt.Sprintf("failures: %d\n", len(breaks)); r.code != 0 || !strings.Contains(r.stdout, want) {
 		t.Errorf("breaks without effect are not reported, want %q: status %d\n%s%s", want, r.code, r.stdout, r.stderr)
+	}
+}
+
+// TestServiceCheckCountsTheConnectionsNotTaken: the function of
+// service-check.sh that reads the queue of a listening socket, run with the
+// ss of this machine on a socket of the test.
+func TestServiceCheckCountsTheConnectionsNotTaken(t *testing.T) {
+	if _, err := exec.LookPath("ss"); err != nil {
+		t.Skip("ss is not installed")
+	}
+	waiting := regexp.MustCompile(`(?ms)^waiting\(\) \{\n.*?^\}\n`).FindString(read(t, "packaging/ci/service-check.sh"))
+	if waiting == "" {
+		t.Fatal("service-check.sh no longer has its function waiting")
+	}
+	// A short directory: the path of a socket has little more than 100 bytes.
+	dir, err := os.MkdirTemp("", "q")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "s.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	count := func(path string) string {
+		r := run(t, ".", os.Environ(), "bash", "-c", "set -euo pipefail\nsocket=$1\n"+waiting+"waiting", "bash", path)
+		if r.code != 0 {
+			t.Fatalf("waiting: status %d, stderr %q", r.code, r.stderr)
+		}
+		return strings.TrimSpace(r.stdout)
+	}
+	client, err := net.Dial("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.Close()
+	if got := count(socket); got != "1" {
+		t.Errorf("with one connection nobody accepted: %q, want 1", got)
+	}
+	taken, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	taken.Close()
+	if got := count(socket); got != "0" {
+		t.Errorf("once it is accepted: %q, want 0", got)
+	}
+	if got := count(socket + ".gone"); got != "" {
+		t.Errorf("a socket nothing listens on: %q, want nothing", got)
 	}
 }

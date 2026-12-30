@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Checks, on a CI runner where the package is installed and the socket is
-# enabled, that a connection of a member starts the service and that the
-# service stays.
+# enabled, that a connection of a member starts the service, that the service
+# stays and that it takes the connection.
 #
 #   packaging/ci/service-check.sh
 #
 # It is the command of the gate package-service. It says nothing about what
 # the service answers: that belongs to the gates quickstart and e2e.
 #
-# Exit status: 0 the service runs behind its socket; 1 a check failed; 127
+# Exit status: 0 the service runs and has taken the connection; 1 a check failed; 127
 # the service said that it is not built in this version, and nothing else is
 # wrong. scripts/ci/gate.sh reports 127 as "absent". A service that ends for
 # any other reason, or without a word, is a failure.
@@ -21,6 +21,13 @@ export LC_ALL=C
 
 if [ "${CI:-}" != "true" ]; then
   echo "service-check: refusing to run outside CI: this starts a service (set CI=true on a throwaway machine)" >&2
+  exit 1
+fi
+
+# Looked for before anything: a missing command would end the script with 127,
+# which the gate reads as "absent".
+if ! command -v ss >/dev/null; then
+  echo "service-check: ss is not on PATH" >&2
   exit 1
 fi
 
@@ -38,6 +45,12 @@ fail() {
 }
 
 main_pid() { systemctl show --property=MainPID --value "$service"; }
+
+# waiting prints how many connections to the socket nobody has taken yet: the
+# receive queue of the listening socket, and nothing if nothing listens.
+waiting() {
+  ss -xlH | awk -v path="$socket" '{ for (i = 3; i <= NF; i++) if ($i == path) print $(i - 2) }'
+}
 
 # A service that runs already would pass for one the connection started.
 sudo systemctl stop sandmeter.socket "$service"
@@ -65,6 +78,17 @@ if systemctl is-active --quiet "$service" && [ "$pid" != 0 ] && [ "$(main_pid)" 
   stays=yes
   if ! systemctl is-active --quiet sandmeter.socket; then
     fail "the service runs and its socket is $(systemctl is-active sandmeter.socket || true)"
+  fi
+  # systemd holds the socket, so the connect above succeeds whether or not the
+  # service ever accepts: a service that hangs stays up too.
+  queued=$(waiting)
+  for _ in $(seq 20); do
+    [ "$queued" != 0 ] || break
+    sleep 0.5
+    queued=$(waiting)
+  done
+  if [ "$queued" != 0 ]; then
+    fail "the service runs and has not taken the connection; waiting at $socket: ${queued:-nothing listens}"
   fi
 fi
 

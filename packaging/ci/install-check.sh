@@ -177,8 +177,9 @@ sudo systemctl enable sandmeter.socket
 must_fail_with sandmeter.socket $'[Socket]\nSocketMode=0666' "who is not in sandmeter, connected to" socket-check.sh
 must_fail_with sandmeter.socket $'[Socket]\nSocketMode=0600' "who is a member of sandmeter, cannot connect to" socket-check.sh
 must_fail_with sandmeter.service $'[Service]\nExecStart=\nExecStart=/bin/false' "sandmeter.service did not stay up" service-check.sh
+must_fail_with sandmeter.service $'[Service]\nExecStart=\nExecStart=/bin/sleep 600' "has not taken the connection" service-check.sh
 
-# --- whether a service answers behind it -----------------------------------
+# --- whether a service takes a connection to it ------------------------------
 # Last before the removal, which so meets a host where the service has run.
 if ! "$root/scripts/ci/gate.sh" package-service -- "$here/service-check.sh"; then
   fail "the service check failed"
