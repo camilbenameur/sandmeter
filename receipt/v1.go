@@ -129,8 +129,9 @@ type DiffV1 struct {
 	// Truncated is set when the list is incomplete or holds entries without
 	// a content hash: the entry limit, the bound on the encoded entries, the
 	// bound on the names examined or a hashing budget was reached, a
-	// directory past the depth, path or open file bound was not entered, or
-	// the walk was cancelled.
+	// directory past the depth, path or open file bound was not entered, no
+	// descriptor was left to open a file or a directory, or the walk was
+	// cancelled.
 	Truncated bool      `json:"truncated"`
 	Entries   []EntryV1 `json:"entries"`
 }

@@ -176,14 +176,23 @@ func takeDescriptors(t *testing.T, left int) {
 }
 
 // The process may run out of descriptors before the walk reaches its own
-// bound. A directory it cannot open is left out, and the diff says so.
-func TestDiffUpperWithNoDescriptorForADirectory(t *testing.T) {
-	upper := t.TempDir()
-	write(t, upper, "d/f", "x")
-	takeDescriptors(t, 1) // for the root of the upper
-	d, err := DiffUpper(t.Context(), upper, nil, 0)
-	must(t, err)
-	if !d.Truncated || len(d.Entries) != 1 || d.Entries[0].Skipped != receipt.SkipTooLarge {
-		t.Errorf("truncated %v, entries %+v, want d alone, too_large, in a truncated diff", d.Truncated, d.Entries)
+// bound. What is left out then makes the diff incomplete, and it says so.
+func TestDiffUpperWithNoDescriptorLeft(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, skipped string
+	}{
+		{"a directory is not entered", "d/f", receipt.SkipTooLarge},
+		{"a file is not hashed", "d", receipt.SkipUnreadable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upper := t.TempDir()
+			write(t, upper, tc.path, "x")
+			takeDescriptors(t, 1) // for the root of the upper
+			d, err := DiffUpper(t.Context(), upper, nil, 0)
+			must(t, err)
+			if !d.Truncated || len(d.Entries) != 1 || d.Entries[0].Skipped != tc.skipped {
+				t.Errorf("truncated %v, entries %+v, want one entry %q in a truncated diff", d.Truncated, d.Entries, tc.skipped)
+			}
+		})
 	}
 }

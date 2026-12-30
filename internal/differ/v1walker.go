@@ -105,7 +105,8 @@ type v1dir struct {
 //     goes for a directory that the walk has no descriptor left for: it holds
 //     at most 16,384, less where the limit on open files is low. Truncated is
 //     set. Such an entry is marked "too_large": schema v1 is frozen and takes
-//     no value of its own for this.
+//     no value of its own for this. A file that cannot be opened because no
+//     descriptor is left is "unreadable", and sets Truncated too.
 //
 // Walking also stops when ctx is done or after DefaultBudget().Scan names,
 // and sets Truncated.
@@ -430,6 +431,9 @@ func inLowers(dir *v1dir, name string) (*unix.Stat_t, error) {
 func (d *differ) hashFile(dir *v1dir, name string) (int64, string, string) {
 	fd, err := openat(dir.fd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK)
 	if err != nil {
+		// With no descriptor left, a bound keeps the content out of the
+		// diff, not the file: the diff is not complete.
+		d.truncated = d.truncated || noDescriptor(err)
 		return 0, "", "unreadable"
 	}
 	defer unix.Close(fd)
