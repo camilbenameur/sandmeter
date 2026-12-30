@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"unicode"
 
+	"github.com/camilbenameur/sandmeter/internal/iox"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 )
 
@@ -62,9 +63,10 @@ func endingFlags(bundle string) []string {
 }
 
 // checkEnding returns nil when the status that "runsc run" ended with is the
-// command's, and the failure of runsc otherwise. The output is quoted only when
-// runsc left nothing else: the command writes there too.
-func checkEnding(bundle string, res sandbox.Result) error {
+// command's, and the failure of runsc otherwise. The end of stderr, which
+// lastOutput holds, is quoted only when runsc left nothing else: the command
+// writes there too.
+func checkEnding(bundle string, res sandbox.Result, lastOutput iox.Kept) error {
 	data, err := readPart(bundle, errorLog, false)
 	if err != nil {
 		return err
@@ -78,8 +80,8 @@ func checkEnding(bundle string, res sandbox.Result) error {
 	}
 	end := endLine.FindSubmatch(data)
 	if end == nil {
-		last := bytes.TrimSpace(res.Stderr)
-		last = last[max(0, len(last)-maxMessage):]
+		// With no head, all that was kept is in one of the two.
+		last := bytes.TrimSpace(append(lastOutput.Head, lastOutput.Tail...))
 		return fmt.Errorf("gvisor: runsc ended with status %d, which it did not report as the command's; the last output is %q", res.ExitCode, last)
 	}
 	// The task limit of the group counts the threads of the Sentry too, and one

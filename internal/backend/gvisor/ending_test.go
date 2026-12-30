@@ -176,3 +176,15 @@ func TestADeadSentryIsAnError(t *testing.T) {
 		})
 	}
 }
+
+func TestTheLastOutputIsQuotedPastTheOutputLimit(t *testing.T) {
+	// More than the 1 MiB that startFake keeps, then what runsc says last.
+	const body = `head -c 1100000 /dev/zero | tr '\0' x >&2; echo >&2; echo 'panic: runsc gave up' >&2; exit 2`
+	_, res, err := startFake(t, t.Context(), body, 0, nil)
+	if err == nil || !strings.Contains(err.Error(), "panic: runsc gave up") {
+		t.Errorf("error does not quote the last line: %v", err)
+	}
+	if !res.StderrTruncated || len(res.Stderr) != 1<<20 {
+		t.Errorf("stderr: %d bytes, truncated %v", len(res.Stderr), res.StderrTruncated)
+	}
+}

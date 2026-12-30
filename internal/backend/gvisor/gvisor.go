@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -362,9 +363,12 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 func (s *Sandbox) runRunsc(ctx context.Context, global []string, bundle, name string, cg *cgroup.Group) (res sandbox.Result, err error) {
 	stdout := &iox.LimitedBuffer{Limit: s.b.opts.OutputLimit}
 	stderr := &iox.LimitedBuffer{Limit: s.b.opts.OutputLimit}
+	// stderr keeps its start. A runsc that left no trace of its failure says
+	// why at the end.
+	lastOutput := iox.NewHeadTail(0, maxMessage)
 	args := slices.Concat(global, endingFlags(bundle), []string{"run", "--bundle", bundle, name})
 	cmd := exec.Command(s.b.path, args...)
-	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.Stdout, cmd.Stderr = stdout, io.MultiWriter(stderr, lastOutput)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL, Setsid: true}
 
@@ -412,7 +416,7 @@ func (s *Sandbox) runRunsc(ctx context.Context, global []string, bundle, name st
 	case ctx.Err() != nil:
 		res.Killed = "cancelled"
 	default:
-		if err := checkEnding(bundle, res); err != nil {
+		if err := checkEnding(bundle, res, lastOutput.Kept()); err != nil {
 			return res, err
 		}
 	}
