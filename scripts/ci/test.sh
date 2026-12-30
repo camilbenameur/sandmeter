@@ -543,9 +543,10 @@ fi
 # kill-tests.sh against stand-ins for the commands it drives and for sudo:
 # what it asks of them, and what it makes of their answers. The host of the
 # stand-ins is a list of events, "+ sandbox PID" and "- sandbox PID" and the
-# same for a table, where PID is the worker of the sandbox. "there KIND" says
-# which exist now: hoststate compares the sandboxes, nft lists the tables, and
-# gc takes away those whose worker is gone.
+# same for a table and for the claim on a network index, where PID is the
+# worker of the sandbox. "there KIND" says which exist now: hoststate compares
+# the sandboxes, and the claims when the snapshot names their directory, nft
+# lists the tables, and gc takes away those whose worker is gone.
 kt=$work/kt
 mkdir -p "$kt/bin" "$kt/path"
 cat > "$kt/path/sudo" << 'EOF'
@@ -599,10 +600,14 @@ exit "${FAKE_CLIENT_STATUS:-$status}"
 EOF
 cat > "$kt/bin/worker" << 'EOF'
 #!/bin/sh
-# FAKE_LEAVES names the end after which this worker cleans nothing up, and
-# FAKE_LACKS what its sandbox does not have on the host.
-for what in sandbox table; do
-  [ "$what" = "${FAKE_LACKS:-}" ] || echo "+ $what $$" >> "$FAKE_HOST"
+# FAKE_LEAVES names the end after which this worker cleans nothing up,
+# FAKE_KEEPS_CLAIM the one after which it keeps the claim on its network index,
+# and FAKE_LACKS what its sandbox does not have on the host.
+for what in sandbox table claim; do
+  case " ${FAKE_LACKS:-} " in
+    *" $what "*) ;;
+    *) echo "+ $what $$" >> "$FAKE_HOST" ;;
+  esac
 done
 case "$*" in
   *yes) end=pipe ;;
@@ -620,6 +625,9 @@ if [ "$end" = hup ]; then
 fi
 if [ -z "$end" ] || [ "$end" != "${FAKE_LEAVES:-}" ]; then
   printf -- '- sandbox %s\n- table %s\n' "$$" "$$" >> "$FAKE_HOST"
+  if [ -z "$end" ] || [ "$end" != "${FAKE_KEEPS_CLAIM:-}" ]; then
+    echo "- claim $$" >> "$FAKE_HOST"
+  fi
 fi
 exit "$status"
 EOF
@@ -645,17 +653,33 @@ for worker in $(there sandbox); do
   fi
   echo "- sandbox $worker" >> "$FAKE_HOST"
   [ "${FAKE_GC:-}" = forgets-table ] || echo "- table $worker" >> "$FAKE_HOST"
+  [ "${FAKE_GC:-}" = forgets-claim ] || echo "- claim $worker" >> "$FAKE_HOST"
 done
 exit 0
 EOF
 cat > "$kt/bin/hoststate" << 'EOF'
 #!/bin/sh
 echo "hoststate $*" >> "$FAKE_LOG"
+# Like the command it stands for, it lists the claims on the network indexes
+# only when the snapshot names their directory: /run/sandmeter is listed one
+# level deep.
+look() {
+  [ "$1" = no ] || echo "# with claims"
+  there sandbox
+  [ "$1" = no ] || there claim | sed 's/^/claim /'
+}
 case "$1" in
-  snapshot) there sandbox ;;
+  snapshot)
+    case " $* " in
+      *" -state /run/sandmeter/net "*) look yes ;;
+      *) look no ;;
+    esac
+    ;;
   diff)
     [ -z "${FAKE_DIFF_STATUS:-}" ] || exit "$FAKE_DIFF_STATUS"
-    there sandbox | diff "$2" - || exit 1
+    claims=no
+    ! grep -qx '# with claims' "$2" || claims=yes
+    look "$claims" | diff "$2" - || exit 1
     ;;
 esac
 exit 0
@@ -682,6 +706,13 @@ if [ "$snaps" -eq 5 ] && [ "$named" -eq 5 ]; then
 else
   bad "kill-tests: every snapshot names the built and the installed binaries" "$snaps snapshots, $named of them naming the binaries" "$(cat "$kt/log")"
 fi
+# -state replaces the directory that hoststate lists by default.
+listed=$(grep 'hoststate snapshot' "$kt/log" | grep -c -e '-state /var/lib/sandmeter/state -state /run/sandmeter/net$')
+if [ "$listed" -eq 5 ]; then
+  ok "kill-tests: every snapshot lists the state directory and the claims on network indexes"
+else
+  bad "kill-tests: every snapshot lists the state directory and the claims on network indexes" "$listed of $snaps snapshots" "$(cat "$kt/log")"
+fi
 expect "kill-tests: a binary that has no gc command yet is absent" 127 "do not have this command yet" killtests FAKE_GC_STATUS=2 'FAKE_GC_MESSAGE=sandmeterd: unknown command "gc"'
 expect "kill-tests: a binary that says it is not built is absent" 127 "do not have this command yet" killtests FAKE_GC_STATUS=125 'FAKE_GC_MESSAGE=sandmeterd: the root service is not built in this version'
 expect "kill-tests: a gc that fails is a failure, not an absent gate" 1 "a defect of the command, not an absent one" killtests FAKE_GC_STATUS=1 'FAKE_GC_MESSAGE=sandmeterd: cannot open the state directory'
@@ -690,14 +721,18 @@ expect "kill-tests: a run command that is a usage error is absent" 127 "do not h
 # A collector that does not do its work, or does too much.
 expect "kill-tests: a gc that removes nothing" 1 "the host is not as it was before the command, after SIGKILL of the client and sandmeterd gc" killtests FAKE_GC=nothing
 expect "kill-tests: a gc that forgets the tables" 1 "the nftables tables are not as they were before the command, after SIGKILL of the client and sandmeterd gc" killtests FAKE_GC=forgets-table
+expect "kill-tests: a gc that forgets the claims on network indexes" 1 "the host is not as it was before the command, after SIGKILL of the client and sandmeterd gc" killtests FAKE_GC=forgets-claim
 expect "kill-tests: a gc that ends live sandboxes" 1 "the two commands no longer run after sandmeterd gc" killtests FAKE_GC=ends-live
 expect "kill-tests: a gc that takes the rules of live sandboxes" 1 "did not leave their two nftables tables" killtests FAKE_GC=opens-live
 # A client that leaves to the collector what it should have removed itself.
 expect "kill-tests: a client that leaves its sandbox at SIGHUP" 1 "after SIGHUP of the client, although nothing kept it from cleaning up" killtests FAKE_LEAVES=hup
 expect "kill-tests: a client that leaves its sandbox when its pipe is closed" 1 "after a closed output pipe, although nothing kept it from cleaning up" killtests FAKE_LEAVES=pipe
 expect "kill-tests: a client that leaves its sandbox at the end of its command" 1 "after two commands at once and sandmeterd gc beside them" killtests FAKE_LEAVES=normal
+expect "kill-tests: a client that keeps its network index at SIGHUP" 1 "after SIGHUP of the client, although nothing kept it from cleaning up" killtests FAKE_KEEPS_CLAIM=hup
+expect "kill-tests: a client that keeps its network index when its pipe is closed" 1 "after a closed output pipe, although nothing kept it from cleaning up" killtests FAKE_KEEPS_CLAIM=pipe
+expect "kill-tests: a client that keeps its network index at the end of its command" 1 "after two commands at once and sandmeterd gc beside them" killtests FAKE_KEEPS_CLAIM=normal
 # Runs that would prove nothing.
-expect "kill-tests: a SIGKILL that leaves nothing to collect" 1 "nothing is left on the host after SIGKILL of the client" killtests FAKE_LACKS=sandbox
+expect "kill-tests: a SIGKILL that leaves nothing to collect" 1 "nothing is left on the host after SIGKILL of the client" killtests 'FAKE_LACKS=sandbox claim'
 expect "kill-tests: a SIGKILL that leaves no table" 1 "no nftables table is left after SIGKILL of the client" killtests FAKE_LACKS=table
 expect "kill-tests: a host that cannot be compared" 1 "(hoststate: status 2)" killtests FAKE_DIFF_STATUS=2
 expect "kill-tests: tables that cannot be listed" 1 "cannot list the nftables tables" killtests FAKE_NFT_STATUS=1

@@ -99,11 +99,15 @@ tables() {
 # re-executions of /proc/self/exe, which the kernel names "exe": they are
 # found only through the files the snapshot is told to look for, so every
 # binary a command of this script can run is named, the built ones and the
-# installed ones.
+# installed ones. /run/sandmeter is listed one level deep, so the directory of
+# the claims on network indexes is named too; -state replaces the state
+# directory of an installation, which is listed by default, so that one is
+# named as well.
 snapshot() {
   as_root hoststate snapshot \
     -binary "$bin/sandmeter" -binary "$bin/sandmeterd" \
-    -binary /usr/bin/sandmeter -binary /usr/bin/sandmeterd > "$work/before.json"
+    -binary /usr/bin/sandmeter -binary /usr/bin/sandmeterd \
+    -state /var/lib/sandmeter/state -state /run/sandmeter/net > "$work/before.json"
   tables > "$work/tables.before"
 }
 
