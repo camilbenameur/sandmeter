@@ -18,9 +18,10 @@ import (
 )
 
 // The first command of a session puts a link where the working directory of
-// the image was. The second one starts where the link leads when that is in
-// the sandbox, and does not start when it is a directory of the host that
-// whoever started sandmeter left open.
+// the image was, or where the program of the second one is expected. The
+// second one starts where the link leads when that is in the sandbox, and does
+// not start when it is a directory of the host that whoever started sandmeter
+// left open.
 func TestALinkInThePlaceOfTheWorkingDirectory(t *testing.T) {
 	e, _ := newTestEngine(t)
 	host := t.TempDir()
@@ -45,8 +46,14 @@ func TestALinkInThePlaceOfTheWorkingDirectory(t *testing.T) {
 	}
 	defer unix.Close(fd)
 
-	// after replaces /workspace by a link to target, then runs script there.
-	after := func(t *testing.T, target, script string) (Output, error) {
+	const tool = "#!/bin/sh\necho a program of the host\n"
+	if err := os.WriteFile(filepath.Join(host, "tool"), []byte(tool), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// after runs setup as the first command of a session, then argv as the
+	// second one, in /workspace.
+	after := func(t *testing.T, setup string, argv ...string) (Output, error) {
 		p := policy.Default()
 		p.Filesystem.ReadOnlyRoot = false
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -56,25 +63,35 @@ func TestALinkInThePlaceOfTheWorkingDirectory(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { s.Stop(context.Background()) })
-		o := runOK(t, s, "sh", "-c", fmt.Sprintf("cd / && mkdir /elsewhere && rmdir /workspace && ln -s %s /workspace", target))
+		o := runOK(t, s, "sh", "-c", setup)
 		if o.Result.ExitCode != 0 {
 			t.Fatalf("the link was not made: exit %d, stderr %q", o.Result.ExitCode, o.Result.Stderr)
 		}
-		return s.Run(ctx, []string{"sh", "-c", script})
+		return s.Run(ctx, argv)
 	}
+	replaced := "cd / && mkdir /elsewhere && rmdir /workspace && ln -s %s /workspace"
 	t.Run("in the sandbox", func(t *testing.T) {
-		o, err := after(t, "/elsewhere", "pwd")
+		o, err := after(t, fmt.Sprintf(replaced, "/elsewhere"), "sh", "-c", "pwd")
 		if err != nil || strings.TrimSpace(string(o.Result.Stdout)) != "/elsewhere" {
 			t.Errorf("stdout %q, stderr %q, err %v", o.Result.Stdout, o.Result.Stderr, err)
 		}
 	})
 	t.Run("on the host", func(t *testing.T) {
-		o, err := after(t, fmt.Sprintf("/proc/self/fd/%d", fd), "cat marker")
+		o, err := after(t, fmt.Sprintf(replaced, fmt.Sprintf("/proc/self/fd/%d", fd)), "sh", "-c", "cat marker")
 		if err == nil {
 			t.Error("the command started")
 		}
 		if strings.Contains(string(o.Result.Stdout), secret) {
 			t.Error("the command read a file of the host")
+		}
+	})
+	// argv[0] is resolved before the execve closes anything: only an init that
+	// never had the descriptor refuses it. A script would fail later anyway,
+	// when its interpreter opens it: the error is what tells the two apart.
+	t.Run("a program of the host", func(t *testing.T) {
+		o, err := after(t, fmt.Sprintf("ln -s /proc/self/fd/%d /tools", fd), "/tools/tool")
+		if err == nil {
+			t.Errorf("the command started: exit %d, stdout %q, stderr %q", o.Result.ExitCode, o.Result.Stdout, o.Result.Stderr)
 		}
 	})
 }
