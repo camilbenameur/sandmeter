@@ -24,12 +24,15 @@ name: release
 # back is outside the repository and must be set by its owner before the
 # first release:
 #   - a tag ruleset that lets only the maintainers create tags matching v*;
-#   - the environment "release" below, with required reviewers;
-#   - a ruleset of main that requires the check "ci-ok" of ci.yml.
+#   - the environment "release" below, with required reviewers.
 # The first checks below, that the tagged commit is on main and that the
 # continuous integration passed on it, catch a tag put on the wrong commit
 # by mistake. They do not stop a copy of this file that leaves them out, and
 # neither does the environment: only the tag ruleset does.
+#
+# The owner is also to set, for main itself, a ruleset that requires the
+# check "ci-ok" of ci.yml, so that a change which fails does not reach main.
+# It holds nothing back on another branch.
 
 on:
   push:
