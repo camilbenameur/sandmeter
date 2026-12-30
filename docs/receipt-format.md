@@ -237,8 +237,10 @@ sandmeter's verifier refuses a validly signed payload that is not in it.
 This is the output of Go's `encoding/json` for the structs in `receipt/v2types.go`. The strictness has a
 purpose: with one encoding there is no payload that two verifiers read differently (a repeated key, a key in
 another case, a `null` for a number are all refused), and a verifier can test for it by encoding what it
-decoded and comparing bytes. A verifier that does not re-encode must still refuse a member it does not know, a
-member that is missing or repeated, and a `null` where the table has none.
+decoded and comparing bytes. That comparison does not settle `policy`: a verifier that keeps its bytes as they
+arrived writes them back unchanged, so it checks them on their own, and refuses a key twice in an object and an
+escape that is not in the list above. A verifier that does not re-encode must still refuse a member it does not
+know, a member that is missing or repeated, and a `null` where the table has none.
 
 ### 5.2 Three values, never a zero that means "unknown"
 
