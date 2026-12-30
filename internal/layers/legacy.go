@@ -404,5 +404,16 @@ func (s *Stack) Close() error {
 		}
 		s.mounted = false
 	}
+	if s.dir == "" {
+		return nil // never created: the names below would be of the current directory
+	}
+	// rw and snap hold what the sandbox wrote, and are removed first, each as
+	// a tree of its own. RemoveTree moves a directory that lies too deep to
+	// the top of the tree it removes, and it stays there if the removal stops:
+	// that top must be a directory that no other user may enter, which the
+	// session directory is not.
+	if err := errors.Join(removeTree(s.path("rw")), removeTree(s.path("snap"))); err != nil {
+		return err
+	}
 	return removeTree(s.path())
 }

@@ -4,6 +4,7 @@ package layers
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -179,6 +180,78 @@ func TestAFailedMountIsRolledBack(t *testing.T) {
 	checkUntouched(t, s, s.Restore("s1"))
 	if s.parent != "" {
 		t.Errorf("restore: parent %q", s.parent)
+	}
+}
+
+// RemoveTree moves what lies too deep to the top of the tree it removes. Close
+// keeps that top inside rw and snap, which no other user may enter, also when
+// the removal stops half-way.
+func TestAHalfDoneCloseMovesNothingOfTheSandboxIntoTheSessionDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("needs a removal that is refused, which root's are not")
+	}
+	s := unmountedStack(t, 1)
+	// The upper layer and a snapshot, each deeper than RemoveTree holds open,
+	// with at the end a directory that it cannot empty.
+	for _, root := range []string{s.upper(), s.path("snap", "s1")} {
+		locked := filepath.Join(root, strings.Repeat("d/", 40), "locked")
+		if err := os.MkdirAll(locked, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(locked, "tool"), []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(locked, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unlock := func() {
+		_ = filepath.WalkDir(s.dir, func(p string, d fs.DirEntry, _ error) error {
+			if d != nil && d.IsDir() {
+				_ = os.Chmod(p, 0o755)
+			}
+			return nil
+		})
+	}
+	t.Cleanup(unlock)
+
+	if err := s.Close(); err == nil {
+		t.Fatal("want an error")
+	}
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !slices.Contains([]string{"base", "rw", "snap", "merged"}, e.Name()) {
+			t.Errorf("%s was moved into the session directory", e.Name())
+		}
+	}
+
+	unlock()
+	if err := s.Close(); err != nil {
+		t.Errorf("the next call: %v", err)
+	}
+	if _, err := os.Lstat(s.dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the session directory is still there: %v", err)
+	}
+}
+
+// A Stack that was never created owns no rw or snap of the current directory.
+func TestCloseOfAZeroStackRemovesNothing(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, d := range []string{"rw", "snap"} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := (&Stack{}).Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"rw", "snap"} {
+		if _, err := os.Stat(d); err != nil {
+			t.Errorf("Close removed it: %v", err)
+		}
 	}
 }
 
