@@ -17,10 +17,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -294,6 +296,9 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 	if err := ctx.Err(); err != nil {
 		return res, fmt.Errorf("gvisor: not started: %w", err)
 	}
+	if err := checkBinds(s.spec, s.stack.Merged()); err != nil {
+		return res, err
+	}
 	s.execs++
 	name := fmt.Sprintf("%s-%d", s.id, s.execs)
 	opts := s.b.opts
@@ -364,16 +369,37 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		"--overlay2", "none", // writes must reach our overlay so the diff sees them
 		"--oci-seccomp",
 	}
-	stdout := &iox.LimitedBuffer{Limit: opts.OutputLimit}
-	stderr := &iox.LimitedBuffer{Limit: opts.OutputLimit}
-	cmd := exec.Command(s.b.path, append(global, "run", "--bundle", bundle, name)...)
-	cmd.Stdout, cmd.Stderr = stdout, stderr
-	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL, Setsid: true}
 	cleanups = append(cleanups, func() {
 		// With --force, a container that runsc does not know is not an error.
 		s.removed(exec.Command(s.b.path, append(global, "delete", "--force", name)...).Run())
 	})
+	if res, err = s.runRunsc(ctx, global, bundle, name, cg); err != nil {
+		return res, err
+	}
+	if pair != nil {
+		conns, err := netpolicy.Attempts(context.Background(), pair.Table)
+		if err != nil {
+			return res, fmt.Errorf("gvisor: read connection log: %w", err)
+		}
+		res.Connections = conns
+	}
+	return res, nil
+}
+
+// runRunsc runs the container name of bundle, whose processes are in the group
+// cg, and waits for its end. The error is a failure of runsc, not of the
+// command, and leaves in res what was printed until then.
+func (s *Sandbox) runRunsc(ctx context.Context, global []string, bundle, name string, cg *cgroup.Group) (res sandbox.Result, err error) {
+	stdout := &iox.LimitedBuffer{Limit: s.b.opts.OutputLimit}
+	stderr := &iox.LimitedBuffer{Limit: s.b.opts.OutputLimit}
+	// stderr keeps its start. A runsc that left no trace of its failure says
+	// why at the end.
+	lastOutput := iox.NewHeadTail(0, maxMessage)
+	args := slices.Concat(global, endingFlags(bundle), []string{"run", "--bundle", bundle, name})
+	cmd := exec.Command(s.b.path, args...)
+	cmd.Stdout, cmd.Stderr = stdout, io.MultiWriter(stderr, lastOutput)
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL, Setsid: true}
 
 	kill := func() {
 		// Bounded: the caller waits for this call before it looks at the
@@ -418,13 +444,10 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		res.Killed = "oom"
 	case ctx.Err() != nil:
 		res.Killed = "cancelled"
-	}
-	if pair != nil {
-		conns, err := netpolicy.Attempts(context.Background(), pair.Table)
-		if err != nil {
-			return res, fmt.Errorf("gvisor: read connection log: %w", err)
+	default:
+		if err := checkEnding(bundle, res, lastOutput.Kept()); err != nil {
+			return res, err
 		}
-		res.Connections = conns
 	}
 	return res, nil
 }
@@ -513,6 +536,35 @@ func newNamedNetns(name string) (netns.NsHandle, error) {
 	return ns, nil
 }
 
+// binds names the directories of the root that get a mount of their own: the
+// ones that stay writable when the root is not, and /tmp in any case. runsc
+// puts a tmpfs on an empty /tmp that nothing is mounted on, and what a command
+// writes there is lost when it ends: neither the diff, nor a snapshot, nor the
+// next command would see it.
+func binds(spec sandbox.Spec) []string {
+	if spec.ReadOnlyRoot {
+		return []string{"tmp", "workspace"}
+	}
+	return []string{"tmp"}
+}
+
+// checkBinds refuses a source that is not a directory. The host resolves it,
+// in a tree that earlier commands wrote: a link would mount what it names on
+// the host.
+func checkBinds(spec sandbox.Spec, rootfs string) error {
+	for _, d := range binds(spec) {
+		src := filepath.Join(rootfs, d)
+		fi, err := os.Lstat(src)
+		if err != nil {
+			return fmt.Errorf("gvisor: %w", err)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("gvisor: %s is not a directory", src)
+		}
+	}
+	return nil
+}
+
 // ociConfig builds the OCI runtime spec for one command.
 func ociConfig(spec sandbox.Spec, rootfs string, argv []string, cgroupsPath, netnsPath string) ([]byte, error) {
 	caps := []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL",
@@ -534,13 +586,11 @@ func ociConfig(spec sandbox.Spec, rootfs string, argv []string, cgroupsPath, net
 		{"destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": []string{"nosuid", "strictatime", "mode=755", "size=65536k"}},
 		{"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": []string{"nosuid", "noexec", "nodev", "ro"}},
 	}
-	if spec.ReadOnlyRoot {
-		for _, d := range []string{"tmp", "workspace"} {
-			mounts = append(mounts, map[string]any{
-				"destination": "/" + d, "type": "bind", "source": filepath.Join(rootfs, d),
-				"options": []string{"rbind", "rw", "nodev"},
-			})
-		}
+	for _, d := range binds(spec) {
+		mounts = append(mounts, map[string]any{
+			"destination": "/" + d, "type": "bind", "source": filepath.Join(rootfs, d),
+			"options": []string{"rbind", "rw", "nodev"},
+		})
 	}
 	namespaces := []map[string]string{{"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}}
 	if netnsPath != "" {
@@ -550,7 +600,9 @@ func ociConfig(spec sandbox.Spec, rootfs string, argv []string, cgroupsPath, net
 	}
 	resources := map[string]any{}
 	if l := spec.Limits; l.MemoryBytes > 0 {
-		resources["memory"] = map[string]int64{"limit": l.MemoryBytes, "swap": l.MemoryBytes}
+		// No swap limit: cgroup.New has set it on the group, where the host
+		// can. runsc would write it again, and fail where the host cannot.
+		resources["memory"] = map[string]int64{"limit": l.MemoryBytes}
 	}
 	if l := spec.Limits; l.CPU > 0 {
 		resources["cpu"] = map[string]int64{"quota": int64(l.CPU*100000 + 0.5), "period": 100000}

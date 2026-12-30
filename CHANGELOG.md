@@ -80,6 +80,19 @@ sandmeter has not been audited by a third party.
   names the cause, without a receipt: `run` exits 125. It used to exit with
   whatever the preparation ended with, 124 at the time limit. `replay` fails on
   a receipt that was made that way.
+- Under the gVisor backend with `read_only_root = false`, what a command
+  writes to `/tmp` is kept like the rest of the root: it is in the diff and in
+  a snapshot, and the next command sees it. It used to disappear with the
+  command. A receipt made before this change by a command that wrote there
+  replays with a different diff.
+- Under the gVisor backend, a failure of `runsc` itself, such as a program that
+  is not in the image, is an error with no receipt, and `run` exits 125. It
+  used to be signed as a command that ended with status 128 or 2. The death of
+  the gVisor kernel under a running command is an error too, unless the command
+  had reached the `pids` limit.
+- The gVisor backend no longer asks `runsc` to limit swap: the control group
+  it hands over has the limit already. On a host without swap accounting,
+  that request could fail every command of a policy with a memory limit.
 - `check` says "accepts" and lists the notes of the backend when there are
   some (no root, no `runsc`, no swap accounting).
 - The summary of a receipt with network mode `none` says that nothing recorded
