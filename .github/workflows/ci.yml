@@ -25,9 +25,13 @@ on:
 permissions:
   contents: read
 
-# A newer push to a branch replaces the run of the older one. Runs on main
-# are never cancelled: each of its commits has a result. The trigger is part
-# of the group so that the daily run does not wait behind a push.
+# A newer push to a branch replaces the run of the older one. A run on main
+# that has started is never cancelled. Not every commit of main has a result
+# for all that: a push of several commits is one run, for the last of them,
+# and a run that still waits for its turn is cancelled when a newer one joins
+# it. packaging/ci/ci-passed.sh holds a release to a commit that has one. The
+# trigger is part of the group so that the daily run does not wait behind a
+# push.
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}

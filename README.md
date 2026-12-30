@@ -215,9 +215,12 @@ Full threat model: [docs/threat-model.md](docs/threat-model.md).
 
 ## Install from a release
 
-Releases are alpha prereleases (the first is `v0.1.0-alpha.1`; see
-[CHANGELOG.md](CHANGELOG.md)) for Linux on amd64 and arm64. Each one
-publishes, on the [releases page](https://github.com/camilbenameur/sandmeter/releases):
+Releases are listed on the
+[releases page](https://github.com/camilbenameur/sandmeter/releases). While
+that page is empty, none has been published: build from a clone, as in the
+next section. The first is the alpha prerelease `v0.1.0-alpha.1`; what it
+holds is in [CHANGELOG.md](CHANGELOG.md). Each release has, for Linux on
+amd64 and arm64:
 
 | File | What |
 |---|---|

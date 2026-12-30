@@ -25,10 +25,14 @@ name: release
 # first release:
 #   - a tag ruleset that lets only the maintainers create tags matching v*;
 #   - the environment "release" below, with required reviewers.
-# The check of the first step, that the tagged commit is on main, catches a
-# tag put on the wrong commit by mistake. It does not stop a copy of this
-# file that leaves the step out, and neither does the environment: only the
-# tag ruleset does.
+# The first checks below, that the tagged commit is on main and that the
+# continuous integration passed on it, catch a tag put on the wrong commit
+# by mistake. They do not stop a copy of this file that leaves them out, and
+# neither does the environment: only the tag ruleset does.
+#
+# The owner is also to set, for main itself, a ruleset that requires the
+# check "ci-ok" of ci.yml, so that a change which fails does not reach main.
+# It holds nothing back on another branch.
 
 on:
   push:
@@ -54,6 +58,7 @@ jobs:
       contents: write # create the draft release and upload its files
       id-token: write # the identity cosign and the attestation sign with
       attestations: write # store the provenance attestation
+      actions: read # read the result of ci.yml on the tagged commit
     steps:
       - name: Check out the tagged commit with its history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -71,6 +76,16 @@ jobs:
             exit 1
           fi
 
+      # Invariant: a release is made from a commit that the continuous
+      # integration passed on, as a commit of main: the root tests and the
+      # escape suite run there and not here. A tag pushed right after a merge
+      # is refused until that run has ended; run this job again then.
+      - name: Refuse a commit the continuous integration did not pass on
+        if: github.event_name == 'push'
+        run: packaging/ci/ci-passed.sh "$GITHUB_SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
       - name: Install the Go toolchain that go.mod names
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -83,10 +98,10 @@ jobs:
         with:
           cosign-release: v3.1.4
 
-      - name: Install syft
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
-        with:
-          syft-version: v1.57.2
+      - name: Install syft (a pinned release, checked against a committed checksum)
+        run: |
+          packaging/ci/install-syft.sh "$RUNNER_TEMP/syft"
+          echo "$RUNNER_TEMP/syft" >> "$GITHUB_PATH"
 
       # --- a version tag: the release ---------------------------------------
 
@@ -98,24 +113,30 @@ jobs:
         if: github.event_name == 'push'
         run: packaging/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/release-notes.md"
 
-      - name: Build, sign the checksums and draft the release
+      - name: Build the files of the release; nothing is signed or published
         if: github.event_name == 'push'
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: v2.20.2
-          args: release --clean --release-notes ${{ runner.temp }}/release-notes.md
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          args: release --clean --skip=sign,publish
 
       # The same assertions as on every push, made on the files that were
-      # just built and are about to be attested: static binaries that
-      # report this version, the exact file lists, no setuid bit, no
-      # maintainer script, notices that match. The draft release already
-      # holds the files when this fails: delete the draft, and fix the
-      # cause before the tag is made again. Nothing is attested.
-      - name: Check the built files before they are attested
+      # just built and are about to be signed: static binaries that report
+      # this version, the exact file lists, no setuid bit, no maintainer
+      # script, notices that match. When this fails nothing is signed,
+      # attested or drafted. If the cause is in the tree, fix it on main and
+      # release the next version: a version tag is never moved or made again,
+      # and the tag ruleset refuses it.
+      - name: Check the built files before they are signed
         if: github.event_name == 'push'
         run: packaging/ci/snapshot.sh --check-only dist
+
+      # Keyless, with the identity of this workflow: certificate and
+      # signature in one bundle. The checksum file lists every archive,
+      # package and SBOM, so this one signature covers them all.
+      - name: Sign the checksum file
+        if: github.event_name == 'push'
+        run: cosign sign-blob --yes --bundle dist/checksums.txt.sigstore.json dist/checksums.txt
 
       - name: Attest the provenance of every file the checksum file lists
         if: github.event_name == 'push'
@@ -131,7 +152,19 @@ jobs:
           # The same repository as the script's own, except in a rehearsal.
           SANDMETER_VERIFY_REPO: ${{ github.repository }}
 
+      - name: Draft the release with the files that were verified
+        if: github.event_name == 'push'
+        run: packaging/ci/draft-release.sh "$GITHUB_REF_NAME" dist "$RUNNER_TEMP/release-notes.md"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
       # --- started by hand: a dry run ---------------------------------------
+
+      - name: Say whether the continuous integration passed on this commit
+        if: github.event_name == 'workflow_dispatch'
+        run: packaging/ci/ci-passed.sh --report "$GITHUB_SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Say what would stop a release of this commit
         if: github.event_name == 'workflow_dispatch'
