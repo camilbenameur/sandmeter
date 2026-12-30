@@ -176,7 +176,7 @@ start() {
   pid=$(cat "$work/pid")
   worker=$(pgrep -P "$pid" || true)
   if [ "$(wc -w <<< "$worker")" -ne 1 ]; then
-    fail "the client has not one child, its worker, but \"$worker\" (a client that is already in a mount namespace of its own starts none)"
+    fail "the client has not one child, its worker, but \"$worker\""
   fi
 }
 

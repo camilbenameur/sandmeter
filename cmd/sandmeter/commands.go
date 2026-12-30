@@ -21,10 +21,11 @@ import (
 )
 
 // startWorker makes root go on as a process of its own, the worker, in a mount
-// namespace of its own: what the worker mounts never shows on the host and
-// goes with it, however it ends. In the process that calls it first it does
-// not return. The tests replace it.
-var startWorker = fsx.EnterPrivateMountNS
+// namespace of its own: what the worker mounts never shows outside it and
+// goes with it, however it ends, and the namespace of the caller is left as
+// it is. In the process that calls it first it does not return. The tests
+// replace it.
+var startWorker = fsx.EnterOwnMountNS
 
 // cmdRun marks every failure of its own, so that "run" does not end with a
 // status the command could be read to have returned.

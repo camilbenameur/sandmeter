@@ -19,6 +19,7 @@ import (
 // nsHost is a mountNSHost whose answers the test sets and whose calls it
 // records.
 type nsHost struct {
+	own        bool
 	euid       int
 	private    bool
 	privateErr error
@@ -35,6 +36,7 @@ type nsHost struct {
 
 func (n *nsHost) host() mountNSHost {
 	return mountNSHost{
+		own:     n.own,
 		euid:    func() int { return n.euid },
 		private: func() (bool, error) { n.calls = append(n.calls, "private"); return n.private, n.privateErr },
 		getenv: func(key string) string {
@@ -67,6 +69,14 @@ func TestEnterPrivateMountNS(t *testing.T) {
 			h: nsHost{euid: 1000}, wantExit: -1},
 		{name: "root, already in a namespace of its own: cut the propagation, which may be shared",
 			h: nsHost{private: true}, wantCalls: "private slave", wantExit: -1},
+		{name: "own namespace asked in one that is not the host's: a new one, and the caller's is left as it is",
+			h: nsHost{own: true, private: true, reexecCode: 3}, wantCalls: "private reexec exit", wantExit: 3},
+		{name: "own namespace asked in the host's",
+			h: nsHost{own: true}, wantCalls: "private reexec exit", wantExit: 0},
+		{name: "own namespace asked, the second process: cut the propagation and go on",
+			h: nsHost{own: true, guard: "1", private: true}, wantCalls: "private slave unsetenv " + guardEnv, wantExit: -1},
+		{name: "own namespace asked by a plain user: nothing to do",
+			h: nsHost{own: true, euid: 1000}, wantExit: -1},
 		{name: "root in a namespace of its own that cannot be cut from the host's",
 			h: nsHost{private: true, slaveErr: boom}, wantCalls: "private slave", wantErr: "boom", wantExit: -1},
 		{name: "started by socket activation in the host's namespace: no new process id",

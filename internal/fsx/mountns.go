@@ -94,8 +94,22 @@ const guardEnv = "SANDMETER_PRIVATE_MOUNT_NS"
 // Invariant: the function returns nil as root only in a mount namespace
 // that is not the host's. A new process that finds itself in the host's
 // namespace after all returns an error and never starts a third.
-func EnterPrivateMountNS() error {
-	return enterPrivateMountNS(mountNSHost{
+func EnterPrivateMountNS() error { return enterPrivateMountNS(thisProcess()) }
+
+// EnterOwnMountNS is EnterPrivateMountNS for a command that a caller runs
+// and that must leave the caller's mount namespace as it is: in another
+// namespace than process 1's too it starts the program again in a new one,
+// and cuts the propagation there only. It is not for a program that was
+// handed sockets.
+func EnterOwnMountNS() error {
+	h := thisProcess()
+	h.own = true
+	return enterPrivateMountNS(h)
+}
+
+// thisProcess is the mountNSHost that asks the kernel.
+func thisProcess() mountNSHost {
+	return mountNSHost{
 		euid:      os.Geteuid,
 		private:   InPrivateMountNS,
 		getenv:    os.Getenv,
@@ -104,12 +118,14 @@ func EnterPrivateMountNS() error {
 		makeSlave: func() error { return unix.Mount("", "/", "", unix.MS_REC|unix.MS_SLAVE, "") },
 		reexec:    reexecInNewMountNS,
 		exit:      os.Exit,
-	})
+	}
 }
 
 // mountNSHost is what EnterPrivateMountNS asks of the process and the
 // kernel. The tests replace it.
 type mountNSHost struct {
+	// own asks for a new namespace also outside the host's: EnterOwnMountNS.
+	own       bool
 	euid      func() int
 	private   func() (bool, error)
 	getenv    func(string) string
@@ -146,7 +162,7 @@ func enterPrivateMountNS(h mountNSHost) error {
 		}
 		return nil
 	}
-	if private {
+	if private && !h.own {
 		// Made by whoever started this process, and not necessarily made of
 		// slaves.
 		if err := h.makeSlave(); err != nil {
@@ -154,7 +170,7 @@ func enterPrivateMountNS(h mountNSHost) error {
 		}
 		return nil
 	}
-	if lp := h.getenv("LISTEN_PID"); lp != "" && lp == strconv.Itoa(h.pid()) {
+	if lp := h.getenv("LISTEN_PID"); !private && lp != "" && lp == strconv.Itoa(h.pid()) {
 		return errors.New("enter a private mount namespace: this process was started by socket activation (LISTEN_PID is its own process id) in the mount namespace of the host, and starting it again in a new namespace would change its process id and lose the sockets it was handed. Give the service its own mount namespace in its unit (PrivateMounts=yes), or start it without socket activation")
 	}
 	code, err := h.reexec()

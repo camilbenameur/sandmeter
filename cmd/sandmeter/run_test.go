@@ -6,11 +6,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/camilbenameur/sandmeter/internal/engine"
 	"github.com/camilbenameur/sandmeter/internal/exit"
+	"github.com/camilbenameur/sandmeter/internal/fsx"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/receipt"
 )
@@ -68,6 +70,13 @@ func TestRunExitsWithTheStatusOfTheCommand(t *testing.T) {
 		if rec.ExitCode != status {
 			t.Errorf("the receipt says exit %d, want %d", rec.ExitCode, status)
 		}
+	}
+}
+
+// Whatever mount namespace the caller of "run" is in, it is not the worker's.
+func TestTheWorkerHasAMountNamespaceOfItsOwn(t *testing.T) {
+	if reflect.ValueOf(startWorker).Pointer() != reflect.ValueOf(fsx.EnterOwnMountNS).Pointer() {
+		t.Error("run does not start its worker with fsx.EnterOwnMountNS")
 	}
 }
 
