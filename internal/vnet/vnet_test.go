@@ -159,7 +159,9 @@ func TestAFailedCloseKeepsTheClaim(t *testing.T) {
 			pair.Close()
 
 			c, err := claim.Abandoned(filepath.Join(state, "net", "0"))
-			defer c.Close()
+			if err == nil {
+				defer c.Close()
+			}
 			if tc.kept && err != nil {
 				t.Errorf("the claim after a failed Close: %v, want one that can be taken over", err)
 			}

@@ -108,7 +108,9 @@ func TestAStopKeepsTheClaimWhenACommandLeftSomething(t *testing.T) {
 				t.Fatal(err)
 			}
 			left, err := claim.Abandoned(lock)
-			defer left.Close()
+			if err == nil {
+				defer left.Close()
+			}
 			if tc.kept && err != nil {
 				t.Errorf("the claim after Stop: %v, want one that can be taken over", err)
 			}
