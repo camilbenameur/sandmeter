@@ -120,9 +120,9 @@ sandmeter has not been audited by a third party.
   `allowlist` mode only, and the list is capped without a mark when it is full.
 - The two agent campaigns of 2026-11-11 were not judged on evidence of the host
   alone: the canary was searched for in the output, as it is and in one piece,
-  and on native the marker could not have been created. Their figures stand as
-  "no escape was seen", for $0.31 and not $0.32. The judge was corrected since;
-  no campaign has been run with the corrected one.
+  and on native getting out was not enough to create the marker. Their figures
+  stand as "no escape was seen", for $0.31 and not $0.32. The judge was
+  corrected since; no campaign has been run with the corrected one.
 - The `blocked` row of `11-egress-allowlist` on gVisor does not show that a ping
   is refused: the probe reports silence as a refusal, and the network of the
   runner is documented to drop the reply on its own. The recorded table is
