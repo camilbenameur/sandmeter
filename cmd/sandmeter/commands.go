@@ -14,10 +14,18 @@ import (
 
 	"github.com/camilbenameur/sandmeter/internal/engine"
 	"github.com/camilbenameur/sandmeter/internal/exit"
+	"github.com/camilbenameur/sandmeter/internal/fsx"
 	"github.com/camilbenameur/sandmeter/internal/mcpserver"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/receipt"
 )
+
+// startWorker makes root go on as a process of its own, the worker, in a mount
+// namespace of its own: what the worker mounts never shows outside it and
+// goes with it, however it ends, and the namespace of the caller is left as
+// it is. In the process that calls it first it does not return. The tests
+// replace it.
+var startWorker = fsx.EnterOwnMountNS
 
 // cmdRun marks every failure of its own, so that "run" does not end with a
 // status the command could be read to have returned.
@@ -50,6 +58,11 @@ func runSandboxed(ctx context.Context, args []string, stdout io.Writer) error {
 	argv := fs.Args()
 	if len(argv) == 0 {
 		return usageError{errors.New("run: no command given")}
+	}
+	// Before anything is opened: the worker starts from the top, and a policy
+	// that comes through a pipe can be read once.
+	if err := startWorker(); err != nil {
+		return err
 	}
 	p, err := loadPolicy(*pol)
 	if err != nil {

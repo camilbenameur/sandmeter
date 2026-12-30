@@ -30,6 +30,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/camilbenameur/sandmeter/internal/cgroup"
+	"github.com/camilbenameur/sandmeter/internal/claim"
 	"github.com/camilbenameur/sandmeter/internal/iox"
 	"github.com/camilbenameur/sandmeter/internal/layers"
 	"github.com/camilbenameur/sandmeter/internal/layout"
@@ -138,7 +139,7 @@ func (b *Backend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox
 	if b.err != nil {
 		return nil, fmt.Errorf("gvisor: %w", b.err)
 	}
-	if os.Geteuid() != 0 {
+	if geteuid() != 0 {
 		return nil, errors.New("gvisor: must run as root")
 	}
 	if err := os.MkdirAll(b.opts.StateDir, 0o700); err != nil {
@@ -171,9 +172,14 @@ func (b *Backend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox
 		hosts = append(hosts, fmt.Sprintf("%s %s\n", h.IP, h.Name)...)
 	}
 	var err error
-	s.stack, err = layers.New(s.dir, spec.Layers, b.opts.IDShift, hosts)
+	// Before the first thing on the host that a killed process would leave.
+	s.claim, err = claim.Take(s.dir + ".lock")
 	if err != nil {
 		return nil, fmt.Errorf("gvisor: %w", err)
+	}
+	s.stack, err = newStack(s.dir, spec.Layers, b.opts.IDShift, hosts)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("gvisor: %w", err), s.claim.Release())
 	}
 	return s, nil
 }
@@ -185,6 +191,7 @@ type Sandbox struct {
 	id    string
 	spec  sandbox.Spec
 	dir   string
+	claim *claim.Claim // held for as long as the sandbox has anything on the host
 	stack *layers.Stack
 	dests []netpolicy.Dest
 	hosts []netpolicy.HostEntry
@@ -193,7 +200,25 @@ type Sandbox struct {
 	execs   int
 	closing bool // Stop was called: nothing runs on the filesystem again
 	closed  bool // the filesystem was released
+	// left: a command could not remove something it made on the host. The
+	// claim then stays, for "sandmeterd gc".
+	left bool
 }
+
+// removed takes note of the outcome of one removal. The caller holds s.mu.
+func (s *Sandbox) removed(err error) {
+	if err != nil {
+		s.left = true
+	}
+}
+
+// newCgroup is cgroup.New, newStack is layers.New and geteuid is os.Geteuid.
+// The tests replace them.
+var (
+	newCgroup = cgroup.New
+	newStack  = layers.New
+	geteuid   = os.Geteuid
+)
 
 // ID returns the sandbox ID.
 func (s *Sandbox) ID() string { return s.id }
@@ -249,7 +274,10 @@ func (s *Sandbox) Stop(ctx context.Context) error {
 		return err
 	}
 	s.closed = true
-	return nil
+	if s.left {
+		return s.claim.Close()
+	}
+	return s.claim.Release()
 }
 
 // Exec runs argv in a new runsc sandbox on top of the filesystem.
@@ -292,7 +320,7 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		if err != nil {
 			return res, fmt.Errorf("gvisor: %w", err)
 		}
-		cleanups = append(cleanups, func() { netns.DeleteNamed(nsName) })
+		cleanups = append(cleanups, func() { s.removed(netns.DeleteNamed(nsName)) })
 		pair, err = vnet.Setup(ctx, opts.StateDir, ns, s.dests)
 		ns.Close()
 		if err != nil {
@@ -308,14 +336,14 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 	}
 	// Create the group ourselves, with the limits, and hand its path to runsc:
 	// the counters are then read from a group we know the Sentry ran in.
-	cg, err := cgroup.New(opts.CgroupParent, name, s.spec.Limits)
+	cg, err := newCgroup(opts.CgroupParent, name, s.spec.Limits)
 	if err != nil {
 		return res, fmt.Errorf("gvisor: %w", err)
 	}
 	cleanups = append(cleanups, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		cg.Remove(ctx)
+		s.removed(cg.Remove(ctx))
 	})
 	cfg, err := ociConfig(s.spec, s.stack.Merged(), argv, "/"+cgRel, nsPath)
 	if err != nil {
@@ -343,7 +371,8 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL, Setsid: true}
 	cleanups = append(cleanups, func() {
-		exec.Command(s.b.path, append(global, "delete", "--force", name)...).Run()
+		// With --force, a container that runsc does not know is not an error.
+		s.removed(exec.Command(s.b.path, append(global, "delete", "--force", name)...).Run())
 	})
 
 	kill := func() {

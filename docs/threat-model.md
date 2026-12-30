@@ -88,7 +88,9 @@ What follows from it:
 
 In this version: not held. Every command needs root, state lives under `/run`
 in directories other users can traverse, and receipts are written
-world-readable under predictable names.
+world-readable under predictable names. Only `sandmeter run` keeps its mounts
+in a mount namespace of its own: the MCP server, `replay` and `escape` mount in
+the host's.
 
 ### The network position
 
@@ -207,7 +209,8 @@ snapshot renames, cleanup) is a host compromise. Run it on a throwaway VM.
 - No disk quota on the writable layer.
 - Under the gVisor backend the Sentry and the gofer are host root: a compromise
   of the Sentry does not land on an unprivileged uid.
-- Stale network lock files after a crash are not reclaimed.
+- What a killed sandmeter leaves stays on the host until root runs
+  `sandmeterd gc`, which nothing does by itself.
 - No per-sandbox user namespace ranges: all sandboxes share host uids
   1879048192-1879113727, so two concurrent sandboxes could signal each other's processes
   if they could see them (PID namespaces prevent seeing them).

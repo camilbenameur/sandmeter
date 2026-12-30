@@ -6,11 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
+	"github.com/camilbenameur/sandmeter/internal/cgroup"
+	"github.com/camilbenameur/sandmeter/internal/claim"
 	"github.com/camilbenameur/sandmeter/internal/layers"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/internal/seccomp"
@@ -22,6 +26,11 @@ func TestAFailedStopCanBeRetried(t *testing.T) {
 	}
 	ctx := context.Background()
 	s := &Sandbox{b: &Backend{opts: Options{StateDir: t.TempDir()}}, stack: &layers.Stack{}}
+	lock := filepath.Join(s.b.opts.StateDir, "g000000000001.lock")
+	var err error
+	if s.claim, err = claim.Take(lock); err != nil {
+		t.Fatal(err)
+	}
 	nullNetns := filepath.Join(s.b.opts.StateDir, "runsc", "null-netns")
 	if err := os.MkdirAll(nullNetns, 0o700); err != nil {
 		t.Fatal(err)
@@ -29,6 +38,10 @@ func TestAFailedStopCanBeRetried(t *testing.T) {
 	for range 2 {
 		if err := s.Stop(ctx); err == nil {
 			t.Fatal("the refused unmount was not reported")
+		}
+		// What is left still has an owner.
+		if _, err := claim.Abandoned(lock); !errors.Is(err, claim.ErrHeld) {
+			t.Errorf("the claim after a failed Stop: %v, want ErrHeld", err)
 		}
 	}
 	if _, err := s.Exec(ctx, []string{"true"}); err == nil {
@@ -39,6 +52,72 @@ func TestAFailedStopCanBeRetried(t *testing.T) {
 	}
 	if err := s.Stop(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := claim.Abandoned(lock); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the claim after Stop: %v, want none", err)
+	}
+}
+
+// A command that could not remove what it made on the host leaves the claim
+// behind, so that "sandmeterd gc" finds it.
+func TestAStopKeepsTheClaimWhenACommandLeftSomething(t *testing.T) {
+	ctx := context.Background()
+	t.Cleanup(func() { newCgroup = cgroup.New })
+	for _, tc := range []struct {
+		name string
+		// deleteStatus is what "runsc delete" ends with, and busy a control
+		// group that cannot be removed.
+		deleteStatus int
+		busy         bool
+		kept         bool
+	}{
+		{name: "everything removed"},
+		{name: "a container that runsc does not delete", deleteStatus: 1, kept: true},
+		{name: "a control group that stays", busy: true, kept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, group := t.TempDir(), filepath.Join(t.TempDir(), "group")
+			if err := os.Mkdir(group, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if tc.busy {
+				// A group with something in it cannot be removed.
+				if err := os.WriteFile(filepath.Join(group, "leftover"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			newCgroup = func(string, string, sandbox.Limits) (*cgroup.Group, error) {
+				return &cgroup.Group{Path: group}, nil
+			}
+			runsc := filepath.Join(dir, "runsc.sh")
+			stub := fmt.Sprintf("#!/bin/sh\ncase \" $* \" in *' delete '*) exit %d ;; esac\n", tc.deleteStatus)
+			if err := os.WriteFile(runsc, []byte(stub), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			b := &Backend{path: runsc, opts: Options{StateDir: dir, CgroupParent: cgroup.DefaultParent}}
+			s := &Sandbox{b: b, id: "g000000000001", dir: dir, stack: &layers.Stack{}}
+			lock := filepath.Join(t.TempDir(), "g000000000001.lock")
+			var err error
+			if s.claim, err = claim.Take(lock); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Exec(ctx, []string{"true"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Stop(ctx); err != nil {
+				t.Fatal(err)
+			}
+			left, err := claim.Abandoned(lock)
+			if err == nil {
+				defer left.Close()
+			}
+			if tc.kept && err != nil {
+				t.Errorf("the claim after Stop: %v, want one that can be taken over", err)
+			}
+			if !tc.kept && !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the claim after Stop: %v, want none", err)
+			}
+		})
 	}
 }
 

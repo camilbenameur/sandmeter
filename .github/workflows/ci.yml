@@ -355,8 +355,8 @@ jobs:
       - name: The suite left the host as it found it
         run: sudo bin/hoststate diff out/host-before.json
 
-  # Kill the client three ways in the middle of a command, collect, and
-  # compare the host; then two commands at once.
+  # End a command four ways and compare the host before and after the
+  # collector has run; then collect beside two live commands.
   kill-tests:
     name: kill-tests (${{ matrix.runner }})
     needs: package

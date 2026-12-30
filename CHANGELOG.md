@@ -15,7 +15,11 @@ sandmeter has not been audited by a third party.
 
 ### Added
 
-- Nothing yet.
+- `sudo sandmeterd gc` removes what a killed sandmeter left on the host:
+  processes, cgroups, mounts, network links, nftables tables and directories.
+  It can run beside live sandboxes. What 0.1.0-alpha.1 left is named and not
+  removed, because nothing says whether it is in use: a restart of the host
+  removes it.
 
 ### Changed
 
@@ -65,6 +69,12 @@ sandmeter has not been audited by a third party.
   of the process. `run` removes its sandbox before it prints anything.
 - Under the gVisor backend, a call that was cancelled before it started
   returns an error and no receipt.
+- `sandmeter run` does its work in a second `sandmeter` process, in a mount
+  namespace of its own, which gets the SIGINT, SIGQUIT, SIGTERM and SIGHUP sent
+  to the first and is killed with it. The filesystem of its sandbox no longer
+  shows among the mounts of the host, and is unmounted when `run` is killed.
+  Ctrl-Z stops the first process only: the second goes on, the time limit
+  still applies, and the output is printed when the command ends.
 - `check` says "accepts" and lists the notes of the backend when there are
   some (no root, no `runsc`, no swap accounting).
 - The summary of a receipt with network mode `none` says that nothing recorded
