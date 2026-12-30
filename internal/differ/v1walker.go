@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
@@ -36,11 +37,16 @@ var maxEntryBytes int64 = 32 << 20
 var (
 	// maxNames is the number of names of the upper that are examined.
 	maxNames = DefaultBudget().Scan
-	// maxDescriptors is the number of directories held open, over every
-	// layer. It has room for DefaultBudget().Depth levels of as many layers
-	// as the options of an overlay mount can name.
+	// maxDescriptors is the number of directories one walk holds open, over
+	// every layer. It has room for DefaultBudget().Depth levels of as many
+	// layers as the options of an overlay mount can name.
 	maxDescriptors int64 = 16384
 )
+
+// openDirs is the number of directories that the walks under way in this
+// process hold open between them. They share its limit on open files, so a
+// bound for each walk alone would let a few of them take every descriptor.
+var openDirs atomic.Int64
 
 var errLimit = errors.New("walk limit reached")
 
@@ -55,7 +61,7 @@ type differ struct {
 	encoded   int64  // size of the entries in out, against maxEntryBytes
 	names     int64  // names examined so far, against maxNames
 	open      int64  // descriptors held by the levels of the walk
-	maxOpen   int64  // maxDescriptors, lowered to what the process may open
+	room      int64  // what openDirs may reach, over every walk
 	truncated bool   // set when a bound left something out
 }
 
@@ -103,10 +109,12 @@ type v1dir struct {
 //     than DefaultBudget().PathBytes, is listed with Skipped set and is not
 //     entered: every entry in it would hold its whole path again. The same
 //     goes for a directory that the walk has no descriptor left for: it holds
-//     at most 16,384, less where the limit on open files is low. Truncated is
-//     set. Such an entry is marked "too_large": schema v1 is frozen and takes
-//     no value of its own for this. A file that cannot be opened because no
-//     descriptor is left is "unreadable", and sets Truncated too.
+//     at most 16,384, and the walks under way in one process share what its
+//     limit on open files leaves them, so a low limit cuts them sooner.
+//     Truncated is set. Such an entry is marked "too_large": schema v1 is
+//     frozen and takes no value of its own for this. A file that cannot be
+//     opened because no descriptor is left is "unreadable", and sets
+//     Truncated too.
 //
 // Walking also stops when ctx is done or after DefaultBudget().Scan names,
 // and sets Truncated.
@@ -145,8 +153,12 @@ func DiffUpperWith(ctx context.Context, upper string, lowers []string, limit int
 		ctx: ctx, xattrs: xattrs, limit: limit,
 		dirents: make([]byte, direntBatch),
 		open:    int64(1 + len(lowers)),
-		maxOpen: descriptorLimit(),
+		room:    descriptorRoom(),
 	}
+	// The roots are open whatever is left; the levels below leave room for them.
+	roots := d.open
+	openDirs.Add(roots)
+	defer openDirs.Add(-roots)
 
 	truncated := false
 	if err := d.walkRoot(root); err != nil {
@@ -179,15 +191,15 @@ func openV1Root(path string, mode int) (int, error) {
 	return openat(unix.AT_FDCWD, path, mode|unix.O_DIRECTORY)
 }
 
-// descriptorLimit is maxDescriptors, lowered where the process may not open
-// that many files and needs some of them for something else.
-func descriptorLimit() int64 {
+// descriptorRoom is how many directories the walks of the process may hold
+// open between them: what it may open, less what it needs for something else.
+func descriptorRoom() int64 {
 	soft, err := softOpenFiles()
 	if err != nil {
 		return maxDescriptors
 	}
 	files := int64(min(soft, math.MaxInt64))
-	return min(maxDescriptors, max(files/2, files-descriptorReserve))
+	return max(files/2, files-descriptorReserve)
 }
 
 // entriesHash is the diff hash a receipt signs. It is taken over the entries
@@ -319,15 +331,32 @@ func (d *differ) visit(dir *v1dir, name string) error {
 	return d.emit(e)
 }
 
-// outOfBounds reports whether the directory at p, a name of dir, is past a
-// bound of the walk. low is what the lowers have at that name.
-func (d *differ) outOfBounds(dir *v1dir, p string, low *unix.Stat_t) bool {
-	need := int64(2) // the directory, and a file read in it
-	if low != nil {
-		need += int64(len(dir.lowers))
-	}
+// outOfBounds reports whether the directory at p is deeper, or its path
+// longer, than the walk goes.
+func outOfBounds(p string) bool {
 	b := DefaultBudget()
-	return len(p) > b.PathBytes || strings.Count(p, "/")+1 > b.Depth || d.open+need > d.maxOpen
+	return len(p) > b.PathBytes || strings.Count(p, "/")+1 > b.Depth
+}
+
+// claim takes n descriptors for a level of the walk, and leaves one for a file
+// read in it. It takes nothing when the walk, or the walks of the process
+// together, have no such room.
+func (d *differ) claim(n int64) bool {
+	if d.open+n+1 > maxDescriptors {
+		return false
+	}
+	if openDirs.Add(n)+1 > d.room {
+		openDirs.Add(-n)
+		return false
+	}
+	d.open += n
+	return true
+}
+
+// release gives back descriptors that claim took.
+func (d *differ) release(n int64) {
+	d.open -= n
+	openDirs.Add(-n)
 }
 
 // notEntered lists a directory past a bound, even when a lower holds it: what
@@ -339,9 +368,15 @@ func (d *differ) notEntered(e receipt.Entry) error {
 }
 
 func (d *differ) visitDir(dir *v1dir, name string, st *unix.Stat_t, e receipt.Entry, low *unix.Stat_t) error {
-	if d.outOfBounds(dir, e.Path, low) {
+	// The directory, and each lower that may have it.
+	held := int64(1)
+	if low != nil {
+		held += int64(len(dir.lowers))
+	}
+	if outOfBounds(e.Path) || !d.claim(held) {
 		return d.notEntered(e)
 	}
+	defer func() { d.release(held) }()
 	// O_NOFOLLOW: a link swapped in since the name was examined is refused.
 	fd, err := openat(dir.fd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK)
 	if noDescriptor(err) {
@@ -373,6 +408,10 @@ func (d *differ) visitDir(dir *v1dir, name string, st *unix.Stat_t, e receipt.En
 			return fmt.Errorf("open lower dir %q: %w", e.Path, err)
 		}
 	}
+	// Give back what was claimed for the lowers that lack the directory.
+	opened := int64(1 + len(child.lowers))
+	d.release(held - opened)
+	held = opened
 	opaque := d.isOpaque(fd)
 	merged := low != nil && low.Mode&unix.S_IFMT == unix.S_IFDIR
 	if !merged || (!opaque && dirChanged(st, low)) {
@@ -387,9 +426,6 @@ func (d *differ) visitDir(dir *v1dir, name string, st *unix.Stat_t, e receipt.En
 			return err
 		}
 	}
-	held := int64(1 + len(child.lowers))
-	d.open += held
-	defer func() { d.open -= held }()
 	return d.walk(child, names)
 }
 

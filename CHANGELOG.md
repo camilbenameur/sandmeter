@@ -93,7 +93,8 @@ sandmeter has not been audited by a third party.
   root process busy with the diff of a command for a very long time. A name now
   costs the same at any depth. A diff examines at most 1,000,000 names and
   holds at most 16,384 directories open, fewer where the limit on open files is
-  low, and says `truncated` past that.
+  low, which the diffs computed at the same time then share, and says
+  `truncated` past that.
 - A policy file with a long table name could take gigabytes of memory to
   parse. A table name, or a key that holds a table or an array, is limited to
   64 bytes, any other key to 288, and the file to 256 KiB.

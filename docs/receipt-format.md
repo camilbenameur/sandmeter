@@ -869,7 +869,7 @@ of a directory.
 | `target` | string | A symlink target, verbatim. |
 | `path_escaped` | boolean | True when `path` holds the quoted form of a name that was not valid UTF-8. Absent when false. |
 | `target_escaped` | boolean | The same for `target`. Absent when false. |
-| `skipped` | string | `unreadable` or `too_large` when the entry was recorded without content; `too_large` also marks a directory that was not entered, because it is deeper than 128 levels, its path is longer than 4,096 bytes or the walk held as many directories open as it may. Absent otherwise. |
+| `skipped` | string | `unreadable` or `too_large` when the entry was recorded without content; `too_large` also marks a directory that was not entered, because it is deeper than 128 levels, its path is longer than 4,096 bytes, or the diff held as many directories open as it may, or the diffs computed at the same time held, between them, as many as the limit on open files of the process leaves them. Absent otherwise. |
 
 <!-- members: ConnectionV1 -->
 | Member | Type | Meaning |

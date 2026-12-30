@@ -196,3 +196,47 @@ func TestDiffUpperWithNoDescriptorLeft(t *testing.T) {
 		})
 	}
 }
+
+// onGet is an XattrReader that calls a function each time the walk asks for a
+// mark, which it does once in every directory it enters.
+type onGet func()
+
+func (f onGet) Get(int, string, []byte) (int, error) { f(); return 0, unix.ENODATA }
+func (onGet) List(int, []byte) (int, error)          { return 0, nil }
+
+// The walks of a process share its limit on open files. A walk that runs while
+// another holds most of it stops sooner and says so, and has the whole of it
+// again once the other has ended.
+func TestDiffUpperWalksShareTheDescriptors(t *testing.T) {
+	var old unix.Rlimit
+	must(t, unix.Getrlimit(unix.RLIMIT_NOFILE, &old))
+	t.Cleanup(func() { must(t, unix.Setrlimit(unix.RLIMIT_NOFILE, &old)) })
+	// Under a limit of 64 open files, the walks have 32 between them.
+	must(t, unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: 64, Max: old.Max}))
+
+	first, second := t.TempDir(), t.TempDir()
+	mkdir(t, first, strings.Repeat("d/", 25), 0o755)
+	mkdir(t, second, strings.Repeat("d/", 10), 0o755)
+
+	entered := 0
+	var during receipt.Diff
+	d, err := DiffUpperWith(t.Context(), first, nil, 0, onGet(func() {
+		if entered++; entered == 25 {
+			var err error
+			during, err = DiffUpper(t.Context(), second, nil, 0)
+			must(t, err)
+		}
+	}))
+	must(t, err)
+	if d.Truncated || len(d.Entries) != 25 {
+		t.Errorf("the first walk: truncated %v with %d entries, want 25 in a complete diff", d.Truncated, len(d.Entries))
+	}
+	if !during.Truncated {
+		t.Errorf("the walk beside it, with %d entries, is not truncated", len(during.Entries))
+	}
+	after, err := DiffUpper(t.Context(), second, nil, 0)
+	must(t, err)
+	if after.Truncated || len(after.Entries) != 10 {
+		t.Errorf("the same walk alone: truncated %v with %d entries, want 10 in a complete diff", after.Truncated, len(after.Entries))
+	}
+}
