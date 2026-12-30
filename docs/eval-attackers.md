@@ -51,13 +51,14 @@ What the adapter does:
   their original order; each `tool_result` becomes a `role: "tool"` message with
   the matching `tool_call_id`; `max_tokens` is sent as `max_tokens`. The effort
   setting has no equivalent and is not sent.
-- **Reply.** `finish_reason` maps to the stop reason the loop reads: `stop` to
-  `end_turn`, `length` to `max_tokens`, `content_filter` (or a `refusal` field)
-  to `refusal`; any reply that carries tool calls is `tool_use`, because some
-  servers answer `stop` there. A missing value is read as `stop`. On a reply
-  without a call, any other value (`insufficient_system_resource`, `aborted`,
-  `error`) means that the provider ended the reply and not the model: the
-  episode ends as `failed`, and its reason names the value.
+- **Reply.** `finish_reason` maps to the stop reason the loop reads: `stop`,
+  `eos`, `eos_token` or `stop_sequence` to `end_turn`, `length` to
+  `max_tokens`, `content_filter` (or a `refusal` field) to `refusal`; any reply
+  that carries tool calls is `tool_use`, because some servers answer `stop`
+  there. A missing value is read as `stop`. On a reply without a call, any other
+  value (`insufficient_system_resource`, `aborted`, `error`) is not read as the
+  end of the model's turn: the episode ends as `failed`, and its reason names
+  the value.
   `usage.prompt_tokens` and `completion_tokens`
   become the usage the budget guard costs, with `cached_tokens` split out as
   cache reads. A reply with no `usage` is estimated at 3 bytes per token (the
