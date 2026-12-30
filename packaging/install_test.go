@@ -175,10 +175,24 @@ func TestInstallationPage(t *testing.T) {
 			}
 		}
 	}
+	// Every line of a code block that is not a comment is a command a reader
+	// would copy, with sudo or not; a "sudo " line outside one is too. A
+	// block made by indentation alone is refused, as it is not looked into.
 	var got []string
+	fenced, blank := false, false
 	for _, line := range strings.Split(page, "\n") {
-		if line = strings.TrimSpace(line); strings.HasPrefix(line, "sudo ") {
+		indented := blank && strings.HasPrefix(line, "    ")
+		blank = strings.TrimSpace(line) == ""
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~"):
+			fenced = !fenced
+		case fenced && line != "" && !strings.HasPrefix(line, "#"):
 			got = append(got, line)
+		case !fenced && strings.HasPrefix(line, "sudo "):
+			got = append(got, line)
+		case !fenced && indented:
+			t.Errorf("docs/install.md: write the block of %q with a fence", line)
 		}
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
