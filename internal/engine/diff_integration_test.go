@@ -11,16 +11,18 @@ import (
 )
 
 // A command that changes the mode or the owner of a directory it was given has
-// that in its receipt, and one that does not has no entry for the directories
-// that overlayfs copied up on its way.
+// that in its receipt, and the directories that overlayfs only copied up on
+// its way have no entry. Every entry of the diff is compared: a receipt lists
+// what the command changed and nothing else.
 func TestDiffListsChangedDirectories(t *testing.T) {
 	e, _ := newTestEngine(t)
 	forEachBackend(t, e, func(t *testing.T, backend string) {
 		for _, tc := range []struct{ command, want string }{
 			{"true", ""},
-			{"echo x > /workspace/x && echo x > /tmp/x", ""},
-			{"chmod 700 /workspace", "workspace 700"},
-			{"chown 1 /tmp", "tmp 1777"},
+			{"touch /workspace/x", "add file workspace/x"},
+			{"echo x > /workspace/x && echo x > /tmp/x", "add file tmp/x, add file workspace/x"},
+			{"chmod 700 /workspace", "modify dir workspace 700"},
+			{"chown 1 /tmp", "modify dir tmp 1777"},
 		} {
 			t.Run(tc.command, func(t *testing.T) {
 				o := runOK(t, start(t, e, backend, policy.Default()), "sh", "-c", tc.command)
@@ -29,12 +31,14 @@ func TestDiffListsChangedDirectories(t *testing.T) {
 				}
 				var got []string
 				for _, en := range o.Receipt.Diff.Entries {
-					if en.Op == "modify" && en.Type == "dir" {
-						got = append(got, fmt.Sprintf("%s %o", en.Path, en.Mode))
+					line := en.Op + " " + en.Type + " " + en.Path
+					if en.Type == "dir" {
+						line += fmt.Sprintf(" %o", en.Mode)
 					}
+					got = append(got, line)
 				}
 				if strings.Join(got, ", ") != tc.want {
-					t.Errorf("changed directories %q, want %q", got, tc.want)
+					t.Errorf("entries %q, want %q", got, tc.want)
 				}
 			})
 		}
