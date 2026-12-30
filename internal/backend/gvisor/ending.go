@@ -5,10 +5,11 @@ package gvisor
 // "runsc run" ends with the status of the command when it ran one, and with a
 // status of its own when it failed: 128 most of the time, 2 for a flag that it
 // does not know or a panic. A command can end with those too, so the status
-// alone says nothing. Two files that the command cannot reach do:
+// alone says nothing. Two files of the host, which the command has no way to
+// reach, do:
 //
 //   - the error log has an entry for each failure that runsc meets once it has
-//     read its flags. The Sentry closes it before the command starts;
+//     read its flags. The Sentry may hold it open while the command runs;
 //   - the debug log has endLine on the one path that ends with the status of
 //     the sandbox. When runsc lost its Sentry, that is the status the Sentry
 //     died with, and the log has sentryLost.
