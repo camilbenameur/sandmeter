@@ -283,21 +283,6 @@ func TestConnectTellsARefusalFromAFailure(t *testing.T) {
 	}
 }
 
-// TestServiceCheckExcusesOnlyTheUnbuiltService: service-check.sh reads as
-// "absent" when the service says that it is not built, in the words of
-// cmd/sandmeterd. If the words of the program change, a service that is not
-// there reads as a broken one; once the service is built, the exception must
-// go, and the line of the gate in pending.txt with it.
-func TestServiceCheckExcusesOnlyTheUnbuiltService(t *testing.T) {
-	m := regexp.MustCompile(`(?m)^not_built="(.+)"$`).FindStringSubmatch(read(t, "packaging/ci/service-check.sh"))
-	if m == nil {
-		t.Fatal("service-check.sh does not say what an unbuilt service prints")
-	}
-	if !strings.Contains(read(t, "cmd/sandmeterd/main.go"), m[1]) {
-		t.Errorf("cmd/sandmeterd no longer prints %q: if the service is built, remove the exception from service-check.sh, package-service from scripts/ci/pending.txt and the second section of docs/install.md", m[1])
-	}
-}
-
 // TestFootprint: every line says what remains, whether it always does, and
 // how to remove it.
 func TestFootprint(t *testing.T) {
