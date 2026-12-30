@@ -1,6 +1,7 @@
 package packaging
 
 import (
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -10,7 +11,8 @@ import (
 // The checks of an installed package run as root on a throwaway CI runner.
 // Here they run against a simulated host: the commands that would read or
 // change the system are stand-ins that keep their state in files, and the
-// PATH holds nothing else, so no real sudo or systemctl can be reached.
+// PATH holds nothing else, so no real sudo or systemctl can be reached. A
+// state file that is empty stands for a thing that is not there.
 type host struct {
 	t     *testing.T
 	state string
@@ -32,7 +34,7 @@ func newHost(t *testing.T, service string) *host {
 	for name, content := range map[string]string{
 		"socket-enabled":  "enabled",
 		"socket-mode":     "660",
-		"socket-up":       "",
+		"socket-up":       "up",
 		"group":           "sandmeter:x:999:tester",
 		"service":         service,
 		"service-was":     service,
@@ -44,20 +46,31 @@ func newHost(t *testing.T, service string) *host {
 		h.set(name, content)
 	}
 	tools := toolbox(t, "bash", "cat", "cut", "date", "dirname", "grep", "seq", "sed", "tr")
-	rm := toolbox(t, "rm") + "/rm"
 	for name, body := range map[string]string{
 		"sleep": `exit 0`,
+		// A drop-in of the install check changes what the host does, and
+		// removing it undoes that. With SIM_BREAKS_NOTHING set, the steps
+		// that break the host leave it as it was.
+		"mkdir": `exit 0`,
+		"tee": `[ -n "$SIM_BREAKS_NOTHING" ] && exec cat
+case $(cat) in
+*SocketMode=0666*) echo 666 > "$SIM/socket-mode" ;;
+*SocketMode=0600*) echo 600 > "$SIM/socket-mode" ;;
+*ExecStart=/bin/false*) echo silent > "$SIM/service" ;;
+*) echo "this drop-in is not simulated" >&2; exit 9 ;;
+esac`,
+		"rm": `echo 660 > "$SIM/socket-mode"; cat "$SIM/service-was" > "$SIM/service"`,
 		"sudo": `if [ "$1" = -u ]; then SIM_USER=$2; export SIM_USER; shift 2; fi
 exec "$@"`,
-		"test": `[ -e "$SIM/socket-up" ]`,
+		"test": `[ -s "$SIM/socket-up" ]`,
 		"id": `case "$1 $2" in
 "-Gn nobody") echo nogroup ;;
 "-Gn ") echo "tester sandmeter" ;;
 "-un ") echo tester ;;
 *) exit 9 ;;
 esac`,
-		"getent":   `[ "$1 $2" = "group sandmeter" ] && [ -e "$SIM/group" ] || exit 2; cat "$SIM/group"`,
-		"groupdel": rm + ` "$SIM/group"`,
+		"getent":   `[ "$1 $2" = "group sandmeter" ] && [ -s "$SIM/group" ] || exit 2; cat "$SIM/group"`,
+		"groupdel": `: > "$SIM/group"`,
 		"groupadd": `echo "sandmeter:x:$3:" > "$SIM/group"`,
 		"gpasswd":  `read -r line < "$SIM/group"; echo "$line$2" > "$SIM/group"`,
 		"journalctl": `[ "$1" = --sync ] && exit 0
@@ -65,18 +78,20 @@ cat "$SIM/journal"`,
 		"stat": `case "$3" in
 /var/lib/sandmeter) cat "$SIM/state-directory" ;;
 /run/sandmeter/sandmeter.sock)
-  [ -e "$SIM/socket-up" ] || exit 1
+  [ -s "$SIM/socket-up" ] || exit 1
   read -r mode < "$SIM/socket-mode"
   echo "socket $mode root sandmeter" ;;
 *) exit 1 ;;
 esac`,
 		// The program of connect.py: what the mode of the socket lets in,
 		// and what a connection does to the service behind it.
-		"python3": `[ -e "$SIM/socket-up" ] || exit 1
+		"python3": `[ -s "$SIM/socket-up" ] || exit 1
 read -r mode < "$SIM/socket-mode"
 if [ "$SIM_USER" = nobody ]; then case $mode in *6) exit 0 ;; *) exit 3 ;; esac; fi
 case $mode in ?6?) ;; *) exit 3 ;; esac
 read -r service < "$SIM/service"
+# The journal holds what this start said, as the check reads it since then.
+: > "$SIM/journal"
 case $service in
 stays | restarts) echo active > "$SIM/service-state" ;;
 unbuilt) echo failed > "$SIM/service-state"; echo "sandmeterd: ` + m[1] + `" > "$SIM/journal" ;;
@@ -89,7 +104,7 @@ is-active)
   quiet=
   if [ "$1" = --quiet ]; then quiet=1; shift; fi
   case $1 in
-  sandmeter.socket) if [ -e "$SIM/socket-up" ]; then word=active; else word=inactive; fi ;;
+  sandmeter.socket) if [ -s "$SIM/socket-up" ]; then word=active; else word=inactive; fi ;;
   *) read -r word < "$SIM/service-state" ;;
   esac
   [ -n "$quiet" ] || echo "$word"
@@ -101,11 +116,11 @@ show)
   read -r pid < "$SIM/pid"
   if [ "$service" = restarts ]; then echo $((pid + 1)) > "$SIM/pid"; fi
   if [ "$word" = active ]; then echo "$pid"; else echo 0; fi ;;
-start) [ -e "$SIM/group" ] || exit 1; : > "$SIM/socket-up" ;;
+start) [ -s "$SIM/group" ] || exit 1; echo up > "$SIM/socket-up" ;;
 stop)
   for unit in "$@"; do
     case $unit in
-    sandmeter.socket) ` + rm + ` -f "$SIM/socket-up" ;;
+    sandmeter.socket) : > "$SIM/socket-up" ;;
     sandmeter.service) echo inactive > "$SIM/service-state" ;;
     esac
   done ;;
@@ -166,5 +181,50 @@ func TestServiceCheckExcusesOnlyTheUnbuiltService(t *testing.T) {
 		if r.code != c.want || !strings.Contains(r.stdout+r.stderr, c.says) {
 			t.Errorf("%s: status %d, output %q, stderr %q; want status %d and %q", c.what, r.code, r.stdout, r.stderr, c.want, c.says)
 		}
+	}
+}
+
+// TestInstallJobBreaksWhatItsChecksLookFor: a check that passes whatever is
+// installed proves nothing, so the install job breaks the installation and
+// expects status 1 and the fault by name. That part of install-check.sh runs
+// here against the simulated host, with the two checks as they are: each
+// break must be caught, and must be reported when it has no effect.
+func TestInstallJobBreaksWhatItsChecksLookFor(t *testing.T) {
+	h := newHost(t, "unbuilt")
+	if r := run(t, ".", h.env, script(t, "ci/socket-check.sh")); r.code != 0 || !strings.Contains(r.stdout, "socket-check: ok") {
+		t.Fatalf("the socket check on a host installed as documented: status %d, output %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+
+	text := read(t, "packaging/ci/install-check.sh")
+	start := strings.Index(text, "\n# --- the checks can fail")
+	end := strings.Index(text, "\n# --- whether a service ")
+	report := regexp.MustCompile(`(?ms)^fail\(\) \{\n.*?^\}\n`).FindString(text)
+	if start < 0 || end < start || report == "" {
+		t.Fatal("install-check.sh no longer has its fail function or the section that breaks the installation")
+	}
+	section := filepath.Join(t.TempDir(), "breaks.sh")
+	write(t, section, "set -euo pipefail\nhere='"+script(t, "ci")+"'\nwork='"+t.TempDir()+"'\nfailures=0\n"+
+		report+text[start:end]+"\necho \"failures: $failures\"\n")
+
+	breaks := []string{
+		"socket-check.sh fails with a socket that is not enabled",
+		"socket-check.sh fails with sandmeter.socket: [Socket] SocketMode=0666",
+		"socket-check.sh fails with sandmeter.socket: [Socket] SocketMode=0600",
+		"service-check.sh fails with sandmeter.service: [Service] ExecStart= ExecStart=/bin/false",
+	}
+	r := run(t, ".", newHost(t, "unbuilt").env, "bash", section)
+	if r.code != 0 || !strings.Contains(r.stdout, "failures: 0\n") {
+		t.Errorf("the breaks are not all caught: status %d\n%s%s", r.code, r.stdout, r.stderr)
+	}
+	for _, b := range breaks {
+		if !strings.Contains(r.stdout, "install-check: "+b+"\n") {
+			t.Errorf("the install check no longer shows that %s", b)
+		}
+	}
+	// The same steps on a host they do not break: each must be a failure of
+	// the install check.
+	r = run(t, ".", append(newHost(t, "unbuilt").env, "SIM_BREAKS_NOTHING=1"), "bash", section)
+	if want := fmt.Sprintf("failures: %d\n", len(breaks)); r.code != 0 || !strings.Contains(r.stdout, want) {
+		t.Errorf("breaks without effect are not reported, want %q: status %d\n%s%s", want, r.code, r.stdout, r.stderr)
 	}
 }
