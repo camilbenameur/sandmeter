@@ -48,12 +48,17 @@ func TestMain(m *testing.M) {
 
 // faults ties each assertion of the checks to what must make it fail: a
 // fault of the stand-in, the check that meets it, and the assertion that has
-// to report it. An assertion that holds in more than one way has a fault for
-// each.
+// to report it. An assertion about several things that sandmeter does, such
+// as a status and what is printed with it, has a fault for each. Where it
+// also asks that a call of the checks gave no error, that part has none: the
+// value of the call shows the error too, or only the host can cause it.
 var faults = []struct{ fault, check, breaks string }{
 	{"version prints nothing", "setup", "setup/version"},
+	{"version ends with an error", "setup", "setup/version"},
 	{"keygen names another key", "setup", "setup/keygen"},
+	{"keygen ends with an error", "setup", "setup/keygen"},
 	{"pull prints no digest", "setup", "setup/pull"},
+	{"pull ends with an error", "setup", "setup/pull"},
 
 	{"run loses the status of the command", "run", "run/status"},
 	{"the streams are swapped", "run", "run/stdout"},
@@ -90,6 +95,7 @@ var faults = []struct{ fault, check, breaks string }{
 	{"the diff is cut", "diff", "diff/truncated"},
 	{"the hash of the diff is stale", "diff", "diff/hash"},
 	{"verify -json prints no diff", "diff", "diff/json"},
+	{"verify -json ends with an error", "diff", "diff/json"},
 
 	{"verify refuses a good receipt", "verify", "verify/good-status"},
 	{"verify names another key", "verify", "verify/good-output"},
@@ -103,7 +109,11 @@ var faults = []struct{ fault, check, breaks string }{
 	{"replay finds that everything changed", "replay", "replay/fixed-report"},
 	{"replay names the receipt it was given", "replay", "replay/new-receipt"},
 	{"replay runs another command", "replay", "replay/same-command"},
+	{"replay runs on another backend", "replay", "replay/same-command"},
+	{"replay runs another image", "replay", "replay/same-command"},
+	{"replay hides that the status changed", "replay", "replay/same-result"},
 	{"replay hides that stdout changed", "replay", "replay/same-result"},
+	{"replay hides that the diff changed", "replay", "replay/same-result"},
 	{"replay never fails", "replay", "replay/random-status"},
 	{"replay finds that nothing changed", "replay", "replay/random-report"},
 	{"no signature is checked", "replay", "replay/altered-status"},
@@ -119,12 +129,16 @@ var faults = []struct{ fault, check, breaks string }{
 	{"check accepts a two-faults policy", "refused", "refused/two-faults/check-status"},
 	{"check gives no reason", "refused", "refused/two-faults/check-reason"},
 	{"only the first reason is given", "refused", "refused/two-faults/check-reason"},
+	{"only the last reason is given", "refused", "refused/two-faults/check-reason"},
 	{"run accepts a two-faults policy", "refused", "refused/two-faults/run-status"},
 	{"run gives no reason", "refused", "refused/two-faults/run-reason"},
 	{"only the first reason is given", "refused", "refused/two-faults/run-reason"},
+	{"only the last reason is given", "refused", "refused/two-faults/run-reason"},
 	{"run refuses a policy after the command", "refused", "refused/two-faults/run-output"},
 	{"a refused run leaves a receipt", "refused", "refused/two-faults/run-receipt"},
 	{"check refuses every policy", "refused", "refused/control"},
+	{"check accepts with an error status", "refused", "refused/control"},
+	{"check accepts in silence", "refused", "refused/control"},
 
 	{"every connection opens", "network", "network/none-output"},
 	{"a sandbox without a network reaches the internet", "network", "network/none-output"},
@@ -143,10 +157,12 @@ var faults = []struct{ fault, check, breaks string }{
 	{"mcp starts no session", "mcp", "mcp/start"},
 	{"mcp starts another backend", "mcp", "mcp/start"},
 	{"mcp starts another image", "mcp", "mcp/start"},
+	{"mcp starts a session without an id", "mcp", "mcp/start"},
 	{"a command of a session fails", "mcp", "mcp/run"},
 	{"a snapshot has no id", "mcp", "snapshot/taken"},
 	{"a session does not change", "mcp", "snapshot/changed"},
 	{"restore is refused", "mcp", "snapshot/restore"},
+	{"restore says that it failed", "mcp", "snapshot/restore"},
 	{"restore does nothing", "mcp", "snapshot/restored"},
 	{"restore leaves the new files", "mcp", "snapshot/restored"},
 	{"restore takes any snapshot", "mcp", "snapshot/unknown"},
@@ -154,6 +170,7 @@ var faults = []struct{ fault, check, breaks string }{
 	{"the hash of stdout is stale", "mcp", "mcp/receipt"},
 	{"report does not check the signature", "mcp", "mcp/report"},
 	{"stop is refused", "mcp", "mcp/stop"},
+	{"stop says that it failed", "mcp", "mcp/stop"},
 	{"a stopped session runs commands", "mcp", "mcp/stopped"},
 	{"mcp ends with an error", "mcp", "mcp/exit"},
 }
@@ -203,6 +220,17 @@ var receiptFaults = map[string]func(*receipt.Receipt){
 	"the connection to the host is not recorded": func(r *receipt.Receipt) {
 		r.Connections = slices.DeleteFunc(r.Connections, func(f receipt.ConnectionV1) bool { return f.DstIP == "127.0.0.1" })
 	},
+}
+
+// replayFaults are the faults of a replay that reports everything as it saw
+// it and signs something else.
+var replayFaults = map[string]func(*receipt.Receipt){
+	"replay runs another command":          func(r *receipt.Receipt) { r.Argv = []string{"true"} },
+	"replay runs on another backend":       func(r *receipt.Receipt) { r.Backend = "other" },
+	"replay runs another image":            func(r *receipt.Receipt) { r.Image.Digest = "sha256:" + hash("other") },
+	"replay hides that the status changed": func(r *receipt.Receipt) { r.ExitCode = 0 },
+	"replay hides that stdout changed":     func(r *receipt.Receipt) { r.StdoutSHA256 = hash("other") },
+	"replay hides that the diff changed":   func(r *receipt.Receipt) { r.Diff.SHA256 = hash("other") },
 }
 
 // policyFaults are the faults of the default policy.
@@ -396,18 +424,21 @@ func (s standIn) main(args []string) int {
 		if !s.has("version prints nothing") {
 			fmt.Println(standInVersion)
 		}
+		return s.statusOf("version ends with an error")
 	case "keygen":
 		id := keyID(standInKey())
 		if s.has("keygen names another key") {
 			id = "0000000000000000"
 		}
 		fmt.Printf("key %s\npublic key: %s\n", id, publicKey(standInHome()))
+		return s.statusOf("keygen ends with an error")
 	case "pull":
 		digest := standInDigest
 		if s.has("pull prints no digest") {
 			digest = "unknown"
 		}
 		fmt.Printf("%s %s (1 layers)\n", args[1], digest)
+		return s.statusOf("pull ends with an error")
 	case "run":
 		return s.run(args[1:])
 	case "verify":
@@ -422,6 +453,14 @@ func (s standIn) main(args []string) int {
 		say("unknown command %q", args[0])
 		return 2
 	}
+}
+
+// statusOf is the status of a command that did what it had to: 1 when that
+// is the fault.
+func (s standIn) statusOf(fault string) int {
+	if s.has(fault) {
+		return 1
+	}
 	return 0
 }
 
@@ -431,11 +470,15 @@ func (s standIn) refusal(text string) string {
 	case policyMisspelt:
 		return "policy: unknown keys: network.alow"
 	case policyTwoFaults:
-		reason := "policy refused by backend:\nlimits.pids: must be >= 0, got -1"
-		if !s.has("only the first reason is given") {
-			reason += "\nnetwork.mode: must be \"none\" or \"allowlist\", got \"open\""
+		first := "\nlimits.pids: must be >= 0, got -1"
+		last := "\nnetwork.mode: must be \"none\" or \"allowlist\", got \"open\""
+		switch {
+		case s.has("only the first reason is given"):
+			last = ""
+		case s.has("only the last reason is given"):
+			first = ""
 		}
-		return reason
+		return "policy refused by backend:" + first + last
 	}
 	return ""
 }
@@ -465,8 +508,10 @@ func (s standIn) check(args []string) int {
 		say("%s", reason)
 		return 1
 	}
-	fmt.Println("ok: the backend can enforce this policy")
-	return 0
+	if !s.has("check accepts in silence") {
+		fmt.Println("ok: the backend can enforce this policy")
+	}
+	return s.statusOf("check accepts with an error status")
 }
 
 // policy is what a policy file of the checks means.
@@ -567,8 +612,9 @@ func (s standIn) connect(dests []string, p receipt.PolicyV1) outcome {
 	return o
 }
 
-// sign writes the receipt of a command and returns its path and what it says.
-func (s standIn) sign(backend string, argv []string, p receipt.PolicyV1, o outcome) (string, receipt.Receipt) {
+// sign writes the receipt of a command and returns its path and what it says,
+// after the changes given.
+func (s standIn) sign(backend string, argv []string, p receipt.PolicyV1, o outcome, changes ...func(*receipt.Receipt)) (string, receipt.Receipt) {
 	policy, err := json.Marshal(p)
 	must(err)
 	if o.entries == nil {
@@ -599,6 +645,9 @@ func (s standIn) sign(backend string, argv []string, p receipt.PolicyV1, o outco
 		Host:         receipt.Host{SandmeterVersion: standInVersion},
 	}
 	if change := receiptFaults[s.fault]; change != nil {
+		change(&r)
+	}
+	for _, change := range changes {
 		change(&r)
 	}
 	key := standInKey()
@@ -711,7 +760,7 @@ func (s standIn) verify(args []string) int {
 			r.Diff = receipt.Diff{}
 		}
 		must(json.NewEncoder(os.Stdout).Encode(r))
-		return 0
+		return s.statusOf("verify -json ends with an error")
 	}
 	fmt.Print(good)
 	return 0
@@ -737,17 +786,15 @@ func (s standIn) replay(path string) int {
 		say("verify failed: %v", err)
 		return 1
 	}
-	argv := rec.Argv
 	p, err := receipt.DecodePolicyV1(rec.Policy)
 	must(err)
-	o := s.exec(argv, p)
-	if s.has("replay runs another command") {
-		argv = []string{"true"}
-	}
-	if s.has("replay hides that stdout changed") {
-		o.stdout = rand.Text()
-	}
-	again, r := s.sign(rec.Backend, argv, p, o)
+	var exit, stdout, diff bool
+	again, _ := s.sign(rec.Backend, rec.Argv, p, s.exec(rec.Argv, p), func(r *receipt.Receipt) {
+		exit, stdout, diff = r.ExitCode == rec.ExitCode, r.StdoutSHA256 == rec.StdoutSHA256, r.Diff.SHA256 == rec.Diff.SHA256
+		if change := replayFaults[s.fault]; change != nil {
+			change(r)
+		}
+	})
 	if s.has("replay names the receipt it was given") {
 		again = path
 	}
@@ -757,16 +804,12 @@ func (s standIn) replay(path string) int {
 		}
 		return "same"
 	}
-	stdout, diff := r.StdoutSHA256 == rec.StdoutSHA256, r.Diff.SHA256 == rec.Diff.SHA256
 	status := 0
 	if !stdout || !diff {
 		status = 1
 	}
-	if s.has("replay hides that stdout changed") {
-		stdout = true
-	}
 	fmt.Printf("replayed on %s: exit %s, stdout %s, diff %s\nnew receipt: %s\n",
-		rec.Backend, word(r.ExitCode == rec.ExitCode), word(stdout), word(diff), again)
+		rec.Backend, word(exit), word(stdout), word(diff), again)
 	switch {
 	case s.has("replay always fails"):
 		return 1
@@ -784,11 +827,28 @@ func (s standIn) mcp() int {
 	if s.has("mcp lacks a tool") {
 		server.RemoveTools("restore")
 	}
+	server.AddReceivingMiddleware(s.denySuccess)
 	must(server.Run(context.Background(), &mcp.StdioTransport{}))
 	if s.has("mcp ends with an error") {
 		return 1
 	}
 	return 0
+}
+
+// denySuccess makes a tool that did what it was asked answer that it did
+// not, when that is the fault: the server of sandmeter never does.
+func (s standIn) denySuccess(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		res, err := next(ctx, method, req)
+		call, ok := req.GetParams().(*mcp.CallToolParamsRaw)
+		if !ok || !s.has(call.Name+" says that it failed") {
+			return res, err
+		}
+		if result, ok := res.(*mcp.CallToolResult); ok && !result.IsError {
+			result.StructuredContent = mcpserver.OKOutput{}
+		}
+		return res, err
+	}
 }
 
 // standInSession is the service behind the MCP server of the stand-in: one
@@ -807,6 +867,9 @@ func (m *standInSession) Start(_ context.Context, req mcpserver.StartRequest) (m
 	}
 	m.backend = req.Backend
 	started := mcpserver.Session{ID: "000000000001", Backend: req.Backend, ImageDigest: standInDigest}
+	if m.s.has("mcp starts a session without an id") {
+		started.ID = ""
+	}
 	if m.s.has("mcp starts another backend") {
 		started.Backend = "other"
 	}
