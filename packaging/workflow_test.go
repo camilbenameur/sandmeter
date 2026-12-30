@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -427,6 +428,35 @@ func TestReleaseWorkflow(t *testing.T) {
 		// only reports.
 		if strings.Contains(step, "--report") && !strings.Contains(step, "if: github.event_name == 'workflow_dispatch'") {
 			t.Errorf("a step that reports without refusing is not limited to the dry run:\n%s", step)
+		}
+	}
+	// Invariant: what can refuse a release runs on every tag, and its
+	// refusal stops the job. A step that is skipped, or whose failure is
+	// let through, holds nothing back. Each gate is named by its whole line,
+	// so that nothing can be added to the command.
+	if strings.Contains(body, "continue-on-error") {
+		t.Error("a step of the release workflow may fail and let the job go on")
+	}
+	for _, gate := range []string{
+		`          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then`,
+		`        run: packaging/ci/ci-passed.sh "$GITHUB_SHA"`,
+		`        run: packaging/ci/release-ready.sh "$GITHUB_REF_NAME"`,
+		`        run: packaging/ci/snapshot.sh --check-only dist`,
+		`        run: packaging/verify/verify-release.sh dist`,
+	} {
+		found := 0
+		for _, step := range steps[1:] {
+			lines := strings.Split(step, "\n")
+			if !slices.Contains(lines, gate) {
+				continue
+			}
+			found++
+			if !slices.Contains(lines, "        if: github.event_name == 'push'") {
+				t.Errorf("a step that refuses a release does not run on every tag:\n%s", step)
+			}
+		}
+		if found != 1 {
+			t.Errorf("%d steps have the line %q, want one", found, gate)
 		}
 	}
 	// Invariant: nothing is signed before it was checked, and nothing
