@@ -97,6 +97,9 @@ func TestACommandThatNeverStartedIsNotSigned(t *testing.T) {
 			o, err := s.Run(ctx, []string{"true"})
 			if err == nil {
 				t.Errorf("a result: exit %d, killed %q, stderr %q", o.Result.ExitCode, o.Result.Killed, o.Result.Stderr)
+			} else if !strings.Contains(err.Error(), "limits."+name) {
+				// Also when the init died before its configuration was sent.
+				t.Errorf("err = %v, want it to name limits.%s", err, name)
 			}
 			if len(o.Envelope) != 0 {
 				t.Errorf("a signed receipt: %s", o.Envelope)

@@ -411,15 +411,22 @@ func (r *run) exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 	stopCtx := context.AfterFunc(ctx, killAll)
 	defer stopCtx()
 
+	// A limit or a cancel can end the init while the parent is still busy with
+	// it. The parent then fails on an init that is gone: that is not the cause.
+	abandon := func(err error) error {
+		stats, _ := cg.Stats()
+		return abandoned(ctx, timedOut.Load(), spec.Limits, stats, err)
+	}
+
 	if spec.Network == sandbox.NetworkAllowlist {
 		ns, err := netns.GetFromPid(cmd.Process.Pid)
 		if err != nil {
-			return res, fmt.Errorf("native: open sandbox netns: %w", err)
+			return res, abandon(fmt.Errorf("native: open sandbox netns: %w", err))
 		}
 		vp, err := vnet.Setup(ctx, r.s.b.opts.StateDir, ns, r.s.dests)
 		ns.Close()
 		if err != nil {
-			return res, fmt.Errorf("native: network: %w", err)
+			return res, abandon(fmt.Errorf("native: network: %w", err))
 		}
 		r.net = vp
 		cleanups = append(cleanups, vp.Close)
@@ -438,8 +445,8 @@ func (r *run) exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 		Workdir:      workdir,
 		Seccomp:      spec.Seccomp,
 	}
-	if err := json.NewEncoder(cfgW).Encode(cfg); err != nil {
-		return res, fmt.Errorf("native: send config: %w", err)
+	if err := sendConfig(cfgW, cfg); err != nil {
+		return res, abandon(fmt.Errorf("native: send config: %w", err))
 	}
 	cfgW.Close()
 
@@ -503,6 +510,17 @@ func startInit(cmd *exec.Cmd) error {
 	return cmd.Start()
 }
 
+// sendConfig writes the configuration of the init on w. A broken pipe is not
+// an error here: the init is gone already, and what it wrote on errorFD, its
+// status and the counters of its cgroup say why.
+func sendConfig(w io.Writer, cfg initConfig) error {
+	err := json.NewEncoder(w).Encode(cfg)
+	if errors.Is(err, syscall.EPIPE) {
+		return nil
+	}
+	return err
+}
+
 // readStart reads what the init wrote on errorFD: whether it reached the
 // command, or the error that stopped it. Neither means that it died.
 func readStart(report []byte) (started bool, setupErr string) {
@@ -510,10 +528,10 @@ func readStart(report []byte) (started bool, setupErr string) {
 	return marked && setupErr == "", setupErr
 }
 
-// notStarted says why the init died before it executed the command, with the
-// limit to raise when it is one. The causes are in the order of Result.Killed.
-// The command has not run: status and stderr are those of the init.
-func notStarted(ctx context.Context, timedOut bool, limits sandbox.Limits, stats sandbox.CgroupStats, status int, stderr []byte) error {
+// endedBy names the limit of the policy, or the cancel, that ended the
+// preparation of the sandbox, or returns nil when none did. The causes are in
+// the order of Result.Killed.
+func endedBy(ctx context.Context, timedOut bool, limits sandbox.Limits, stats sandbox.CgroupStats) error {
 	switch {
 	case timedOut:
 		return fmt.Errorf("native: not started: limits.wall (%v) passed while the sandbox was being prepared", limits.Wall)
@@ -524,8 +542,25 @@ func notStarted(ctx context.Context, timedOut bool, limits sandbox.Limits, stats
 	case stats.PIDsMaxHits > 0:
 		return fmt.Errorf("native: not started: limits.pids (%d) is too low to prepare the sandbox", limits.PIDs)
 	}
+	return nil
+}
+
+// abandoned is the error of a preparation that the parent gave up on because
+// of err: the limit or the cancel behind it when there is one, else err.
+func abandoned(ctx context.Context, timedOut bool, limits sandbox.Limits, stats sandbox.CgroupStats, err error) error {
+	if cause := endedBy(ctx, timedOut, limits, stats); cause != nil {
+		return cause
+	}
+	return err
+}
+
+// notStarted says why the init died before it executed the command, with the
+// limit to raise when it is one. The command has not run: status and stderr
+// are those of the init.
+func notStarted(ctx context.Context, timedOut bool, limits sandbox.Limits, stats sandbox.CgroupStats, status int, stderr []byte) error {
 	line, _, _ := strings.Cut(string(stderr), "\n")
-	return fmt.Errorf("native: not started: the init of the sandbox ended with status %d, stderr %q", status, line)
+	return abandoned(ctx, timedOut, limits, stats,
+		fmt.Errorf("native: not started: the init of the sandbox ended with status %d, stderr %q", status, line))
 }
 
 func exitCode(err error, cmd *exec.Cmd) int {

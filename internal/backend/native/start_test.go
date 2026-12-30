@@ -5,6 +5,7 @@ package native
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -38,6 +39,37 @@ func TestReadStart(t *testing.T) {
 		if started, setupErr := readStart([]byte(tc.report)); started != tc.started || setupErr != tc.setupErr {
 			t.Errorf("%s: started %v, error %q; want %v, %q", name, started, setupErr, tc.started, tc.setupErr)
 		}
+	}
+}
+
+// An init that a limit ended can be gone before the parent has sent its
+// configuration: the run goes on to read why, instead of "broken pipe".
+func TestSendConfigToAnInitThatIsGone(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	defer w.Close()
+	if err := sendConfig(w, initConfig{}); err != nil {
+		t.Errorf("no reader left: %v", err)
+	}
+	w.Close()
+	if err := sendConfig(w, initConfig{}); err == nil {
+		t.Error("a configuration that could not be written was taken for sent")
+	}
+}
+
+// The parent can also fail on the network of an init that a limit ended.
+func TestWhyThePreparationWasAbandoned(t *testing.T) {
+	ctx := context.Background()
+	limits := sandbox.Limits{Wall: time.Second}
+	failure := errors.New("native: network: no such process")
+	if err := abandoned(ctx, false, limits, sandbox.CgroupStats{}, failure); err != failure {
+		t.Errorf("no limit was reached: %v, want the failure of the parent", err)
+	}
+	if err := abandoned(ctx, true, limits, sandbox.CgroupStats{}, failure); err == nil || !strings.Contains(err.Error(), "limits.wall (1s)") {
+		t.Errorf("after the time limit: %v, want it to name limits.wall", err)
 	}
 }
 
