@@ -76,7 +76,9 @@ a filesystem, a custom policy, or snapshots. `image` and `backend` are ignored
 when `session_id` is set.
 
 `argv` is an argument vector, not a shell string. To use shell syntax, pass
-`["sh", "-c", "..."]`.
+`["sh", "-c", "..."]`. A byte that is not UTF-8, or half a surrogate pair, in a
+call becomes U+FFFD before sandmeter sees it: the command runs, and is signed,
+with that character. An argument that holds a NUL byte is refused.
 
 ## Inside the module
 

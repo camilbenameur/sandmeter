@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 
@@ -199,8 +200,12 @@ type Output struct {
 	ReceiptPath string
 }
 
-// Run executes argv and writes a signed receipt.
+// Run executes argv and writes a signed receipt. An argument that is not
+// valid UTF-8 or holds a NUL byte is refused before anything runs.
 func (s *Session) Run(ctx context.Context, argv []string) (Output, error) {
+	if err := checkArgv(argv); err != nil {
+		return Output{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.count++
@@ -359,4 +364,18 @@ func kernel() string {
 		return "unknown"
 	}
 	return unix.ByteSliceToString(u.Sysname[:]) + " " + unix.ByteSliceToString(u.Release[:])
+}
+
+// checkArgv refuses an argument that would not reach the command as it was
+// given. The arguments travel to the backend, and into the receipt, as JSON,
+// where an encoder writes U+FFFD in the place of a byte that is not UTF-8 and
+// says nothing: the command would act on another name, and the receipt would
+// sign that name. A NUL byte ends an argument for execve(2).
+func checkArgv(argv []string) error {
+	for i, a := range argv {
+		if !utf8.ValidString(a) || strings.ContainsRune(a, 0) {
+			return fmt.Errorf("argv[%d] is not valid UTF-8 or holds a NUL byte, so the command was not run", i)
+		}
+	}
+	return nil
 }

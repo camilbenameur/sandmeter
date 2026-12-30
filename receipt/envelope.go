@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"strconv"
@@ -130,9 +131,15 @@ func open(envelope []byte, pub ed25519.PublicKey) ([]byte, error) {
 	// Members this package does not know are ignored here, and only here: the
 	// envelope is not signed, so nothing in it can change what the payload
 	// says.
+	//
+	// Invariant: a member is known under its exact name only, and an object
+	// that names one twice is refused. encoding/json would take "Payload" for
+	// "payload" and keep the last of two, and so read another payload than
+	// the verifier that asks for the member by its name. The error may quote
+	// a name of the file in full.
 	var env Envelope
-	if err := json.Unmarshal(envelope, &env); err != nil {
-		return nil, fmt.Errorf("%w: decode envelope: %w", ErrMalformed, err)
+	if err := jsonv2.Unmarshal(envelope, &env); err != nil {
+		return nil, fmt.Errorf("%w: decode envelope: %s", ErrMalformed, clip(err.Error()))
 	}
 	if env.PayloadType != PayloadType {
 		return nil, fmt.Errorf("%w: unexpected payload type %q, want %q", ErrMalformed, clip(env.PayloadType), PayloadType)

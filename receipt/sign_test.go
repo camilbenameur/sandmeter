@@ -236,3 +236,14 @@ func TestSignRefusesAnEnvelopeOverTheLimit(t *testing.T) {
 		t.Errorf("an envelope of %d bytes and err = %v, want a refusal", len(env), err)
 	}
 }
+
+// Sign vouches for the command as it was given, or for nothing.
+func TestSignRefusesAnArgumentThatIsNotUTF8(t *testing.T) {
+	_, priv := newKey(t)
+	r := sample()
+	r.Argv = []string{"rm", "caf\xe9"}
+	env, err := Sign(r, priv)
+	if err == nil || env != nil || !strings.Contains(err.Error(), "argv[1]") {
+		t.Errorf("Sign returned %d bytes and err = %v, want a refusal that names argv[1]", len(env), err)
+	}
+}

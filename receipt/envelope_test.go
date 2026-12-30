@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -167,6 +168,119 @@ func TestEnvelopeIsRefused(t *testing.T) {
 	}
 	if _, err := VerifyRecord(envelopeJSON(t, env), vectorPub()[:5]); err == nil {
 		t.Error("a public key of 5 bytes was used")
+	}
+}
+
+// An envelope that escapes half of a surrogate pair is refused, also in a
+// member that would be ignored, as the page says.
+func TestEnvelopeWithHalfASurrogatePairIsRefused(t *testing.T) {
+	_, env, _ := signedParts(t)
+	b := envelopeJSON(t, env)
+	for member, refused := range map[string]bool{`"x":"\ud800",`: true, `"x":{"\udc00":1},`: true, `"x":"\ud83d\ude00",`: false} {
+		_, err := VerifyRecord(append([]byte("{"+member), b[1:]...), vectorPub())
+		if refused != errors.Is(err, ErrMalformed) || (!refused && err != nil) {
+			t.Errorf("%s: err = %v, refused should be %v", member, err, refused)
+		}
+	}
+}
+
+// twoPayloads returns an envelope that holds the payloads of two signed
+// records of one key under the names first and second, with both signatures.
+func twoPayloads(t testing.TB, first string, a []byte, second string, b []byte) []byte {
+	t.Helper()
+	var ea, eb Envelope
+	if err := errors.Join(json.Unmarshal(a, &ea), json.Unmarshal(b, &eb)); err != nil {
+		t.Fatal(err)
+	}
+	sigs, err := json.Marshal(append(ea.Signatures, eb.Signatures...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Appendf(nil, `{"payloadType":%q,%q:%q,%q:%q,"signatures":%s}`, PayloadType, first, ea.Payload, second, eb.Payload, sigs)
+}
+
+// TestEnvelopeNamesAreExact: two records with their signatures in one
+// envelope are never read as one record here and as the other by a tool that
+// takes the member "payload" by its name.
+func TestEnvelopeNamesAreExact(t *testing.T) {
+	recs := vectorRecords(t)
+	var signed [2][]byte
+	for i, rec := range []RecordV2{recs[4], recs[5]} {
+		var err error
+		if signed[i], err = SignRecord(rec, vectorKey()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, names := range [][2]string{{"payload", "Payload"}, {"payload", "PAYLOAD"}} {
+		v, err := VerifyRecord(twoPayloads(t, names[0], signed[0], names[1], signed[1]), vectorPub())
+		if err != nil {
+			t.Errorf("%q then %q: %v", names[0], names[1], err)
+		} else if v.V2.Kind != KindExport {
+			t.Errorf("%q then %q: the record read is the %s of %q", names[0], names[1], v.V2.Kind, names[1])
+		}
+	}
+
+	// The reader of v1 receipts takes the same envelope in the same way.
+	success, failed := readV1(t, "success.json"), readV1(t, "failed.json")
+	want, err := Verify(success, v1Key(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Verify(twoPayloads(t, "payload", success, "Payload", failed), v1Key(t))
+	if err != nil || got.ID != want.ID {
+		t.Errorf("a v1 receipt: read %s (%v), want %s", got.ID, err, want.ID)
+	}
+
+	// Under another case only, a member is absent.
+	_, env, sig := signedParts(t)
+	std := base64.StdEncoding
+	for name, c := range map[string]struct {
+		env  string
+		want error
+	}{
+		"Payload":    {fmt.Sprintf(`{"payloadType":%q,"Payload":%q,"signatures":[{"sig":%q}]}`, PayloadType, env.Payload, std.EncodeToString(sig)), ErrSignature},
+		"Sig":        {fmt.Sprintf(`{"payloadType":%q,"payload":%q,"signatures":[{"sig":"AAAA","Sig":%q}]}`, PayloadType, env.Payload, std.EncodeToString(sig)), ErrSignature},
+		"Signatures": {fmt.Sprintf(`{"payloadType":%q,"payload":%q,"Signatures":[{"sig":%q}]}`, PayloadType, env.Payload, std.EncodeToString(sig)), ErrSignature},
+	} {
+		if _, err := VerifyRecord([]byte(c.env), vectorPub()); !errors.Is(err, c.want) {
+			t.Errorf("%s: err = %v, want %v", name, err, c.want)
+		}
+	}
+}
+
+// TestEnvelopeNamesAMemberOnce: an object of the envelope that holds a name
+// twice is refused, whatever the name.
+func TestEnvelopeNamesAMemberOnce(t *testing.T) {
+	recs := vectorRecords(t)
+	export, err := SignRecord(recs[4], vectorKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, err := SignRecord(recs[5], vectorKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, env, _ := signedParts(t)
+	good := string(envelopeJSON(t, env))
+	long := strings.Repeat("a", 1<<20)
+	for name, e := range map[string]string{
+		"payload":               string(twoPayloads(t, "payload", export, "payload", stop)),
+		"payload, once escaped": strings.Replace(good, `"payload":`, `"\u0070ayload":"","payload":`, 1),
+		"signatures":            strings.Replace(good, `"signatures":`, `"signatures":[],"signatures":`, 1),
+		"sig":                   strings.Replace(good, `"sig":`, `"sig":"","sig":`, 1),
+		"an unknown member":     strings.Replace(good, `{"payloadType"`, `{"x":1,"x":2,"payloadType"`, 1),
+		"a name of 1 MiB":       strings.Replace(good, `{"payloadType"`, `{"`+long+`":1,"`+long+`":2,"payloadType"`, 1),
+	} {
+		_, err := VerifyRecord([]byte(e), vectorPub())
+		if !errors.Is(err, ErrMalformed) || !strings.Contains(err.Error(), "duplicate") {
+			t.Errorf("%s twice: err = %.200v, want a refusal", name, err)
+		} else if len(err.Error()) > 1<<10 {
+			t.Errorf("%s twice: the error is %d bytes long", name, len(err.Error()))
+		}
+	}
+	notUTF8 := strings.Replace(good, `{"payloadType"`, "{\"x\":\"\xff\",\"payloadType\"", 1)
+	if _, err := VerifyRecord([]byte(notUTF8), vectorPub()); !errors.Is(err, ErrMalformed) {
+		t.Errorf("an envelope that is not UTF-8: err = %v", err)
 	}
 }
 
