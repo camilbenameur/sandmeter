@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -240,6 +241,15 @@ func TestV2PolicyIsInTheEncoding(t *testing.T) {
 		if !errors.Is(err, ErrMalformed) || !strings.Contains(err.Error(), "command.policy: ") || !strings.Contains(err.Error(), c.text) {
 			t.Errorf("%s: err = %v\n\twant a refusal of command.policy mentioning %q", name, err, c.text)
 		}
+	}
+
+	// The key that is given twice is not quoted in full in the error.
+	long := strconv.Quote(strings.Repeat("k", 1<<20))
+	_, err = VerifyRecord(signPayload(t, withPolicy("{"+long+":1,"+long+":2}")), vectorPub())
+	if !errors.Is(err, ErrMalformed) {
+		t.Errorf("a key of 1 MiB twice: it was accepted")
+	} else if len(err.Error()) > 1024 {
+		t.Errorf("a key of 1 MiB twice: the error is %d bytes long", len(err.Error()))
 	}
 
 	// What a policy holds is not looked at: keys that no build knows, in any
