@@ -203,6 +203,26 @@ func TestInstallationPage(t *testing.T) {
 	}
 }
 
+// TestInstallationPageNamesWhatDpkgLeavesOut: the page installs the package
+// with "dpkg -i", which leaves out what the package recommends. A reader is
+// told of each such package, since a run can need it.
+func TestInstallationPageNamesWhatDpkgLeavesOut(t *testing.T) {
+	config := read(t, ".goreleaser.yaml")
+	m := regexp.MustCompile(`(?m)^ *recommends:\n((?: *- [a-z0-9.+-]+\n)+)`).FindStringSubmatch(config)
+	if m == nil {
+		if strings.Contains(config, "recommends:") {
+			t.Fatal("cannot read what the package recommends")
+		}
+		return
+	}
+	page := read(t, "docs/install.md")
+	for _, name := range strings.Fields(strings.ReplaceAll(m[1], "- ", "")) {
+		if !strings.Contains(page, "`"+name+"`") {
+			t.Errorf("docs/install.md does not name %s, which the package recommends and dpkg -i does not install", name)
+		}
+	}
+}
+
 // TestAsMemberPassesArgumentsWordForWord: the wrapper hands its command to
 // sg as one string for a shell. Whatever the arguments contain, the command
 // that runs must receive them unchanged, and nothing in them may run.

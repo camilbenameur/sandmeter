@@ -25,8 +25,12 @@ sudo dpkg -i sandmeter_<version>_linux_<arch>.deb
 
 This copies files and starts nothing: the package has no maintainer script. On
 some distributions systemd creates the group at this point already; the first
-command below does it everywhere. The rest is for the administrator to decide,
-one step at a time:
+command below does it everywhere. `dpkg -i` does not install what the package
+recommends: the network allowlist of `sandmeter run` calls `nft`, so install
+`nftables` first if you use one (`apt install` of the package brings it). The
+other needs of a run are in the [README](../README.md#quick-start).
+
+The rest is for the administrator to decide, one step at a time:
 
 ```sh
 # the group whose members may use the service; no account is created
