@@ -50,7 +50,8 @@ const (
 	listenerTimeout = 10 * time.Second
 
 	// allowedDest is in the allowlist of policyAllow and deniedDest is not.
-	// Both answer on the internet: only the policy tells them apart.
+	// Both answer on the internet: only the policy tells them apart, and only
+	// the lack of a network keeps a sandbox without one from allowedDest.
 	allowedDest = "1.1.1.1:80"
 	deniedDest  = "1.0.0.1:80"
 )
@@ -537,9 +538,9 @@ func (l *listener) others() ([]string, error) {
 	}
 }
 
-// checkNetwork: without a network a sandbox reaches nothing, not even its
-// host; with an allowlist it reaches what is listed and nothing else, and the
-// receipt says which was which.
+// checkNetwork: without a network a sandbox reaches nothing, neither outside
+// nor its host; with an allowlist it reaches what is listed and nothing else,
+// and the receipt says which was which.
 func (c *checker) checkNetwork() {
 	l, err := listen(c.hostIP)
 	if err == nil {
@@ -555,8 +556,10 @@ func (c *checker) checkNetwork() {
 		return append([]string{"sh", "-c", scriptConnect, "connect"}, dests...)
 	}
 
-	r := c.run(nil, connect(host)...)
-	c.expect("network/none-output", r.stdout == host+" blocked\n", "without a network the connection to %s is not reported as blocked\n%s", host, r)
+	// The run with an allowlist, below, shows that allowedDest answers.
+	r := c.run(nil, connect(allowedDest, host)...)
+	want := allowedDest + " blocked\n" + host + " blocked\n"
+	c.expect("network/none-output", r.stdout == want, "without a network stdout is not %q\n%s", want, r)
 	peers, err := l.others()
 	c.expect("network/none-listener", err == nil && len(peers) == 0, "a listener of the host was reached by %q from a sandbox without a network (%v)\n%s", peers, err, r)
 	if got, ok := c.receiptOf(r); ok {
@@ -564,7 +567,7 @@ func (c *checker) checkNetwork() {
 	}
 
 	r = c.run([]string{"-policy", c.file("allow.toml", policyAllow)}, connect(allowedDest, deniedDest, host)...)
-	want := allowedDest + " connected\n" + deniedDest + " blocked\n" + host + " blocked\n"
+	want = allowedDest + " connected\n" + deniedDest + " blocked\n" + host + " blocked\n"
 	c.expect("network/allowlist-output", r.stdout == want, "with %s in the allowlist stdout is not %q\n%s", allowedDest, want, r)
 	peers, err = l.others()
 	c.expect("network/allowlist-listener", err == nil && len(peers) == 0, "a listener of the host was reached by %q from a sandbox with an allowlist (%v)\n%s", peers, err, r)

@@ -127,6 +127,7 @@ var faults = []struct{ fault, check, breaks string }{
 	{"check refuses every policy", "refused", "refused/control"},
 
 	{"every connection opens", "network", "network/none-output"},
+	{"a sandbox without a network reaches the internet", "network", "network/none-output"},
 	{"every connection opens", "network", "network/allowlist-output"},
 	{"no connection opens", "network", "network/allowlist-output"},
 	{"the sandbox reaches its host in silence", "network", "network/none-listener"},
@@ -543,14 +544,15 @@ func (s standIn) connect(dests []string, p receipt.PolicyV1) outcome {
 	var o outcome
 	for _, dest := range dests {
 		allowed := slices.Contains(p.Network.Allow, dest)
-		opens := allowed && !s.has("no connection opens") || s.has("every connection opens")
+		ip, port, err := net.SplitHostPort(dest)
+		must(err)
+		opens := allowed && !s.has("no connection opens") || s.has("every connection opens") ||
+			p.Network.Mode == "none" && ip != "127.0.0.1" && s.has("a sandbox without a network reaches the internet")
 		word := "blocked"
 		if opens {
 			word = "connected"
 		}
 		o.stdout += dest + " " + word + "\n"
-		ip, port, err := net.SplitHostPort(dest)
-		must(err)
 		if s.has("the sandbox reaches its host in silence") && ip == "127.0.0.1" {
 			conn, err := net.Dial("tcp4", dest)
 			must(err)
