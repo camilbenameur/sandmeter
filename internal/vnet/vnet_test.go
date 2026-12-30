@@ -121,3 +121,54 @@ func TestReclaimTakesTheNetworksOfDeadOwnersOnly(t *testing.T) {
 		t.Errorf("left %v, %v, want the live index, the one of an older version and the other names", left, err)
 	}
 }
+
+// A network that could not be removed keeps its claim, so that Reclaim finds
+// it: the index is neither given up nor held.
+func TestAFailedCloseKeepsTheClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pair Pair
+		nft  string // the stand-in for nft, or empty for no nft at all
+		kept bool
+		// The rules of a link that is still there are not touched.
+		asked bool
+	}{
+		{name: "the table cannot be deleted", nft: "echo 'Device or resource busy' >&2; exit 1", kept: true, asked: true},
+		// The loopback link cannot be deleted, by root either.
+		{name: "the link cannot be deleted", pair: Pair{created: true, host: "lo"}, nft: "exit 0", kept: true},
+		{name: "the link is gone already", pair: Pair{created: true, host: "rf-absent"}, nft: "exit 0", asked: true},
+		{name: "without nft no table was loaded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin, state := t.TempDir(), t.TempDir()
+			calls := filepath.Join(bin, "calls")
+			if tc.nft != "" {
+				stub := "#!/bin/sh\necho \"$@\" >>'" + calls + "'\n" + tc.nft + "\n"
+				if err := os.WriteFile(filepath.Join(bin, "nft"), []byte(stub), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", bin)
+			_, held, err := reserveIndex(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pair := tc.pair
+			pair.Table, pair.claim = "sandmeter_0", held
+
+			pair.Close()
+
+			c, err := claim.Abandoned(filepath.Join(state, "net", "0"))
+			defer c.Close()
+			if tc.kept && err != nil {
+				t.Errorf("the claim after a failed Close: %v, want one that can be taken over", err)
+			}
+			if !tc.kept && !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the claim after Close: %v, want none", err)
+			}
+			if _, err := os.Stat(calls); (err == nil) != tc.asked {
+				t.Errorf("nft was run: %v, want %v", err == nil, tc.asked)
+			}
+		})
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 
@@ -158,16 +159,27 @@ func prefixToIPNet(p netip.Prefix) *net.IPNet {
 	return &net.IPNet{IP: ip, Mask: net.CIDRMask(p.Bits(), len(ip)*8)}
 }
 
-// Close removes the ruleset, the veth pair and the claim, in that order.
-// Deleting the host end deletes both ends.
+// Close removes the veth pair and the ruleset, then gives up the claim.
+// Deleting the host end deletes both ends. When one of the two cannot be
+// removed the claim stays, held by nobody, for Reclaim to finish; a link that
+// could not be removed keeps its ruleset.
 func (vp *Pair) Close() {
-	// Also after a failed load: a cancel can kill nft once the kernel has
-	// taken the table. A table that does not exist is not an error.
-	_ = netpolicy.Delete(context.Background(), vp.Table)
+	var err error
 	if vp.created {
-		if l, err := netlink.LinkByName(vp.host); err == nil {
-			_ = netlink.LinkDel(l)
+		err = removeLink(vp.host)
+	}
+	if err == nil {
+		// Also after a failed load: a cancel can kill nft once the kernel
+		// has taken the table. A table that does not exist is not an error,
+		// and without nft this process loaded none.
+		err = netpolicy.Delete(context.Background(), vp.Table)
+		if errors.Is(err, exec.ErrNotFound) {
+			err = nil
 		}
+	}
+	if err != nil {
+		_ = vp.claim.Close()
+		return
 	}
 	_ = vp.claim.Release()
 }
@@ -215,13 +227,22 @@ func reclaim(stateDir string, remove func(index int) error) (removed []int, unkn
 // removeNetwork removes the link first: whatever could still run in the
 // sandbox is cut off before the rules that hold it back are gone.
 func removeNetwork(ctx context.Context, index int) error {
-	link, err := netlink.LinkByName(hostName(index))
+	if err := removeLink(hostName(index)); err != nil {
+		return err
+	}
+	return netpolicy.Delete(ctx, tableName(index))
+}
+
+// removeLink removes the link name. A link that is already gone is not an
+// error.
+func removeLink(name string) error {
+	link, err := netlink.LinkByName(name)
 	if err == nil {
 		err = netlink.LinkDel(link)
 	}
 	// The kernel removes the link by itself with the namespace at its other end.
 	if err != nil && !errors.As(err, new(netlink.LinkNotFoundError)) && !errors.Is(err, unix.ENODEV) {
-		return fmt.Errorf("remove the link %s: %w", hostName(index), err)
+		return fmt.Errorf("remove the link %s: %w", name, err)
 	}
-	return netpolicy.Delete(ctx, tableName(index))
+	return nil
 }

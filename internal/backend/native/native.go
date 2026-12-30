@@ -228,7 +228,20 @@ type Sandbox struct {
 	execs   int
 	closing bool // Stop was called: nothing runs on the filesystem again
 	closed  bool // the filesystem was released
+	// left: a command could not remove something it made on the host. The
+	// claim then stays, for "sandmeterd gc".
+	left bool
 }
+
+// removed takes note of the outcome of one removal. The caller holds s.mu.
+func (s *Sandbox) removed(err error) {
+	if err != nil {
+		s.left = true
+	}
+}
+
+// newCgroup is cgroup.New. The tests replace it.
+var newCgroup = cgroup.New
 
 // ID returns the sandbox ID.
 func (s *Sandbox) ID() string { return s.id }
@@ -276,6 +289,9 @@ func (s *Sandbox) Stop(ctx context.Context) error {
 		return err
 	}
 	s.closed = true
+	if s.left {
+		return s.claim.Close()
+	}
 	return s.claim.Release()
 }
 
@@ -320,7 +336,7 @@ func (r *run) exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 	spec := r.s.spec
 	opts := r.s.b.opts
 
-	cg, err := cgroup.New(opts.CgroupParent, r.name, spec.Limits)
+	cg, err := newCgroup(opts.CgroupParent, r.name, spec.Limits)
 	if err != nil {
 		return res, fmt.Errorf("native: %w", err)
 	}
@@ -328,7 +344,7 @@ func (r *run) exec(ctx context.Context, argv []string) (sandbox.Result, error) {
 	cleanups = append(cleanups, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = cg.Remove(ctx)
+		r.s.removed(cg.Remove(ctx))
 	})
 	cgDir, err := cg.Open()
 	if err != nil {

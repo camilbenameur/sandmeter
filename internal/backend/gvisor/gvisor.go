@@ -200,7 +200,20 @@ type Sandbox struct {
 	execs   int
 	closing bool // Stop was called: nothing runs on the filesystem again
 	closed  bool // the filesystem was released
+	// left: a command could not remove something it made on the host. The
+	// claim then stays, for "sandmeterd gc".
+	left bool
 }
+
+// removed takes note of the outcome of one removal. The caller holds s.mu.
+func (s *Sandbox) removed(err error) {
+	if err != nil {
+		s.left = true
+	}
+}
+
+// newCgroup is cgroup.New. The tests replace it.
+var newCgroup = cgroup.New
 
 // ID returns the sandbox ID.
 func (s *Sandbox) ID() string { return s.id }
@@ -256,6 +269,9 @@ func (s *Sandbox) Stop(ctx context.Context) error {
 		return err
 	}
 	s.closed = true
+	if s.left {
+		return s.claim.Close()
+	}
 	return s.claim.Release()
 }
 
@@ -299,7 +315,7 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 		if err != nil {
 			return res, fmt.Errorf("gvisor: %w", err)
 		}
-		cleanups = append(cleanups, func() { netns.DeleteNamed(nsName) })
+		cleanups = append(cleanups, func() { s.removed(netns.DeleteNamed(nsName)) })
 		pair, err = vnet.Setup(ctx, opts.StateDir, ns, s.dests)
 		ns.Close()
 		if err != nil {
@@ -315,14 +331,14 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 	}
 	// Create the group ourselves, with the limits, and hand its path to runsc:
 	// the counters are then read from a group we know the Sentry ran in.
-	cg, err := cgroup.New(opts.CgroupParent, name, s.spec.Limits)
+	cg, err := newCgroup(opts.CgroupParent, name, s.spec.Limits)
 	if err != nil {
 		return res, fmt.Errorf("gvisor: %w", err)
 	}
 	cleanups = append(cleanups, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		cg.Remove(ctx)
+		s.removed(cg.Remove(ctx))
 	})
 	cfg, err := ociConfig(s.spec, s.stack.Merged(), argv, "/"+cgRel, nsPath)
 	if err != nil {
@@ -350,7 +366,8 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string) (res sandbox.Result, 
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL, Setsid: true}
 	cleanups = append(cleanups, func() {
-		exec.Command(s.b.path, append(global, "delete", "--force", name)...).Run()
+		// With --force, a container that runsc does not know is not an error.
+		s.removed(exec.Command(s.b.path, append(global, "delete", "--force", name)...).Run())
 	})
 
 	kill := func() {

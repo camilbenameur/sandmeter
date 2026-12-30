@@ -6,10 +6,13 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/camilbenameur/sandmeter/internal/cgroup"
 	"github.com/camilbenameur/sandmeter/internal/claim"
+	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 )
 
 // busyFS is a filesystem whose first release fails.
@@ -63,4 +66,39 @@ func TestAFailedStopCanBeRetried(t *testing.T) {
 	if _, err := claim.Abandoned(lock); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("the claim after Stop: %v, want none", err)
 	}
+}
+
+// A command that could not remove what it made on the host leaves the claim
+// behind, so that "sandmeterd gc" finds it.
+func TestAStopKeepsTheClaimWhenACommandLeftItsCgroup(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("needs an init that cannot be started, which root's can")
+	}
+	ctx := context.Background()
+	// A group with something in it cannot be removed.
+	group := t.TempDir()
+	if err := os.WriteFile(filepath.Join(group, "leftover"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { newCgroup = cgroup.New })
+	newCgroup = func(string, string, sandbox.Limits) (*cgroup.Group, error) {
+		return &cgroup.Group{Path: group}, nil
+	}
+	lock := filepath.Join(t.TempDir(), "000000000001.lock")
+	held, err := claim.Take(lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Sandbox{b: &Backend{opts: Options{IDShift: 1879048192}}, stack: &busyFS{closes: 1}, claim: held}
+	if _, err := s.Exec(ctx, []string{"true"}); err == nil {
+		t.Fatal("a plain user started the init of a sandbox")
+	}
+	if err := s.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	left, err := claim.Abandoned(lock)
+	if err != nil {
+		t.Fatalf("the claim after Stop: %v, want one that can be taken over", err)
+	}
+	left.Close()
 }
