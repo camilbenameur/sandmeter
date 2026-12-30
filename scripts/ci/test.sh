@@ -582,7 +582,12 @@ fi
 # An ignored signal stays ignored in the worker.
 [ -z "${FAKE_IGNORE_HUP:-}" ] || trap '' HUP
 # The kernel ends the worker with the client, and the command with the worker.
-setpriv --pdeathsig KILL "$(dirname "$0")/worker" "$@" &
+# FAKE_ORPHANS has a worker that outlives a killed client.
+if [ -n "${FAKE_ORPHANS:-}" ]; then
+  "$(dirname "$0")/worker" "$@" > /dev/null 2>&1 &
+else
+  setpriv --pdeathsig KILL "$(dirname "$0")/worker" "$@" &
+fi
 worker=$!
 if [ -n "${FAKE_EXIT_ON_HUP:-}" ]; then
   trap 'exit 0' HUP
@@ -602,7 +607,8 @@ cat > "$kt/bin/worker" << 'EOF'
 #!/bin/sh
 # FAKE_LEAVES names the end after which this worker cleans nothing up,
 # FAKE_KEEPS_CLAIM the one after which it keeps the claim on its network index,
-# and FAKE_LACKS what its sandbox does not have on the host.
+# and FAKE_LACKS what its sandbox does not have on the host. FAKE_LOSES and
+# FAKE_FAILS name the word whose "echo" loses its output, or ends with status 1.
 for what in sandbox table claim; do
   case " ${FAKE_LACKS:-} " in
     *" $what "*) ;;
@@ -613,6 +619,9 @@ case "$*" in
   *yes) end=pipe ;;
   *echo*) end=normal ;;
   *) end= ;;
+esac
+case "$*" in
+  *"echo ${FAKE_LOSES:-none}") exec > /dev/null ;;
 esac
 setpriv --pdeathsig KILL "$@" &
 command=$!
@@ -629,6 +638,9 @@ if [ -z "$end" ] || [ "$end" != "${FAKE_LEAVES:-}" ]; then
     echo "- claim $$" >> "$FAKE_HOST"
   fi
 fi
+case "$*" in
+  *"echo ${FAKE_FAILS:-none}") status=1 ;;
+esac
 exit "$status"
 EOF
 cat > "$kt/bin/sandmeterd" << 'EOF'
@@ -640,8 +652,11 @@ if [ -n "${FAKE_GC_STATUS:-}" ]; then
   exit "$FAKE_GC_STATUS"
 fi
 [ "${FAKE_GC:-}" != nothing ] || exit 0
+live=no
+collected=no
 for worker in $(there sandbox); do
   if [ -d "/proc/$worker" ]; then
+    live=yes
     case ${FAKE_GC:-} in
       ends-live)
         # Its command, a shell, ends with it; what that shell runs would not.
@@ -650,11 +665,18 @@ for worker in $(there sandbox); do
       opens-live) echo "- table $worker" >> "$FAKE_HOST"; continue ;;
       *) continue ;;
     esac
+  else
+    collected=yes
   fi
   echo "- sandbox $worker" >> "$FAKE_HOST"
   [ "${FAKE_GC:-}" = forgets-table ] || echo "- table $worker" >> "$FAKE_HOST"
   [ "${FAKE_GC:-}" = forgets-claim ] || echo "- claim $worker" >> "$FAKE_HOST"
 done
+# FAKE_GC_FAILS has a gc that does its work and ends with status 1 all the
+# same: "collecting" from the dead alone, or "beside" live sandboxes.
+case ${FAKE_GC_FAILS:-}-$collected-$live in
+  collecting-yes-no | beside-*-yes) exit 1 ;;
+esac
 exit 0
 EOF
 cat > "$kt/bin/hoststate" << 'EOF'
@@ -724,6 +746,8 @@ expect "kill-tests: a gc that forgets the tables" 1 "the nftables tables are not
 expect "kill-tests: a gc that forgets the claims on network indexes" 1 "the host is not as it was before the command, after SIGKILL of the client and sandmeterd gc" killtests FAKE_GC=forgets-claim
 expect "kill-tests: a gc that ends live sandboxes" 1 "the two commands no longer run after sandmeterd gc" killtests FAKE_GC=ends-live
 expect "kill-tests: a gc that takes the rules of live sandboxes" 1 "did not leave their two nftables tables" killtests FAKE_GC=opens-live
+expect "kill-tests: a gc that fails after it has collected" 1 "sandmeterd gc failed after SIGKILL of the client" killtests FAKE_GC_FAILS=collecting
+expect "kill-tests: a gc that fails beside live sandboxes" 1 "sandmeterd gc failed beside two live sandboxes" killtests FAKE_GC_FAILS=beside
 # A client that leaves to the collector what it should have removed itself.
 expect "kill-tests: a client that leaves its sandbox at SIGHUP" 1 "after SIGHUP of the client, although nothing kept it from cleaning up" killtests FAKE_LEAVES=hup
 expect "kill-tests: a client that leaves its sandbox when its pipe is closed" 1 "after a closed output pipe, although nothing kept it from cleaning up" killtests FAKE_LEAVES=pipe
@@ -740,6 +764,12 @@ expect "kill-tests: a client without a worker" 1 "the client has not one child, 
 expect "kill-tests: a client that hides that its worker was killed" 1 "the client ended with status 0 after SIGKILL of the worker" killtests FAKE_CLIENT_STATUS=0
 expect "kill-tests: a client that ignores SIGHUP" 1 "the client was still there 4 s after SIGHUP" killtests FAKE_IGNORE_HUP=1
 expect "kill-tests: a client that ends by itself instead of because of SIGHUP" 1 "it did not end because of the signal" killtests FAKE_EXIT_ON_HUP=1
+expect "kill-tests: a worker that outlives its killed client" 1 "the worker still runs 4 s after SIGKILL of the client" killtests FAKE_ORPHANS=1
+# The two commands beside the collector have to succeed, each with its output.
+expect "kill-tests: the first of two commands fails" 1 "the first of two concurrent commands failed" killtests FAKE_FAILS=one
+expect "kill-tests: the second of two commands fails" 1 "the second of two concurrent commands failed" killtests FAKE_FAILS=two
+expect "kill-tests: the first of two commands prints nothing" 1 "did not each print their own output" killtests FAKE_LOSES=one
+expect "kill-tests: the second of two commands prints nothing" 1 "did not each print their own output" killtests FAKE_LOSES=two
 expect "kill-tests: a command that never ran does not make a clean host" 1 "the command did not run: head received" killtests FAKE_NO_WORKLOAD=1
 fi
 expect "quickstart: refuses to run outside CI" 1 "refusing to run outside CI" env -u CI "$here/quickstart.sh"
