@@ -15,6 +15,7 @@ import (
 
 	"github.com/camilbenameur/sandmeter/internal/prototype/policy"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
+	"github.com/camilbenameur/sandmeter/internal/testhost"
 )
 
 // The first command of a session puts a link where the working directory of
@@ -24,6 +25,7 @@ import (
 // left open.
 func TestALinkInThePlaceOfTheWorkingDirectory(t *testing.T) {
 	e, _ := newTestEngine(t)
+	testhost.AssertClean(t)
 	host := t.TempDir()
 	// Open to the user that the sandbox runs as: only sandmeter is in the way.
 	if err := os.Chmod(host, 0o755); err != nil {
@@ -100,6 +102,7 @@ func TestALinkInThePlaceOfTheWorkingDirectory(t *testing.T) {
 // dies of one of them, no command ran, and no receipt may say that one did.
 func TestACommandThatNeverStartedIsNotSigned(t *testing.T) {
 	e, _ := newTestEngine(t)
+	testhost.AssertClean(t)
 	for name, set := range map[string]func(*policy.Limits){
 		// The Go runtime of the init needs a second thread.
 		"pids": func(l *policy.Limits) { l.PIDs = 1 },
