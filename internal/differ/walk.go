@@ -295,7 +295,13 @@ func (w *walker) visit(d *level, name string) {
 	switch {
 	case statErr != nil:
 		// The name is there and cannot be examined. It is listed, so that
-		// one entry that is hard to read does not hide itself.
+		// one entry that is hard to read does not hide itself, and the walk
+		// goes on. It may be a directory that nobody entered, or a
+		// deletion: the diff ends as a failure, whose counts are not exact.
+		w.partial = true
+		if w.err == nil {
+			w.err = fmt.Errorf("diff: examine %q of the upper layer: %w", d.join(name), statErr)
+		}
 		w.count(op)
 		if w.listing() {
 			e := w.entry(d.join(name), op, receipt.TypeOther, nil)
