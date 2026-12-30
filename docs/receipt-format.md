@@ -814,7 +814,7 @@ the bare image, such as the only command of a session.
 | `policy_sha256` | string | Hexadecimal SHA-256 of the bytes of `policy` as signed. |
 | `policy` | object | The policy the command ran under. |
 | `image` | object | The image the run started from. |
-| `argv` | list of strings | The command, verbatim. 0.1.0-alpha.1 and the builds before it ran, and signed, U+FFFD in the place of each byte of an argument that was not valid UTF-8; such an argument is now refused. |
+| `argv` | list of strings | The command, verbatim. sandmeter now refuses an argument that is not valid UTF-8; builds before that, 0.1.0-alpha.1 among them, ran and signed U+FFFD in the place of its bad bytes. |
 | `exit_code` | integer | Exit status of the command. |
 | `killed` | string | Empty unless the sandbox killed the command; then the reason, such as `wall-timeout`, `oom` or `cancelled`. |
 | `started_at` | time | Host clock before the command. |
