@@ -3,12 +3,15 @@ package differ
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/camilbenameur/sandmeter/receipt"
 )
@@ -141,5 +144,46 @@ func TestDiffUpperDescriptorBound(t *testing.T) {
 	}
 	if e := d.Entries[0]; e.Skipped != receipt.SkipTooLarge || e.Op != "modify" {
 		t.Errorf("the directory past the bound is %+v", e)
+	}
+}
+
+// takeDescriptors lowers the limit on open files and takes every descriptor
+// under it but left, until the test ends.
+func takeDescriptors(t *testing.T, left int) {
+	t.Helper()
+	var old unix.Rlimit
+	must(t, unix.Getrlimit(unix.RLIMIT_NOFILE, &old))
+	var taken []int
+	t.Cleanup(func() {
+		for _, fd := range taken {
+			_ = unix.Close(fd)
+		}
+		must(t, unix.Setrlimit(unix.RLIMIT_NOFILE, &old))
+	})
+	must(t, unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: 64, Max: old.Max}))
+	for {
+		fd, err := unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if errors.Is(err, unix.EMFILE) {
+			break
+		}
+		must(t, err)
+		taken = append(taken, fd)
+	}
+	for range left {
+		must(t, unix.Close(taken[len(taken)-1]))
+		taken = taken[:len(taken)-1]
+	}
+}
+
+// The process may run out of descriptors before the walk reaches its own
+// bound. A directory it cannot open is left out, and the diff says so.
+func TestDiffUpperWithNoDescriptorForADirectory(t *testing.T) {
+	upper := t.TempDir()
+	write(t, upper, "d/f", "x")
+	takeDescriptors(t, 1) // for the root of the upper
+	d, err := DiffUpper(t.Context(), upper, nil, 0)
+	must(t, err)
+	if !d.Truncated || len(d.Entries) != 1 || d.Entries[0].Skipped != receipt.SkipTooLarge {
+		t.Errorf("truncated %v, entries %+v, want d alone, too_large, in a truncated diff", d.Truncated, d.Entries)
 	}
 }
