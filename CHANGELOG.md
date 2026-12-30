@@ -67,9 +67,9 @@ not production-ready and has not been audited by a third party.
   model.
 - `sudo sandmeterd gc` removes what a killed sandmeter left on the host:
   processes, cgroups, mounts, network links, nftables tables and directories.
-  It can run beside live sandboxes. What 0.1.0-alpha.1 left is named and not
-  removed, because nothing says whether it is in use: a restart of the host
-  removes it.
+  It can run beside live sandboxes. What earlier builds from source left is
+  named and not removed, because nothing says whether it is in use: a restart
+  of the host removes it.
 - `docs/install.md`: the commands that install and remove the Debian package,
   and what the removal leaves, a private key included.
 

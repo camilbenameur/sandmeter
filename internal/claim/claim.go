@@ -26,8 +26,9 @@ import (
 )
 
 // content is what a claim holds. It tells a claim from any other file of the
-// same name: 0.1.0-alpha.1 kept the process id of the owner of a network
-// index, without a lock, in the file that is now the claim on that index.
+// same name: earlier builds from source kept the process id of the owner of a
+// network index, without a lock, in the file that is now the claim on that
+// index.
 const content = "claimed for as long as this file is locked\n"
 
 var (

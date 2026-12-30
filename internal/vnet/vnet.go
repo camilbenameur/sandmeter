@@ -186,7 +186,7 @@ func (vp *Pair) Close() {
 
 // Reclaim removes the networks whose owner was killed. It returns their
 // indexes, and the files that reserve an index without saying whether it is
-// in use, as 0.1.0-alpha.1 made them.
+// in use, as earlier builds from source made them.
 func Reclaim(ctx context.Context, stateDir string) (removed []int, unknown []string, err error) {
 	return reclaim(stateDir, func(index int) error { return removeNetwork(ctx, index) })
 }

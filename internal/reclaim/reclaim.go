@@ -51,7 +51,7 @@ type Report struct {
 	Sandboxes []string
 	Networks  []int
 	// Unknown are the paths it left alone because nothing says whether they
-	// are in use: 0.1.0-alpha.1 did not record it.
+	// are in use: earlier builds from source did not record it.
 	Unknown []string
 }
 
