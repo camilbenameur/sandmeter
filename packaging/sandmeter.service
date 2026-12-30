@@ -11,6 +11,10 @@
 # proven by the end-to-end and escape jobs": it stays only if those jobs pass
 # with it on the supported distributions, and it is removed, with a note in
 # the operator documentation, if they do not.
+#
+# The end-to-end job does not start the service yet: test/e2e runs the
+# commands of the package alone. Until it does, a green run of it proves none
+# of those lines, nor the limits of sandmeter.slice.
 
 [Unit]
 Description=sandmeter root service
