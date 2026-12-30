@@ -649,7 +649,8 @@ expect "kill-tests: a command that never ran does not make a clean host" 1 "the 
 fi
 expect "quickstart: refuses to run outside CI" 1 "refusing to run outside CI" env -u CI "$here/quickstart.sh"
 # quickstart.sh against stand-ins, on a tree of its own: what it makes of the
-# status of the extractor. The stand-in for go builds that extractor.
+# status of the extractor and of a script. The stand-in for go builds the
+# extractor.
 qs=$work/qs
 mkdir -p "$qs/scripts/ci" "$qs/internal/doctest/cmd/quickstart" "$qs/packaging/ci" "$qs/bin" "$qs/path"
 cp "$here/quickstart.sh" "$qs/scripts/ci/"
@@ -677,6 +678,7 @@ else
   expect "quickstart: an extractor that could not do its work is a failure" 1 "" quickstart FAKE_STATUS=2
   expect "quickstart: no script is a failure" 1 "wrote no script" quickstart
   expect "quickstart: a script that passes" 0 "" quickstart FAKE_SCRIPT=true
+  expect "quickstart: a script that fails is a failure" 1 "quick start: ci.sh failed" quickstart $'FAKE_SCRIPT=false\ntrue'
 fi
 # The release the script installs has its checksum committed, for both
 # architectures the jobs run on.
