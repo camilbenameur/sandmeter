@@ -256,7 +256,9 @@ sudo ./sandmeter-lab bench -backends native,gvisor
 killed at its time limit, 125 when sandmeter failed rather than the command,
 and 2 for a wrong command line. On the native backend, a command that cannot
 be found or started in the sandbox also ends with 125, not with the 127 or 126
-of a shell.
+of a shell. `run` does its work in a second process, which Ctrl-Z does not
+stop: the command goes on under its time limit, and its output is printed when
+it ends.
 
 A sandmeter that is killed (`kill -9`, the out-of-memory killer) leaves its
 sandbox on the host: a cgroup, a directory under `/run/sandmeter`, and with an

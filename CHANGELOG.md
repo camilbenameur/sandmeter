@@ -73,6 +73,8 @@ sandmeter has not been audited by a third party.
   namespace of its own, which gets the SIGINT, SIGQUIT, SIGTERM and SIGHUP sent
   to the first and is killed with it. The filesystem of its sandbox no longer
   shows among the mounts of the host, and is unmounted when `run` is killed.
+  Ctrl-Z stops the first process only: the second goes on, the time limit
+  still applies, and the output is printed when the command ends.
 - `check` says "accepts" and lists the notes of the backend when there are
   some (no root, no `runsc`, no swap accounting).
 - The summary of a receipt with network mode `none` says that nothing recorded
