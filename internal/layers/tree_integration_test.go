@@ -40,6 +40,12 @@ func TestMain(m *testing.M) {
 	if name := os.Getenv(helperEnv); name != "" {
 		os.Exit(runHelper(name))
 	}
+	// The helper of the test of a very deep tree is this binary run with that
+	// one test. It skips what follows: as root, testhost.Main waits for the
+	// lock on the host, which the parent holds while it waits for the helper.
+	if os.Getenv(deepTreeEnv) != "" {
+		os.Exit(m.Run())
+	}
 	if err := state.EnterPrivateMountNS(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
