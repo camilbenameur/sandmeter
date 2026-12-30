@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"reflect"
@@ -306,14 +307,34 @@ func checkChain(c ChainV2) error {
 	return nil
 }
 
+// checkPolicyEncoding checks that a policy is in the encoding of a record. It
+// is embedded as raw bytes, which decoding and encoding again leaves nearly as
+// they are: a key given twice, or a letter written as an escape, would pass
+// the comparison in decodeV2, and two verifiers could read two policies in one
+// signed record. The names of the keys, their order and the spelling of the
+// numbers belong to the policy format and are left alone.
+func checkPolicyEncoding(policy []byte) error {
+	form := jsontext.Value(bytes.Clone(policy))
+	if err := form.Format(jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true)); err != nil {
+		return bad("the policy is not in the encoding of a record: %s", clip(err.Error()))
+	}
+	if !bytes.Equal(form, policy) {
+		return bad("the policy is not in the encoding of a record: it differs from that encoding at its byte %d", firstDifference(form, policy))
+	}
+	return nil
+}
+
 func checkCommand(c *CommandV2) error {
 	// Invariant: the hash is taken on the policy bytes exactly as they
-	// stand in the signed payload. Nothing here decodes the policy: its keys
-	// belong to the policy format, which changes on its own schedule, and a
-	// receipt must keep verifying after it has.
+	// stand in the signed payload. Nothing here decodes the policy into a Go
+	// type: its keys belong to the policy format, which changes on its own
+	// schedule, and a receipt must keep verifying after it has.
 	policy := bytes.TrimSpace(c.Policy)
 	if len(policy) == 0 || policy[0] != '{' {
 		return at(bad("a command record embeds its policy as a JSON object"), "policy")
+	}
+	if err := checkPolicyEncoding(c.Policy); err != nil {
+		return at(err, "policy")
 	}
 	sum := sha256.Sum256(c.Policy)
 	if got := hex.EncodeToString(sum[:]); got != c.PolicySHA256 {
@@ -420,7 +441,7 @@ func checkNetwork(n NetworkV2) error {
 }
 
 func checkWorkspace(w *WorkspaceV2) error {
-	if err := checkDigest(w.ManifestSHA256, true); err != nil {
+	if err := checkDigest(w.ManifestSHA256, false); err != nil {
 		return at(err, "manifest_sha256")
 	}
 	if len(w.Superseded) > MaxSupersededEntries {
@@ -540,10 +561,20 @@ func checkDiff(d DiffV2) error {
 	if stoppedEarly && d.Counts.Exact {
 		return at(at(bad("the walk stopped early, so the counts are lower bounds"), "exact"), "counts")
 	}
+	// The budget of depth is only ever met at a directory, which is then not
+	// entered. The budget of path length says less: a file, or the deletion of
+	// a directory, with too long a path is counted like any other. What tells
+	// is the entry, below.
+	if d.Counts.Exact && slices.Contains(d.Reasons, DiffReasonDepth) {
+		return at(at(bad("a directory was not entered, so the counts are lower bounds"), "exact"), "counts")
+	}
 	for i := range d.Entries {
 		e := &d.Entries[i]
 		if err := checkEntry(e); err != nil {
 			return atIndex(err, "entries", i)
+		}
+		if d.Counts.Exact && e.Type == TypeDir && e.Op != OpDelete && e.Skipped != "" {
+			return at(at(bad("entry %d is a directory that was not entered, so the counts are lower bounds", i), "exact"), "counts")
 		}
 		// Invariant: each name is listed once. Strictly ascending order is
 		// what shows it, and what lets a reader look a path up.
@@ -620,10 +651,10 @@ func checkName(text string, escaped bool) error {
 }
 
 func checkExport(e *ExportV2) error {
-	if err := checkDigest(e.ManifestSHA256, true); err != nil {
+	if err := checkDigest(e.ManifestSHA256, false); err != nil {
 		return at(err, "manifest_sha256")
 	}
-	if err := checkDigest(e.WorkspaceManifestSHA256, true); err != nil {
+	if err := checkDigest(e.WorkspaceManifestSHA256, false); err != nil {
 		return at(err, "workspace_manifest_sha256")
 	}
 	if !slices.Contains(exportStatusesV2, e.Status) {

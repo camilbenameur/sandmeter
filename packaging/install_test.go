@@ -1,7 +1,9 @@
 package packaging
 
 import (
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -87,14 +89,14 @@ func TestHostChangingScriptsRefuseOutsideCI(t *testing.T) {
 		}
 	}
 	sort.Strings(privileged)
-	want := []string{"ci/install-check.sh", "ci/install.sh", "ci/service-check.sh", "ci/uninstall.sh"}
+	want := []string{"ci/install-check.sh", "ci/install.sh", "ci/service-check.sh", "ci/socket-check.sh", "ci/uninstall.sh"}
 	if strings.Join(privileged, " ") != strings.Join(want, " ") {
 		t.Errorf("scripts that call sudo: %v, want %v: a new one needs the same care, and a script that only builds or verifies needs no privilege", privileged, want)
 	}
 }
 
 // TestDocumentedCommandsStartAtTheMargin: the installation and verification
-// pages are built from these scripts, by taking the commands that start at
+// pages are held to these scripts, by taking the commands that start at
 // the left margin. A command an administrator must run that is indented, or
 // split over two lines, would silently drop out of the page.
 func TestDocumentedCommandsStartAtTheMargin(t *testing.T) {
@@ -125,9 +127,10 @@ func TestDocumentedCommandsStartAtTheMargin(t *testing.T) {
 	})
 	equal("packaging/ci/uninstall.sh", margin("packaging/ci/uninstall.sh", "sudo "), []string{
 		`sudo systemctl disable --now sandmeter.socket`,
-		`sudo systemctl stop sandmeter.service`,
+		`sudo systemctl stop sandmeter.service sandmeter.slice`,
 		`sudo dpkg --purge sandmeter`,
 		`sudo systemctl daemon-reload`,
+		`sudo systemctl reset-failed 'sandmeter.*'`,
 	})
 	// Every privileged command of the two scripts is one of those: nothing
 	// is done as root that the page would not show.
@@ -143,6 +146,79 @@ func TestDocumentedCommandsStartAtTheMargin(t *testing.T) {
 	for _, prefix := range []string{"sha256sum --check --ignore-missing checksums.txt", "cosign verify-blob --bundle checksums.txt.sigstore.json ", "gh attestation verify "} {
 		if len(margin(verify, prefix)) != 1 {
 			t.Errorf("%s: want exactly one command at the margin that starts with %q", verify, prefix)
+		}
+	}
+}
+
+// TestInstallationPage: the commands an administrator reads are the ones the
+// install job runs, in the same order and with nothing added, followed by the
+// command of the footprint for each thing that stays.
+func TestInstallationPage(t *testing.T) {
+	var want []string
+	for _, path := range []string{"packaging/ci/install.sh", "packaging/ci/uninstall.sh"} {
+		for _, line := range strings.Split(read(t, path), "\n") {
+			if strings.HasPrefix(line, "sudo ") {
+				want = append(want, strings.NewReplacer(`"$deb"`, "sandmeter_<version>_linux_<arch>.deb", `"$user"`, "<user>").Replace(line))
+			}
+		}
+	}
+	page := read(t, "docs/install.md")
+	for _, line := range strings.Split(read(t, "packaging/footprint.txt"), "\n") {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		if _, command, ok := strings.Cut(line, "Remove it with: "); ok {
+			want = append(want, "sudo "+command)
+			item := strings.TrimPrefix(strings.Fields(line)[0], "group:")
+			if !strings.Contains(page, "`"+item+"`") {
+				t.Errorf("docs/install.md does not name %s, which stays", item)
+			}
+		}
+	}
+	// Every line of a code block that is not a comment is a command a reader
+	// would copy, with sudo or not; a "sudo " line outside one is too. A
+	// block made by indentation alone is refused, as it is not looked into.
+	var got []string
+	fenced, blank := false, false
+	for _, line := range strings.Split(page, "\n") {
+		indented := blank && strings.HasPrefix(line, "    ")
+		blank = strings.TrimSpace(line) == ""
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~"):
+			fenced = !fenced
+		case fenced && line != "" && !strings.HasPrefix(line, "#"):
+			got = append(got, line)
+		case !fenced && strings.HasPrefix(line, "sudo "):
+			got = append(got, line)
+		case !fenced && indented:
+			t.Errorf("docs/install.md: write the block of %q with a fence", line)
+		}
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("commands of docs/install.md:\n%s\nwant those of the scripts and of the footprint:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if !strings.Contains(read(t, "README.md"), "](docs/install.md)") {
+		t.Error("README.md does not link docs/install.md")
+	}
+}
+
+// TestInstallationPageNamesWhatDpkgLeavesOut: the page installs the package
+// with "dpkg -i", which leaves out what the package recommends. A reader is
+// told of each such package, since a run can need it.
+func TestInstallationPageNamesWhatDpkgLeavesOut(t *testing.T) {
+	config := read(t, ".goreleaser.yaml")
+	m := regexp.MustCompile(`(?m)^ *recommends:\n((?: *- [a-z0-9.+-]+\n)+)`).FindStringSubmatch(config)
+	if m == nil {
+		if strings.Contains(config, "recommends:") {
+			t.Fatal("cannot read what the package recommends")
+		}
+		return
+	}
+	page := read(t, "docs/install.md")
+	for _, name := range strings.Fields(strings.ReplaceAll(m[1], "- ", "")) {
+		if !strings.Contains(page, "`"+name+"`") {
+			t.Errorf("docs/install.md does not name %s, which the package recommends and dpkg -i does not install", name)
 		}
 	}
 }
@@ -199,6 +275,48 @@ exec sh -c "$3"`)
 	}
 }
 
+// TestConnectTellsARefusalFromAFailure: socket-check.sh concludes that the
+// mode of the socket keeps an outsider out, and lets a member in, from the
+// status of this program alone. A socket that is not there must not read as
+// a refusal.
+func TestConnectTellsARefusalFromAFailure(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is not installed")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("root connects whatever the mode of the socket is")
+	}
+	program := read(t, "packaging/ci/connect.py")
+	socket := filepath.Join(t.TempDir(), "s.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	for _, c := range []struct {
+		what string
+		path string
+		mode os.FileMode
+		want int
+	}{
+		{"a socket that lets this user in", socket, 0o600, 0},
+		{"a socket that keeps this user out", socket, 0, 3},
+		{"no socket", socket + ".gone", 0, 1},
+	} {
+		if c.path == socket {
+			if err := os.Chmod(socket, c.mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The way the scripts call it: the text, not the file.
+		if r := run(t, ".", os.Environ(), python, "-I", "-c", program, c.path); r.code != c.want {
+			t.Errorf("%s: status %d, want %d; stderr %q", c.what, r.code, c.want, r.stderr)
+		}
+	}
+}
+
 // TestFootprint: every line says what remains, whether it always does, and
 // how to remove it.
 func TestFootprint(t *testing.T) {
@@ -251,6 +369,63 @@ func TestFootprintListsTheStateDirectory(t *testing.T) {
 	// The install check counts what is below a listed directory as listed.
 	if text := read(t, "packaging/ci/install-check.sh"); !strings.Contains(text, `index(item, $1 "/") == 1`) {
 		t.Error("install-check.sh does not accept the files below a listed directory")
+	}
+}
+
+// TestFootprintRemovesWhatARunLeaves: the commands of sandmeter leave things
+// behind that the install check never sees, since it runs none of them. Each
+// is listed, and the command given for the run directory removes it with what
+// the two backends leave in it: the directory of the address locks
+// (internal/vnet) and the directory of runsc with the file it bind-mounts as
+// an empty network namespace (internal/backend/gvisor).
+func TestFootprintRemovesWhatARunLeaves(t *testing.T) {
+	remove := map[string][]string{}
+	for _, line := range strings.Split(read(t, "packaging/footprint.txt"), "\n") {
+		if item, command, ok := strings.Cut(line, "Remove it with: "); ok && !strings.HasPrefix(line, "#") {
+			remove[strings.Fields(item)[0]] = strings.Fields(command)
+		}
+	}
+	constant := func(path, pattern string) string {
+		m := regexp.MustCompile(pattern).FindStringSubmatch(read(t, path))
+		if m == nil {
+			t.Fatalf("%s no longer holds %s", path, pattern)
+		}
+		return m[1]
+	}
+	runDir := constant("cmd/sandmeter/setup.go", `(?m)^const stateDir = "([^"]+)"$`)
+	for _, item := range []string{
+		runDir,
+		constant("cmd/sandmeter/escape.go", `WorkDir: "([^"]+)"`),
+		constant("internal/cgroup/legacy.go", `(?m)^const DefaultParent = "([^"]+)"$`),
+	} {
+		if remove[item] == nil {
+			t.Errorf("packaging/footprint.txt does not list %s, which a run leaves behind", item)
+		}
+	}
+
+	command := remove[runDir]
+	if len(command) < 2 || (command[0] != "rm" && command[0] != "rmdir") || command[len(command)-1] != runDir {
+		t.Fatalf("the command for %s is %q: want rm or rmdir of that directory", runDir, command)
+	}
+	// The directory as a run leaves it, under the test's own directory.
+	left := filepath.Join(t.TempDir(), "sandmeter")
+	for _, dir := range []string{"net", "runsc"} {
+		if err := os.MkdirAll(filepath.Join(left, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(left, "runsc", "null-netns"), "")
+	args := append(append([]string{}, command[1:len(command)-1]...), left)
+	for _, a := range args[:len(args)-1] {
+		if !strings.HasPrefix(a, "-") {
+			t.Fatalf("the command for %s names something else than its options and that directory: %q", runDir, command)
+		}
+	}
+	if r := run(t, ".", os.Environ(), command[0], args...); r.code != 0 {
+		t.Errorf("%q fails on what a run leaves: status %d, %s", strings.Join(command, " "), r.code, r.stderr)
+	}
+	if _, err := os.Stat(left); !os.IsNotExist(err) {
+		t.Errorf("%q leaves the directory: %v", strings.Join(command, " "), err)
 	}
 }
 

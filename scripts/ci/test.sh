@@ -508,6 +508,7 @@ expect "fuzz: usage" 2 "usage" "$here/fuzz.sh"
 expect "fuzz: the time is a number of seconds" 2 "usage" "$here/fuzz.sh" 30s
 expect "setup-host: refuses to change a machine that is not a CI runner" 1 "refusing to run outside CI" env -u CI "$here/setup-host.sh"
 expect "kill-tests: refuses to run outside CI" 1 "refusing to run outside CI" env -u CI "$here/kill-tests.sh"
+expect "e2e: refuses to run outside CI" 1 "refusing to run outside CI" env -u CI "$repo/test/e2e/ci.sh"
 
 # fuzz.sh on modules of its own: a target that runs, no target at all, and a
 # target whose file a build tag excludes (go test then says only that the
@@ -541,58 +542,107 @@ else
 fi
 
 # kill-tests.sh against stand-ins for the commands it drives and for sudo:
-# what it asks of them, and what it makes of their answers.
+# what it asks of them, and what it makes of their answers. The host of the
+# stand-ins is a list of events, "+ sandbox PID" and "- sandbox PID" and the
+# same for a table and for the claim on a network index, where PID is the
+# worker of the sandbox. "there KIND" says which exist now: hoststate compares
+# the sandboxes, and the claims when the snapshot names their directory, nft
+# lists the tables, and gc takes away those whose worker is gone.
 kt=$work/kt
 mkdir -p "$kt/bin" "$kt/path"
 cat > "$kt/path/sudo" << 'EOF'
 #!/bin/sh
 exec "$@"
 EOF
+cat > "$kt/path/there" << 'EOF'
+#!/bin/sh
+awk -v kind="$1" '$2 == kind { on[$3] = ($1 == "+") } END { for (pid in on) if (on[pid]) print pid }' "$FAKE_HOST" | sort
+EOF
+cat > "$kt/path/nft" << 'EOF'
+#!/bin/sh
+[ "$*" = "list tables" ] || exit 1
+[ -z "${FAKE_NFT_STATUS:-}" ] || exit "$FAKE_NFT_STATUS"
+echo "table inet other"
+there table | sed 's/^/table inet sandmeter_/'
+EOF
 cat > "$kt/bin/sandmeter" << 'EOF'
 #!/bin/sh
 echo "sandmeter $*" >> "$FAKE_LOG"
-[ "$1" = run ] || exit 2
-shift
-[ "$1" = -- ] && shift
-case "$*" in
-  true)
-    if [ -n "${FAKE_RUN_STATUS:-}" ]; then
-      echo "sandmeter: ${FAKE_RUN_MESSAGE:-the command failed}" >&2
-      exit "$FAKE_RUN_STATUS"
-    fi
-    exit 0
-    ;;
-  "sh -c yes")
-    if [ -n "${FAKE_NO_WORKLOAD:-}" ]; then
-      echo "sandmeter: could not start the sandbox" >&2
-      exit 125
-    fi
-    ;;
-esac
-if [ "$1" = sleep ] && [ -n "${FAKE_IGNORE_HUP:-}" ]; then
-  # An ignored signal stays ignored through exec: the client is the sleep.
-  trap '' HUP
-  exec "$@"
+[ "$1" = run ] && [ "$2" = -policy ] && [ "$4" = -- ] || exit 2
+grep -q allowlist "$3" || exit 2
+shift 4
+if [ "$*" = true ] && [ -n "${FAKE_RUN_STATUS:-}" ]; then
+  echo "sandmeter: ${FAKE_RUN_MESSAGE:-the command failed}" >&2
+  exit "$FAKE_RUN_STATUS"
 fi
-if [ "$1" = sleep ]; then
-  # The first sleep is the one SIGKILL ends: the client is the sleep. SIGHUP
-  # comes with the second one.
-  echo x >> "$FAKE_LOG.sleeps"
-  if [ "$(wc -l < "$FAKE_LOG.sleeps")" -ge 2 ]; then
-    # A client answers SIGHUP by ending its command and reporting that it was
-    # killed. One that exits normally leaves its command behind.
-    "$@" &
-    child=$!
-    if [ -n "${FAKE_EXIT_ON_HUP:-}" ]; then
-      trap 'exit 0' HUP
-    else
-      trap 'kill -KILL "$child"; exit 137' HUP
-    fi
-    wait "$child"
-    exit $?
+if [ "$*" = "sh -c yes" ] && [ -n "${FAKE_NO_WORKLOAD:-}" ]; then
+  echo "sandmeter: could not start the sandbox" >&2
+  exit 125
+fi
+[ -z "${FAKE_NO_WORKER:-}" ] || exec "$@"
+# An ignored signal stays ignored in the worker.
+[ -z "${FAKE_IGNORE_HUP:-}" ] || trap '' HUP
+# The kernel ends the worker with the client, and the command with the worker.
+# FAKE_ORPHANS has a worker that outlives a killed client.
+if [ -n "${FAKE_ORPHANS:-}" ]; then
+  "$(dirname "$0")/worker" "$@" > /dev/null 2>&1 &
+else
+  setpriv --pdeathsig KILL "$(dirname "$0")/worker" "$@" &
+fi
+worker=$!
+if [ -n "${FAKE_EXIT_ON_HUP:-}" ]; then
+  trap 'exit 0' HUP
+elif [ -z "${FAKE_IGNORE_HUP:-}" ]; then
+  trap 'kill -HUP "$worker"' HUP
+fi
+wait "$worker"
+status=$?
+# A signal interrupts the wait before the worker has ended.
+while kill -0 "$worker" 2> /dev/null; do
+  wait "$worker"
+  status=$?
+done
+exit "${FAKE_CLIENT_STATUS:-$status}"
+EOF
+cat > "$kt/bin/worker" << 'EOF'
+#!/bin/sh
+# FAKE_LEAVES names the end after which this worker cleans nothing up,
+# FAKE_KEEPS_CLAIM the one after which it keeps the claim on its network index,
+# and FAKE_LACKS what its sandbox does not have on the host. FAKE_LOSES and
+# FAKE_FAILS name the word whose "echo" loses its output, or ends with status 1.
+for what in sandbox table claim; do
+  case " ${FAKE_LACKS:-} " in
+    *" $what "*) ;;
+    *) echo "+ $what $$" >> "$FAKE_HOST" ;;
+  esac
+done
+case "$*" in
+  *yes) end=pipe ;;
+  *echo*) end=normal ;;
+  *) end= ;;
+esac
+case "$*" in
+  *"echo ${FAKE_LOSES:-none}") exec > /dev/null ;;
+esac
+setpriv --pdeathsig KILL "$@" &
+command=$!
+trap 'end=hup; kill -KILL "$command"' HUP
+wait "$command"
+status=$?
+if [ "$end" = hup ]; then
+  wait "$command" 2> /dev/null
+  status=137
+fi
+if [ -z "$end" ] || [ "$end" != "${FAKE_LEAVES:-}" ]; then
+  printf -- '- sandbox %s\n- table %s\n' "$$" "$$" >> "$FAKE_HOST"
+  if [ -z "$end" ] || [ "$end" != "${FAKE_KEEPS_CLAIM:-}" ]; then
+    echo "- claim $$" >> "$FAKE_HOST"
   fi
 fi
-exec "$@"
+case "$*" in
+  *"echo ${FAKE_FAILS:-none}") status=1 ;;
+esac
+exit "$status"
 EOF
 cat > "$kt/bin/sandmeterd" << 'EOF'
 #!/bin/sh
@@ -602,20 +652,62 @@ if [ -n "${FAKE_GC_STATUS:-}" ]; then
   echo "${FAKE_GC_MESSAGE:-sandmeterd: gc failed}" >&2
   exit "$FAKE_GC_STATUS"
 fi
+[ "${FAKE_GC:-}" != nothing ] || exit 0
+live=no
+collected=no
+for worker in $(there sandbox); do
+  if [ -d "/proc/$worker" ]; then
+    live=yes
+    case ${FAKE_GC:-} in
+      ends-live)
+        # Its command, a shell, ends with it; what that shell runs would not.
+        kill -KILL "$worker" "$(pgrep -P "$(pgrep -P "$worker")")"
+        ;;
+      opens-live) echo "- table $worker" >> "$FAKE_HOST"; continue ;;
+      *) continue ;;
+    esac
+  else
+    collected=yes
+  fi
+  echo "- sandbox $worker" >> "$FAKE_HOST"
+  [ "${FAKE_GC:-}" = forgets-table ] || echo "- table $worker" >> "$FAKE_HOST"
+  [ "${FAKE_GC:-}" = forgets-claim ] || echo "- claim $worker" >> "$FAKE_HOST"
+done
+# FAKE_GC_FAILS has a gc that does its work and ends with status 1 all the
+# same: "collecting" from the dead alone, or "beside" live sandboxes.
+case ${FAKE_GC_FAILS:-}-$collected-$live in
+  collecting-yes-no | beside-*-yes) exit 1 ;;
+esac
 exit 0
 EOF
 cat > "$kt/bin/hoststate" << 'EOF'
 #!/bin/sh
 echo "hoststate $*" >> "$FAKE_LOG"
+# Like the command it stands for, it lists the claims on the network indexes
+# only when the snapshot names their directory: /run/sandmeter is listed one
+# level deep.
+look() {
+  [ "$1" = no ] || echo "# with claims"
+  there sandbox
+  [ "$1" = no ] || there claim | sed 's/^/claim /'
+}
 case "$1" in
-  snapshot) echo '{}' ;;
+  snapshot)
+    case " $* " in
+      *" -state /run/sandmeter/net "*) look yes ;;
+      *) look no ;;
+    esac
+    ;;
   diff)
-    [ "${FAKE_DIFF_STATUS:-0}" -eq 0 ] || echo "+ process: sandmeterd (pid 1, fake)"
-    exit "${FAKE_DIFF_STATUS:-0}"
+    [ -z "${FAKE_DIFF_STATUS:-}" ] || exit "$FAKE_DIFF_STATUS"
+    claims=no
+    ! grep -qx '# with claims' "$2" || claims=yes
+    look "$claims" | diff "$2" - || exit 1
     ;;
 esac
+exit 0
 EOF
-chmod +x "$kt"/path/sudo "$kt"/bin/*
+chmod +x "$kt"/path/* "$kt"/bin/*
 # The cases below start commands that must receive SIGHUP. Where this test
 # run itself ignores SIGHUP (it was started under nohup), they cannot.
 hup_ignored=$(( 0x$(awk '/^SigIgn:/ { print $2 }' /proc/$$/status) & 1 ))
@@ -623,8 +715,8 @@ expect "kill-tests: a shell that ignores SIGHUP is refused" 1 "SIGHUP is ignored
   bash -c 'trap "" HUP; exec env CI=true "$@"' bash "$here/kill-tests.sh" "$kt/bin"
 killtests() {
   : > "$kt/log"
-  rm -f "$kt/log.sleeps"
-  env CI=true KILL_TESTS_SECONDS="7.$RANDOM" KILL_TESTS_GRACE=4 FAKE_LOG="$kt/log" PATH="$kt/path:$PATH" "$@" "$here/kill-tests.sh" "$kt/bin"
+  env CI=true KILL_TESTS_SECONDS="17.$RANDOM" KILL_TESTS_LIVE="5.$RANDOM" KILL_TESTS_GRACE=4 \
+    FAKE_LOG="$kt/log" FAKE_HOST="$(mktemp "$kt/host.XXXXXX")" PATH="$kt/path:$PATH" "$@" "$here/kill-tests.sh" "$kt/bin"
 }
 if [ "$hup_ignored" -ne 0 ]; then
   echo "skip  kill-tests against stand-in commands: this run ignores SIGHUP (started under nohup?)"
@@ -632,22 +724,88 @@ else
 expect "kill-tests: against commands that behave" 0 "two commands at once: the host is clean" killtests
 snaps=$(grep -c 'hoststate snapshot' "$kt/log")
 named=$(grep -c "hoststate snapshot -binary $kt/bin/sandmeter -binary $kt/bin/sandmeterd -binary /usr/bin/sandmeter -binary /usr/bin/sandmeterd" "$kt/log")
-if [ "$snaps" -eq 4 ] && [ "$named" -eq 4 ]; then
+if [ "$snaps" -eq 5 ] && [ "$named" -eq 5 ]; then
   ok "kill-tests: every snapshot names the built and the installed binaries"
 else
   bad "kill-tests: every snapshot names the built and the installed binaries" "$snaps snapshots, $named of them naming the binaries" "$(cat "$kt/log")"
+fi
+# -state replaces the directory that hoststate lists by default.
+listed=$(grep 'hoststate snapshot' "$kt/log" | grep -c -e '-state /var/lib/sandmeter/state -state /run/sandmeter/net$')
+if [ "$listed" -eq 5 ]; then
+  ok "kill-tests: every snapshot lists the state directory and the claims on network indexes"
+else
+  bad "kill-tests: every snapshot lists the state directory and the claims on network indexes" "$listed of $snaps snapshots" "$(cat "$kt/log")"
 fi
 expect "kill-tests: a binary that has no gc command yet is absent" 127 "do not have this command yet" killtests FAKE_GC_STATUS=2 'FAKE_GC_MESSAGE=sandmeterd: unknown command "gc"'
 expect "kill-tests: a binary that says it is not built is absent" 127 "do not have this command yet" killtests FAKE_GC_STATUS=125 'FAKE_GC_MESSAGE=sandmeterd: the root service is not built in this version'
 expect "kill-tests: a gc that fails is a failure, not an absent gate" 1 "a defect of the command, not an absent one" killtests FAKE_GC_STATUS=1 'FAKE_GC_MESSAGE=sandmeterd: cannot open the state directory'
 expect "kill-tests: a direct mode that fails is a failure, not an absent gate" 1 "a defect of the command, not an absent one" killtests FAKE_RUN_STATUS=125 'FAKE_RUN_MESSAGE=could not set up the sandbox'
 expect "kill-tests: a run command that is a usage error is absent" 127 "do not have this command yet" killtests FAKE_RUN_STATUS=2 'FAKE_RUN_MESSAGE=sandmeter: usage'
-expect "kill-tests: a host that is not as it was" 1 "the host is not as it was before the command" killtests FAKE_DIFF_STATUS=1
+# A collector that does not do its work, or does too much.
+expect "kill-tests: a gc that removes nothing" 1 "the host is not as it was before the command, after SIGKILL of the client and sandmeterd gc" killtests FAKE_GC=nothing
+expect "kill-tests: a gc that forgets the tables" 1 "the nftables tables are not as they were before the command, after SIGKILL of the client and sandmeterd gc" killtests FAKE_GC=forgets-table
+expect "kill-tests: a gc that forgets the claims on network indexes" 1 "the host is not as it was before the command, after SIGKILL of the client and sandmeterd gc" killtests FAKE_GC=forgets-claim
+expect "kill-tests: a gc that ends live sandboxes" 1 "the two commands no longer run after sandmeterd gc" killtests FAKE_GC=ends-live
+expect "kill-tests: a gc that takes the rules of live sandboxes" 1 "did not leave their two nftables tables" killtests FAKE_GC=opens-live
+expect "kill-tests: a gc that fails after it has collected" 1 "sandmeterd gc failed after SIGKILL of the client" killtests FAKE_GC_FAILS=collecting
+expect "kill-tests: a gc that fails beside live sandboxes" 1 "sandmeterd gc failed beside two live sandboxes" killtests FAKE_GC_FAILS=beside
+# A client that leaves to the collector what it should have removed itself.
+expect "kill-tests: a client that leaves its sandbox at SIGHUP" 1 "after SIGHUP of the client, although nothing kept it from cleaning up" killtests FAKE_LEAVES=hup
+expect "kill-tests: a client that leaves its sandbox when its pipe is closed" 1 "after a closed output pipe, although nothing kept it from cleaning up" killtests FAKE_LEAVES=pipe
+expect "kill-tests: a client that leaves its sandbox at the end of its command" 1 "after two commands at once and sandmeterd gc beside them" killtests FAKE_LEAVES=normal
+expect "kill-tests: a client that keeps its network index at SIGHUP" 1 "after SIGHUP of the client, although nothing kept it from cleaning up" killtests FAKE_KEEPS_CLAIM=hup
+expect "kill-tests: a client that keeps its network index when its pipe is closed" 1 "after a closed output pipe, although nothing kept it from cleaning up" killtests FAKE_KEEPS_CLAIM=pipe
+expect "kill-tests: a client that keeps its network index at the end of its command" 1 "after two commands at once and sandmeterd gc beside them" killtests FAKE_KEEPS_CLAIM=normal
+# Runs that would prove nothing.
+expect "kill-tests: a SIGKILL that leaves nothing to collect" 1 "nothing is left on the host after SIGKILL of the client" killtests 'FAKE_LACKS=sandbox claim'
+expect "kill-tests: a SIGKILL that leaves no table" 1 "no nftables table is left after SIGKILL of the client" killtests FAKE_LACKS=table
+expect "kill-tests: a host that cannot be compared" 1 "(hoststate: status 2)" killtests FAKE_DIFF_STATUS=2
+expect "kill-tests: tables that cannot be listed" 1 "cannot list the nftables tables" killtests FAKE_NFT_STATUS=1
+expect "kill-tests: a client without a worker" 1 "the client has not one child, its worker" killtests FAKE_NO_WORKER=1
+expect "kill-tests: a client that hides that its worker was killed" 1 "the client ended with status 0 after SIGKILL of the worker" killtests FAKE_CLIENT_STATUS=0
 expect "kill-tests: a client that ignores SIGHUP" 1 "the client was still there 4 s after SIGHUP" killtests FAKE_IGNORE_HUP=1
 expect "kill-tests: a client that ends by itself instead of because of SIGHUP" 1 "it did not end because of the signal" killtests FAKE_EXIT_ON_HUP=1
+expect "kill-tests: a worker that outlives its killed client" 1 "the worker still runs 4 s after SIGKILL of the client" killtests FAKE_ORPHANS=1
+# The two commands beside the collector have to succeed, each with its output.
+expect "kill-tests: the first of two commands fails" 1 "the first of two concurrent commands failed" killtests FAKE_FAILS=one
+expect "kill-tests: the second of two commands fails" 1 "the second of two concurrent commands failed" killtests FAKE_FAILS=two
+expect "kill-tests: the first of two commands prints nothing" 1 "did not each print their own output" killtests FAKE_LOSES=one
+expect "kill-tests: the second of two commands prints nothing" 1 "did not each print their own output" killtests FAKE_LOSES=two
 expect "kill-tests: a command that never ran does not make a clean host" 1 "the command did not run: head received" killtests FAKE_NO_WORKLOAD=1
 fi
 expect "quickstart: refuses to run outside CI" 1 "refusing to run outside CI" env -u CI "$here/quickstart.sh"
+# quickstart.sh against stand-ins, on a tree of its own: what it makes of the
+# status of the extractor and of a script. The stand-in for go builds the
+# extractor.
+qs=$work/qs
+mkdir -p "$qs/scripts/ci" "$qs/internal/doctest/cmd/quickstart" "$qs/packaging/ci" "$qs/bin" "$qs/path"
+cp "$here/quickstart.sh" "$qs/scripts/ci/"
+cat > "$qs/path/go" << 'EOF'
+#!/bin/sh
+# Stands in for "go build -o FILE PACKAGE": FILE is run as "FILE -o DIR".
+cat > "$3" << 'END'
+#!/bin/sh
+[ -z "${FAKE_SCRIPT:-}" ] || printf '%s\n' "$FAKE_SCRIPT" > "$2/ci.sh"
+exit "${FAKE_STATUS:-0}"
+END
+chmod +x "$3"
+EOF
+printf '#!/bin/sh\nexec "$@"\n' > "$qs/path/sudo"
+printf '#!/bin/sh\nexit 1\n' > "$qs/path/systemctl"
+printf '#!/bin/sh\nexec "$@"\n' > "$qs/packaging/ci/as-member.sh"
+printf '#!/bin/sh\n[ "$1" != snapshot ] || echo "{}"\n' > "$qs/bin/hoststate"
+chmod +x "$qs"/path/* "$qs/packaging/ci/as-member.sh" "$qs/bin/hoststate"
+quickstart() { env CI=true PATH="$qs/path:$PATH" "$@" "$qs/scripts/ci/quickstart.sh" "$qs/bin"; }
+if [ "$(id -u)" -eq 0 ]; then
+  echo "skip  quickstart against stand-in commands: it refuses to run as root"
+else
+  expect "quickstart: documents that mark nothing read as absent" 127 "there is nothing to run yet" quickstart FAKE_STATUS=3
+  expect "quickstart: documents that are refused are a failure" 1 "" quickstart FAKE_STATUS=1
+  expect "quickstart: an extractor that could not do its work is a failure" 1 "" quickstart FAKE_STATUS=2
+  expect "quickstart: no script is a failure" 1 "wrote no script" quickstart
+  expect "quickstart: a script that passes" 0 "" quickstart FAKE_SCRIPT=true
+  expect "quickstart: a script that fails is a failure" 1 "quick start: ci.sh failed" quickstart $'FAKE_SCRIPT=false\ntrue'
+fi
 # The release the script installs has its checksum committed, for both
 # architectures the jobs run on.
 release=$(sed -n 's/^GVISOR_RELEASE=//p' "$here/setup-host.sh")

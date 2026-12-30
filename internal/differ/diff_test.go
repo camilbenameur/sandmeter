@@ -806,6 +806,28 @@ func TestUnreadableLowerDirectoryIsListedAndTheWalkGoesOn(t *testing.T) {
 	}
 }
 
+// A name that cannot be examined may be a directory, a deletion or anything
+// else: it is listed, and the diff is a failure, because nobody looked at what
+// it holds. A directory that may be read and not searched gives its names and
+// refuses to stat them.
+func TestNameThatCannotBeExaminedIsAnError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads whatever the mode")
+	}
+	upper := layer(t, nil, "f d/x=1", "f z=1")
+	locked := filepath.Join(upper, "d")
+	check(t, os.Chmod(locked, 0o600))
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+
+	res, err := Diff(context.Background(), Input{Upper: upper}, DefaultBudget())
+	wellFormed(t, res)
+	if !errors.Is(err, unix.EACCES) || res.Diff.Status != receipt.DiffError || res.Diff.Counts.Exact {
+		t.Errorf("status %q, exact %v, error %v; want an error that wraps EACCES, and counts that are lower bounds", res.Diff.Status, res.Diff.Counts.Exact, err)
+	}
+	// The walk goes on past the name it could not examine.
+	sameLabels(t, labels(res), map[string]string{"d": "add dir", "d/x": "add other unreadable", "z": "add file"})
+}
+
 // A mark that cannot be read is not the absence of a mark. Without it the
 // label of the names below would be a guess, and the guess is "modify".
 func TestUnreadableOpaqueMarkIsAnError(t *testing.T) {

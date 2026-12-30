@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -121,6 +122,8 @@ func v1Scenarios() []v1Scenario {
 				w.dir("var/cache/apk", 0o755)
 				w.opaque("var/cache/apk")
 				w.file("var/cache/apk/index.new", "index\n", 0o644)
+				// A directory that is copied up keeps its mode.
+				w.dir("tmp", 0o777|os.ModeSticky)
 				// A name and a link target that are not valid UTF-8.
 				w.file("tmp/caf\xe9.txt", "latin-1 name\n", 0o600)
 				w.symlink("tmp/latin1", "caf\xe9.txt")
@@ -173,6 +176,7 @@ func v1Scenarios() []v1Scenario {
 			argv: []string{"sh", "-c", "echo started > /tmp/state; truncate -s 2G /tmp/big.img; while :; do echo spinning; done"},
 			writes: func(t *testing.T, upper string) {
 				w := tree{t, upper}
+				w.dir("tmp", 0o777|os.ModeSticky)
 				w.file("tmp/state", "started\n", 0o644)
 				w.sparse("tmp/big.img", 2<<30, 0o644)
 			},
@@ -217,11 +221,12 @@ type tree struct {
 
 func (w tree) path(rel string) string {
 	w.t.Helper()
-	p := filepath.Join(w.root, rel)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		w.t.Fatal(err)
+	if parent := filepath.Dir(rel); parent == "." {
+		w.check(os.MkdirAll(w.root, 0o755))
+	} else if _, err := os.Lstat(filepath.Join(w.root, parent)); err != nil {
+		w.dir(parent, 0o755)
 	}
-	return p
+	return filepath.Join(w.root, rel)
 }
 
 func (w tree) check(err error) {
@@ -268,8 +273,8 @@ func (w tree) sparse(rel string, size int64, mode os.FileMode) {
 	w.check(os.Chmod(p, mode))
 }
 
-// opaque marks a directory the way overlayfs does for a mount made from a
-// user namespace. The trusted.* form needs root; the diff reads both.
+// opaque marks a directory as overlayfs does, but in the user namespace: the
+// trusted.* form needs root. userMarks reads it back.
 func (w tree) opaque(rel string) {
 	w.t.Helper()
 	if err := unix.Setxattr(filepath.Join(w.root, rel), "user.overlay.opaque", []byte("y"), 0); err != nil {
@@ -279,6 +284,15 @@ func (w tree) opaque(rel string) {
 		w.t.Skipf("user xattrs unsupported in %s: %v", w.root, err)
 	}
 }
+
+// userMarks reads the overlay marks where tree.opaque writes them.
+type userMarks struct{}
+
+func (userMarks) Get(fd int, name string, buf []byte) (int, error) {
+	return unix.Fgetxattr(fd, strings.Replace(name, "trusted.", "user.", 1), buf)
+}
+
+func (userMarks) List(fd int, buf []byte) (int, error) { return unix.Flistxattr(fd, buf) }
 
 // standIn takes the place of a backend. It starts nothing.
 type standIn struct {
@@ -477,6 +491,7 @@ func TestEngineEmitsTheRecordedV1Receipts(t *testing.T) {
 				// What a binary built without a version stamp reports, as
 				// every build before the first release does.
 				Version: "dev",
+				xattrs:  userMarks{},
 			}
 			ctx := context.Background()
 			s, err := e.Start(ctx, sc.backend, v1FixtureImage, sc.policy)

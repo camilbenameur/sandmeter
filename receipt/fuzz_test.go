@@ -34,6 +34,9 @@ func FuzzVerifyRecord(f *testing.F) {
 	}
 	f.Add([]byte(`{"schema":"sandmeter.receipt/v3"}`), true)
 	f.Add([]byte(`{"payloadType":"application/vnd.sandmeter.receipt+json","payload":"e30","signatures":[{"sig":""}]}`), false)
+	stop, export := readSeed(f, filepath.Join(v2Dir, "stop.json")), readSeed(f, filepath.Join(v2Dir, "export.json"))
+	f.Add(twoPayloads(f, "payload", export, "Payload", stop), false)
+	f.Add(twoPayloads(f, "payload", export, "payload", stop), false)
 	f.Add([]byte(nil), true)
 	f.Add([]byte(nil), false)
 

@@ -50,10 +50,13 @@ What a verifier accepts, as DSSE requires:
 - any number of signatures up to 64, of which **every one is tried**: the record verifies if at least one
   signature is valid for the key the verifier holds. `keyid` never decides whether a signature is tried;
 - members of the envelope it does not know, which it ignores. The envelope is not signed, so nothing in it can
-  change what the payload says. This tolerance stops at the envelope: the payload is read strictly.
+  change what the payload says. This tolerance stops at the envelope: the payload is read strictly. Names
+  are compared exactly, case included: `Payload` is a member a verifier does not know.
 
 A verifier refuses an envelope whose `payloadType` is anything else, an envelope larger than 64 MiB (before
-decoding anything in it), and an envelope with more than 64 signatures.
+decoding anything in it), and an envelope with more than 64 signatures. It also refuses an envelope that is not
+JSON in UTF-8, in which a string or a name escapes half of a surrogate pair (in a member it ignores too), or in
+which an object names a member twice: two verifiers could each read another payload.
 
 ## 2. The signed bytes
 
@@ -224,8 +227,9 @@ sandmeter's verifier refuses a validly signed payload that is not in it.
   when it is not zero, with up to nine digits and no trailing zeros: `2026-11-18T09:30:02.5Z`.
 - `true`, `false` and `null` are written in lower case. `null` appears only where a table says a member can be
   null. **A list is never null**: an empty list is `[]`.
-- The `policy` member holds the bytes of the policy as they were signed, in the same encoding (no white space
-  between tokens, the escapes above). Its keys are not part of this format. A writer that signs a policy it
+- The `policy` member holds the bytes of the policy as they were signed, in the same encoding: no white space
+  between tokens, the escapes above and no others, and no key twice in an object, at any depth. Its keys, their
+  order and the spelling of its numbers are not part of this format. A writer that signs a policy it
   holds as other bytes (indented, or with `<` written raw, for instance) must put it in this form first and
   hash those bytes: the hash is of the bytes in the payload, and a signer that hashed the others finds its record
   refused with "the policy in the record hashes to X".
@@ -233,8 +237,10 @@ sandmeter's verifier refuses a validly signed payload that is not in it.
 This is the output of Go's `encoding/json` for the structs in `receipt/v2types.go`. The strictness has a
 purpose: with one encoding there is no payload that two verifiers read differently (a repeated key, a key in
 another case, a `null` for a number are all refused), and a verifier can test for it by encoding what it
-decoded and comparing bytes. A verifier that does not re-encode must still refuse a member it does not know, a
-member that is missing or repeated, and a `null` where the table has none.
+decoded and comparing bytes. That comparison does not settle `policy`: a verifier that keeps its bytes as they
+arrived writes them back unchanged, so it checks them on their own, and refuses a key twice in an object and an
+escape that is not in the list above. A verifier that does not re-encode must still refuse a member it does not
+know, a member that is missing or repeated, and a `null` where the table has none.
 
 ### 5.2 Three values, never a zero that means "unknown"
 
@@ -485,7 +491,7 @@ Nothing in `observed` is what the service intended: a value appears only if the 
 <!-- members: WorkspaceV2 -->
 | Member | Type | Source | Meaning |
 |---|---|---|---|
-| `manifest_sha256` | string | service | Hash of the import manifest the service computed from what it extracted: the project exactly as this command saw it. |
+| `manifest_sha256` | string | service | Hash of the import manifest the service computed from what it extracted: the project exactly as this command saw it. 64 digits. |
 | `entries` | integer | service | Number of entries of the import. |
 | `bytes` | integer | service | Size of the import, in bytes. |
 | `superseded` | list of objects | service | What the session had written at a path that then changed on the host, and that was dropped before this command so that the host's version is the one it saw. Sorted by `path` as the entries of a diff are, then by `layer`, strictly ascending: the same path of the same layer is listed once. At most 10,000 entries, and at most 4 MiB (4,194,304 bytes) once encoded, counting the list from its opening bracket to its closing one. |
@@ -541,7 +547,7 @@ that is not in strictly ascending order, which is also what guarantees that no n
 <!-- members: DiffCountsV2 -->
 | Member | Type | Source | Meaning |
 |---|---|---|---|
-| `exact` | boolean | service | True when the whole writable layer was walked: the counts are then the true numbers, whatever the list holds. False when the walk stopped early (`scan`, `cancelled`, status `error`): the counts are lower bounds. |
+| `exact` | boolean | service | True when the whole writable layer was walked: the counts are then the true numbers, whatever the list holds. False when the walk stopped early (`scan`, `cancelled`, status `error`) or did not enter a directory (`depth`, or an entry of type `dir` with `skipped` set that is not a `delete`): the counts are lower bounds. |
 | `added` | integer | service | Number of paths added. |
 | `modified` | integer | service | Number of paths modified. |
 | `deleted` | integer | service | Number of paths deleted. |
@@ -597,8 +603,8 @@ hard to read: the entry is listed without content instead.
 <!-- members: ExportV2 -->
 | Member | Type | Source | Meaning |
 |---|---|---|---|
-| `manifest_sha256` | string | service | Hash of the manifest of the change set that left the service. |
-| `workspace_manifest_sha256` | string | service | The import manifest the changes are relative to. |
+| `manifest_sha256` | string | service | Hash of the manifest of the change set that left the service. 64 digits. |
+| `workspace_manifest_sha256` | string | service | The import manifest the changes are relative to. 64 digits. |
 | `status` | string | service | `complete` (the manifest lists every path the session changed under the project directory) or `truncated`. |
 | `reasons` | list of strings | service | With `truncated`: what cut the manifest short, from the budgets of a diff, in their order. Empty with `complete`. |
 | `entries` | integer | service | Number of entries of the manifest. |
@@ -647,7 +653,8 @@ The JSON Schema states the shape. A verifier also checks, and refuses a record t
 - exactly the block that `kind` names is present;
 - `chain.seq` is at least 1, and `chain.prev_sha256` is empty exactly when it is 1;
 - every time is in UTC and no list is null;
-- `policy` is an object and `policy_sha256` is the SHA-256 of its bytes;
+- `policy` is an object in that encoding, with no key twice in any object, and `policy_sha256` is the SHA-256 of
+  its bytes;
 - the [outcome table](#54-the-command-block) holds; `wall_limit_ms` is positive or null; no stream delivered more
   bytes than were written;
 - `flows` is empty when `recorded` is false; `incomplete` is empty when `complete` is true;
@@ -656,8 +663,8 @@ The JSON Schema states the shape. A verifier also checks, and refuses a record t
   (unescaped names first, then escaped ones, each compared as bytes), then by `layer` compared as bytes, and
   strictly ascending: an entry that sorts before its predecessor, or equal to it, is refused;
 - a diff or export names budgets exactly when its status is `truncated`, each once and in order; a diff has an
-  `error` exactly when its status is `error`; `counts.exact` is false when the walk stopped early; a complete
-  export has `omitted` 0;
+  `error` exactly when its status is `error`; `counts.exact` is false when the walk stopped early or did not enter a
+  directory, as [its row](#55-the-diff) says; a complete export has `omitted` 0;
 - a diff base names a snapshot exactly when its kind is `snapshot`;
 - diff entries are in strictly ascending order; attribute names are in strictly ascending order;
 - every escaped name is in its one form, and `xattrs_escaped` matches the list;
@@ -807,7 +814,7 @@ the bare image, such as the only command of a session.
 | `policy_sha256` | string | Hexadecimal SHA-256 of the bytes of `policy` as signed. |
 | `policy` | object | The policy the command ran under. |
 | `image` | object | The image the run started from. |
-| `argv` | list of strings | The command, verbatim. |
+| `argv` | list of strings | The command, verbatim. sandmeter now refuses an argument that is not valid UTF-8; earlier builds from source ran and signed U+FFFD in the place of its bad bytes. The arguments of an MCP call are decoded before sandmeter sees them: there, such a byte is already U+FFFD, and is run and signed as that. |
 | `exit_code` | integer | Exit status of the command. |
 | `killed` | string | Empty unless the sandbox killed the command; then the reason, such as `wall-timeout`, `oom` or `cancelled`. |
 | `started_at` | time | Host clock before the command. |
@@ -849,8 +856,13 @@ the bare image, such as the only command of a session.
 | Member | Type | Meaning |
 |---|---|---|
 | `sha256` | string | SHA-256 of the JSON encoding of `entries`, an empty list being `[]`. |
-| `truncated` | boolean | True when the list is incomplete or holds entries without a content hash: the entry limit, the bound of 32 MiB on the encoded entries or a hashing budget was reached, a directory past the depth or path bound was not entered, or the walk was cancelled. |
+| `truncated` | boolean | True when the list is incomplete or holds entries without a content hash: the entry limit, the bound of 32 MiB on the encoded entries, the bound of 1,000,000 names examined or a hashing budget was reached, a directory past the depth, path or open file bound was not entered, a file or a directory could not be opened because no descriptor was left, the walk was cancelled, or it took more than 30 seconds after a command that was itself cancelled. |
 | `entries` | list of objects | The changed paths. |
+
+A directory that the image or a snapshot already had is listed, as `modify`, when its mode or its owner changed.
+An entry has no owner: after a `chown` alone, the entry shows the mode the directory had all along. A change of
+the root directory `/` itself is not recorded, nor is one of the extended attributes or the access control list
+of a directory.
 
 <!-- members: EntryV1 -->
 | Member | Type | Meaning |
@@ -864,7 +876,7 @@ the bare image, such as the only command of a session.
 | `target` | string | A symlink target, verbatim. |
 | `path_escaped` | boolean | True when `path` holds the quoted form of a name that was not valid UTF-8. Absent when false. |
 | `target_escaped` | boolean | The same for `target`. Absent when false. |
-| `skipped` | string | `unreadable` or `too_large` when the entry was recorded without content; `too_large` also marks a directory that was not entered, because it is deeper than 128 levels or its path is longer than 4,096 bytes. Absent otherwise. |
+| `skipped` | string | `unreadable` or `too_large` when the entry was recorded without content; `too_large` also marks a directory that was not entered, because it is deeper than 128 levels, its path is longer than 4,096 bytes, or the diff held as many directories open as it may, or the diffs computed at the same time held, between them, as many as the limit on open files of the process leaves them. Absent otherwise. |
 
 <!-- members: ConnectionV1 -->
 | Member | Type | Meaning |

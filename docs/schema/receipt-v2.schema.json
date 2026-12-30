@@ -992,7 +992,7 @@
       "properties": {
         "manifest_sha256": {
           "type": "string",
-          "pattern": "^([0-9a-f]{64})?$"
+          "pattern": "^[0-9a-f]{64}$"
         },
         "entries": {
           "type": "integer",
@@ -1354,11 +1354,11 @@
       "properties": {
         "manifest_sha256": {
           "type": "string",
-          "pattern": "^([0-9a-f]{64})?$"
+          "pattern": "^[0-9a-f]{64}$"
         },
         "workspace_manifest_sha256": {
           "type": "string",
-          "pattern": "^([0-9a-f]{64})?$"
+          "pattern": "^[0-9a-f]{64}$"
         },
         "status": {
           "type": "string",

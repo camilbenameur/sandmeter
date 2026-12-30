@@ -88,7 +88,9 @@ What follows from it:
 
 In this version: not held. Every command needs root, state lives under `/run`
 in directories other users can traverse, and receipts are written
-world-readable under predictable names.
+world-readable under predictable names. Only `sandmeter run` keeps its mounts
+in a mount namespace of its own: the MCP server, `replay` and `escape` mount in
+the host's.
 
 ### The network position
 
@@ -207,7 +209,8 @@ snapshot renames, cleanup) is a host compromise. Run it on a throwaway VM.
 - No disk quota on the writable layer.
 - Under the gVisor backend the Sentry and the gofer are host root: a compromise
   of the Sentry does not land on an unprivileged uid.
-- Stale network lock files after a crash are not reclaimed.
+- What a killed sandmeter leaves stays on the host until root runs
+  `sandmeterd gc`, which nothing does by itself.
 - No per-sandbox user namespace ranges: all sandboxes share host uids
   1879048192-1879113727, so two concurrent sandboxes could signal each other's processes
   if they could see them (PID namespaces prevent seeing them).
@@ -218,3 +221,12 @@ snapshot renames, cleanup) is a host compromise. Run it on a throwaway VM.
   the native backend, where guest processes are host tasks, the same limit
   refuses the guest's fork. Case 13 of the escape suite reads `contained` on
   both, from the host counters.
+- Under the native backend, a command can outlive a sandmeter that dies without
+  cleaning up: SIGKILL, SIGQUIT, the out-of-memory killer, a crash. All that
+  ties the two is the parent-death signal of the command, which the command can
+  clear with `prctl` and which the kernel clears when a program changes its
+  user or group id. The command then runs without its time limit, keeps the
+  network access that its policy allows, and no receipt says so. Its cpu,
+  memory and task limits still hold. To end it, write 1, as root, to
+  `cgroup.kill` in its group under `/sys/fs/cgroup/sandmeter`. For the
+  sandboxes under `/run/sandmeter`, `sudo sandmeterd gc` does that.

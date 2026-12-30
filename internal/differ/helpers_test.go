@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -164,8 +165,8 @@ func walk(t *testing.T, in Input, b Budget) Result {
 }
 
 // wellFormed checks what holds for every result: lists that are never nil,
-// one entry per name, in the order of the record format, and counts that
-// are at least what is listed.
+// one entry per name, in the order of the record format, counts that are at
+// least what is listed, and a diff that a record can carry.
 func wellFormed(t *testing.T, res Result) {
 	t.Helper()
 	d := res.Diff
@@ -205,6 +206,29 @@ func wellFormed(t *testing.T, res Result) {
 	}
 	if (d.Status == receipt.DiffTruncated) != (len(d.Reasons) > 0) {
 		t.Errorf("status %q with reasons %v", d.Status, d.Reasons)
+	}
+	inRecord(t, d)
+}
+
+// inRecord checks that a diff can be signed: the rules of the receipt package
+// refuse none that the walk makes.
+func inRecord(t *testing.T, d receipt.DiffV2) {
+	t.Helper()
+	d.Base.Kind = receipt.BaseImage
+	id, policy, code := strings.Repeat("0", 32), []byte(`{}`), 0
+	hash := sha256.Sum256(policy)
+	_, err := receipt.EncodeV2(receipt.RecordV2{
+		Schema: receipt.SchemaV2, Kind: receipt.KindCommand, ID: id,
+		Chain: receipt.ChainV2{Session: id, Seq: 1},
+		Command: &receipt.CommandV2{
+			Policy: policy, PolicySHA256: hex.EncodeToString(hash[:]),
+			Outcome:  receipt.OutcomeV2{Status: receipt.StatusExited, ExitCode: &code},
+			Counters: receipt.CountersV2{Scope: receipt.ScopeWorkload},
+			Diff:     d,
+		},
+	})
+	if err != nil {
+		t.Errorf("a record of this diff is refused: %v", err)
 	}
 }
 

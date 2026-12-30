@@ -1,32 +1,42 @@
 #!/usr/bin/env bash
 # Checks, on a CI runner where the package is installed and the socket is
-# enabled, who can reach the control socket.
+# enabled, that a connection of a member starts the service, that the service
+# stays and that it takes the connection.
 #
 #   packaging/ci/service-check.sh
 #
-# It holds three things:
-#   1. the socket exists as root:sandmeter with mode 0660;
-#   2. a user outside the group is refused at connect, by the mode of the
-#      socket itself;
-#   3. without the group the socket unit fails and no socket exists: there
-#      is no wider mode to fall back to.
+# It is the command of the gate package-service. It says nothing about what
+# the service answers: that belongs to the gates quickstart and e2e.
 #
-# Step 3 deletes the group and puts it back, with the same number and the
-# same members, whatever happens in between. The script changes the host:
-# it refuses to run unless CI=true.
+# Exit status: 0 the service runs and has taken the connection; 1 a check failed; 127
+# the service said that it is not built in this version, and nothing else is
+# wrong. scripts/ci/gate.sh reports 127 as "absent". A service that ends for
+# any other reason, or without a word, is a failure.
+#
+# The units are left as the connection left them, running or failed: the
+# removal that install-check.sh tests next has to cope with both. The script
+# starts a service as root: it refuses to run unless CI=true.
 set -euo pipefail
 export LC_ALL=C
 
 if [ "${CI:-}" != "true" ]; then
-  echo "service-check: refusing to run outside CI: this deletes and restores a group and restarts a unit (set CI=true on a throwaway machine)" >&2
+  echo "service-check: refusing to run outside CI: this starts a service (set CI=true on a throwaway machine)" >&2
   exit 1
 fi
 
+# Looked for before anything: a missing command would end the script with 127,
+# which the gate reads as "absent".
+if ! command -v ss >/dev/null; then
+  echo "service-check: ss is not on PATH" >&2
+  exit 1
+fi
+
+here=$(cd "$(dirname "$0")" && pwd)
 socket=/run/sandmeter/sandmeter.sock
-group=sandmeter
-unit=sandmeter.socket
-# An account that exists everywhere and is in no group of interest.
-outsider=nobody
+state=/var/lib/sandmeter
+service=sandmeter.service
+# What cmd/sandmeterd says while it has no service to run.
+not_built="the root service is not built in this version"
 
 failures=0
 fail() {
@@ -34,103 +44,71 @@ fail() {
   failures=$((failures + 1))
 }
 
-for tool in python3 getent systemctl stat; do
-  if ! command -v "$tool" >/dev/null; then
-    echo "service-check: $tool is not on PATH" >&2
-    exit 1
-  fi
+main_pid() { systemctl show --property=MainPID --value "$service"; }
+
+# waiting prints how many connections to the socket nobody has taken yet: the
+# receive queue of the listening socket, and nothing if nothing listens.
+waiting() {
+  ss -xlH | awk -v path="$socket" '{ for (i = 3; i <= NF; i++) if ($i == path) print $(i - 2) }'
+}
+
+# A service that runs already would pass for one the connection started.
+sudo systemctl stop sandmeter.socket "$service"
+sudo systemctl reset-failed 'sandmeter.*'
+sudo systemctl start sandmeter.socket
+
+since="@$(date +%s.%6N)"
+if ! "$here/as-member.sh" python3 -I -c "$(cat "$here/connect.py")" "$socket"; then
+  fail "$(id -un) cannot connect to $socket"
+fi
+
+# The service starts within ten seconds, and two seconds later the same
+# process is still there. systemd calls a program that is about to end
+# "active" too, and starts it again for as long as the connection waits.
+for _ in $(seq 20); do
+  case "$(systemctl is-active "$service" || true)" in
+    active | failed) break ;;
+  esac
+  sleep 0.5
 done
-
-# describe prints what is at the socket path, for a failure message.
-describe() {
-  stat -c '%F, mode %a, owner %U, group %G' "$socket" 2>/dev/null || echo "nothing at $socket"
-}
-
-# --- 1. the socket as systemd made it ---------------------------------------
-if ! systemctl is-active --quiet "$unit"; then
-  fail "$unit is not active: $(systemctl is-active "$unit" || true)"
-  systemctl status "$unit" --no-pager >&2 || true
-fi
-if [ "$(stat -c '%F %a %U %G' "$socket" 2>/dev/null)" != "socket 660 root $group" ]; then
-  fail "$socket must be a socket, mode 660, owner root, group $group; found: $(describe)"
-fi
-
-# --- 2. a user outside the group --------------------------------------------
-if id -Gn "$outsider" | tr ' ' '\n' | grep -q -x -F "$group"; then
-  fail "the account $outsider is a member of $group: it cannot stand for an outsider"
-fi
-# The outsider can see the socket: the refusal below comes from the mode
-# of the socket, not from a directory that hides it.
-if ! sudo -u "$outsider" test -e "$socket"; then
-  fail "$outsider cannot see $socket: the directory above it is closed, so the next check would prove nothing about the socket's own mode"
-fi
-# connect(2) must fail with EACCES. Exit status of the helper: 0 refused
-# with EACCES, 1 connected, 2 failed for another reason.
-set +e
-sudo -u "$outsider" python3 -I -c '
-import errno, socket, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-try:
-    s.connect(sys.argv[1])
-except OSError as e:
-    if e.errno == errno.EACCES:
-        sys.exit(0)
-    print("connect failed with", errno.errorcode.get(e.errno, e.errno), file=sys.stderr)
-    sys.exit(2)
-print("connected", file=sys.stderr)
-sys.exit(1)
-' "$socket"
-status=$?
-set -e
-case $status in
-  0) echo "service-check: $outsider is refused at connect with EACCES" ;;
-  1) fail "$outsider, who is not in $group, connected to $socket" ;;
-  *) fail "the connect of $outsider failed for a reason other than EACCES (see above)" ;;
-esac
-
-# --- 3. without the group ---------------------------------------------------
-entry=$(getent group "$group" || true)
-if [ -z "$entry" ]; then
-  fail "the group $group does not exist"
-  echo "service-check: $failures check(s) failed" >&2
-  exit 1
-fi
-gid=$(printf '%s' "$entry" | cut -d: -f3)
-members=$(printf '%s' "$entry" | cut -d: -f4)
-
-restored=0
-restore() {
-  if [ "$restored" -eq 1 ]; then return; fi
-  restored=1
-  if ! getent group "$group" >/dev/null; then
-    sudo groupadd --system --gid "$gid" "$group"
-    if [ -n "$members" ]; then
-      sudo gpasswd --members "$members" "$group" >/dev/null
-    fi
+pid=$(main_pid)
+sleep 2
+stays=no
+if systemctl is-active --quiet "$service" && [ "$pid" != 0 ] && [ "$(main_pid)" = "$pid" ]; then
+  stays=yes
+  if ! systemctl is-active --quiet sandmeter.socket; then
+    fail "the service runs and its socket is $(systemctl is-active sandmeter.socket || true)"
   fi
-  sudo systemctl reset-failed "$unit" 2>/dev/null || true
-  sudo systemctl start "$unit"
-}
-trap restore EXIT
-
-sudo systemctl stop "$unit" sandmeter.service
-sudo groupdel "$group"
-if sudo systemctl start "$unit" 2>/dev/null; then
-  fail "$unit started although the group $group does not exist; at the socket path: $(describe)"
-else
-  echo "service-check: without the group, $unit fails to start"
-fi
-if sudo test -e "$socket"; then
-  fail "without the group a socket exists all the same: $(describe)"
+  # systemd holds the socket, so the connect above succeeds whether or not the
+  # service ever accepts: a service that hangs stays up too.
+  queued=$(waiting)
+  for _ in $(seq 20); do
+    [ "$queued" != 0 ] || break
+    sleep 0.5
+    queued=$(waiting)
+  done
+  if [ "$queued" != 0 ]; then
+    fail "the service runs and has not taken the connection; waiting at $socket: ${queued:-nothing listens}"
+  fi
 fi
 
-restore
-trap - EXIT
-if [ "$(getent group "$group" | cut -d: -f3,4)" != "$gid:$members" ]; then
-  fail "the group $group was not restored as it was ($gid:$members): $(getent group "$group" || echo absent)"
+# systemd creates the state directory before the program starts. It will
+# hold the key that signs receipts.
+found=$(sudo stat -c '%F %a %U %G' "$state" 2>/dev/null || echo missing)
+if [ "$found" != "directory 700 root root" ]; then
+  fail "$state must be a directory, mode 700, owner root, group root; found: $found"
 fi
-if [ "$(stat -c '%F %a %U %G' "$socket" 2>/dev/null)" != "socket 660 root $group" ]; then
-  fail "after the group came back, $socket is not root:$group 660 again; found: $(describe)"
+
+if [ "$stays" = no ]; then
+  sudo journalctl --sync
+  said=$(sudo journalctl --unit="$service" --since="$since" --output=cat --no-pager)
+  if [ "$failures" -eq 0 ] && grep -q -F "$not_built" <<<"$said"; then
+    echo "service-check: the service ends at once and says that it is not built"
+    exit 127
+  fi
+  fail "$service did not stay up after a member connected; its log:"
+  printf '%s\n' "$said" >&2
+  systemctl status "$service" --no-pager >&2 || true
 fi
 
 if [ "$failures" -ne 0 ]; then

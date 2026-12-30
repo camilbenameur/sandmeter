@@ -148,18 +148,20 @@ func TestRootEnterPrivateMountNSStartsTheProgramAgain(t *testing.T) {
 		}
 	})
 
-	t.Run("SIGTERM reaches the process in the new namespace", func(t *testing.T) {
-		h := startEnterHelper(t, "wait")
-		h.expect(t, "ready")
-		// Sent to the supervisor alone: only a relay can bring it to the
-		// process that waits, which does not handle it and so dies of it.
-		if err := h.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-			t.Fatal(err)
-		}
-		if got := h.wait(t); got != 128+int(syscall.SIGTERM) {
-			t.Errorf("the helper exited with %d, want %d: 128 plus SIGTERM, the death of the process it supervised", got, 128+int(syscall.SIGTERM))
-		}
-	})
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+		t.Run(sig.String()+" reaches the process in the new namespace", func(t *testing.T) {
+			h := startEnterHelper(t, "wait")
+			h.expect(t, "ready")
+			// Sent to the supervisor alone: only a relay can bring it to the
+			// process that waits, which does not handle it and so dies of it.
+			if err := h.cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			if got := h.wait(t); got != 128+int(sig) {
+				t.Errorf("the helper exited with %d, want %d: 128 plus the signal, the death of the process it supervised", got, 128+int(sig))
+			}
+		})
+	}
 
 	t.Run("the process in the new namespace does not outlive the supervisor", func(t *testing.T) {
 		h := startEnterHelper(t, "wait")

@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // signPayload wraps arbitrary bytes in an envelope that the key of the test
@@ -210,6 +212,69 @@ func TestV2IsStrict(t *testing.T) {
 	}
 	if _, err := DecodeV2(stop); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestV2PolicyIsInTheEncoding: the policy of a record is held to the encoding
+// of the rest of the payload, although nothing knows its keys. Every payload
+// here is signed and carries the hash of the policy it holds.
+func TestV2PolicyIsInTheEncoding(t *testing.T) {
+	command, err := EncodeV2(vectorRecords(t)[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	withPolicy := func(policy string) []byte {
+		p := bytes.Replace(command, []byte(vectorPolicy), []byte(policy), 1)
+		return bytes.Replace(p, []byte(hexSHA256([]byte(vectorPolicy))), []byte(hexSHA256([]byte(policy))), 1)
+	}
+	for name, c := range map[string]struct{ policy, text string }{
+		"a key twice":                   {`{"a":1,"a":2}`, "duplicate"},
+		"a key twice, nested":           {`{"a":[{"b":1,"c":0,"b":2}]}`, "duplicate"},
+		"a key twice, once escaped":     {`{"a":1,"\u0061":2}`, "duplicate"},
+		"a letter written as an escape": {`{"a":"\u0061"}`, "at its byte 6"},
+		"an escaped slash":              {`{"a":"\/"}`, "at its byte 6"},
+		"an escape in upper case":       {`{"a":"\u003C"}`, "at its byte 11"},
+		"a short escape written long":   {`{"a":"\u000a"}`, "at its byte 7"},
+		"half of a surrogate pair":      {`{"a":"\ud800"}`, "surrogate"},
+	} {
+		_, err := VerifyRecord(signPayload(t, withPolicy(c.policy)), vectorPub())
+		if !errors.Is(err, ErrMalformed) || !strings.Contains(err.Error(), "command.policy: ") || !strings.Contains(err.Error(), c.text) {
+			t.Errorf("%s: err = %v\n\twant a refusal of command.policy mentioning %q", name, err, c.text)
+		}
+	}
+
+	// The key that is given twice is not quoted in full in the error.
+	long := strconv.Quote(strings.Repeat("k", 1<<20))
+	_, err = VerifyRecord(signPayload(t, withPolicy("{"+long+":1,"+long+":2}")), vectorPub())
+	if !errors.Is(err, ErrMalformed) {
+		t.Errorf("a key of 1 MiB twice: it was accepted")
+	} else if len(err.Error()) > 1024 {
+		t.Errorf("a key of 1 MiB twice: the error is %d bytes long", len(err.Error()))
+	}
+
+	// What a policy holds is not looked at: keys that no build knows, in any
+	// order, and numbers in any form.
+	for _, policy := range []string{`{}`, `{"z":1,"a":{"z":1}}`, `{"a":1.50,"b":1e3,"c":-0,"d":123456789012345678901234567890}`} {
+		v, err := VerifyRecord(signPayload(t, withPolicy(policy)), vectorPub())
+		if err != nil || string(v.V2.Command.Policy) != policy {
+			t.Errorf("the policy %s: %v", policy, err)
+		}
+	}
+
+	// A policy is encoded by encoding/json, which must write every character
+	// as this check wants it, in a key and in a value.
+	var every strings.Builder
+	for r := range rune(utf8.MaxRune + 1) {
+		if utf8.ValidRune(r) {
+			every.WriteRune(r)
+		}
+	}
+	policy, err := json.Marshal(map[string]string{every.String(): every.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkPolicyEncoding(policy); err != nil {
+		t.Errorf("a policy that holds every character: %v", err)
 	}
 }
 

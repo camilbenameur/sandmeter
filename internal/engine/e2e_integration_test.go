@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,11 +16,13 @@ import (
 
 	"github.com/camilbenameur/sandmeter/internal/backend/gvisor"
 	"github.com/camilbenameur/sandmeter/internal/backend/native"
+	"github.com/camilbenameur/sandmeter/internal/cgroup"
 	"github.com/camilbenameur/sandmeter/internal/hidden"
 	"github.com/camilbenameur/sandmeter/internal/image"
 	"github.com/camilbenameur/sandmeter/internal/layout"
 	"github.com/camilbenameur/sandmeter/internal/prototype/policy"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
+	"github.com/camilbenameur/sandmeter/internal/testhost"
 	"github.com/camilbenameur/sandmeter/receipt"
 )
 
@@ -36,14 +39,12 @@ func envOr(k, def string) string {
 func TestMain(m *testing.M) {
 	// The native backend re-executes this test binary as the sandbox init.
 	hidden.DispatchLegacy(os.Args)
-	os.Exit(m.Run())
+	os.Exit(testhost.Main(m))
 }
 
 func newTestEngine(t *testing.T) (*Engine, ed25519.PublicKey) {
 	t.Helper()
-	if os.Geteuid() != 0 {
-		t.Skip("needs root")
-	}
+	testhost.Require(t, testhost.Root, testhost.Cgroup2, testhost.Overlay)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -57,11 +58,27 @@ func newTestEngine(t *testing.T) (*Engine, ed25519.PublicKey) {
 			t.Fatal(err)
 		}
 	}
+	nativeState, gvisorState := filepath.Join(state, "native"), filepath.Join(state, "gvisor")
+	nativeNet, gvisorNet := filepath.Join(nativeState, "net"), filepath.Join(gvisorState, "net")
+	runscRoot := filepath.Join(gvisorState, "runsc")
+	// The backends make these directories on first use and keep them. They
+	// are made before the host is read, so that what the comparison finds in
+	// them is a session, a network lock or a gVisor sandbox that was left.
+	for _, dir := range []string{nativeNet, gvisorNet, runscRoot} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// After the first t.TempDir, whose removal then follows the comparison.
+	testhost.AssertClean(t, testhost.Scope{
+		StateRoots: []string{nativeState, nativeNet, gvisorState, gvisorNet},
+		RunscRoots: []string{runscRoot},
+	})
 	bs := map[string]sandbox.Backend{
-		"native": native.New(native.Options{StateDir: filepath.Join(state, "native")}),
+		"native": native.New(native.Options{StateDir: nativeState}),
 	}
 	if _, err := exec.LookPath("runsc"); err == nil {
-		bs["gvisor"] = gvisor.New(gvisor.Options{StateDir: filepath.Join(state, "gvisor")})
+		bs["gvisor"] = gvisor.New(gvisor.Options{StateDir: gvisorState})
 	}
 	return &Engine{
 		Store:      &image.Store{Root: filepath.Join(home, "images"), IDShift: layout.DefaultIDBase},
@@ -140,18 +157,80 @@ func TestExitStatus(t *testing.T) {
 	e, pub := newTestEngine(t)
 	forEachBackend(t, e, func(t *testing.T, backend string) {
 		s := start(t, e, backend, policy.Default())
-		o := runOK(t, s, "sh", "-c", "exit 7")
-		if o.Result.ExitCode != 7 {
-			t.Fatalf("exit %d, want 7; stderr %q", o.Result.ExitCode, o.Result.Stderr)
-		}
-		rec, err := receipt.Verify(o.Envelope, pub)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if rec.ExitCode != 7 {
-			t.Errorf("the receipt says exit %d, want 7", rec.ExitCode)
+		// 128 is also what runsc ends with when it fails itself.
+		for _, want := range []int{7, 128} {
+			o := runOK(t, s, "sh", "-c", fmt.Sprintf("exit %d", want))
+			if o.Result.ExitCode != want {
+				t.Fatalf("exit %d, want %d; stderr %q", o.Result.ExitCode, want, o.Result.Stderr)
+			}
+			rec, err := receipt.Verify(o.Envelope, pub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec.ExitCode != want {
+				t.Errorf("the receipt says exit %d, want %d", rec.ExitCode, want)
+			}
 		}
 	})
+}
+
+// TestAProgramThatIsNotInTheImage runs nothing, so there is nothing to sign,
+// and the session goes on.
+func TestAProgramThatIsNotInTheImage(t *testing.T) {
+	e, _ := newTestEngine(t)
+	forEachBackend(t, e, func(t *testing.T, backend string) {
+		s := start(t, e, backend, policy.Default())
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		o, err := s.Run(ctx, []string{"/nosuch"})
+		if err == nil {
+			t.Errorf("no error, exit %d, stderr %q", o.Result.ExitCode, o.Result.Stderr)
+		}
+		noReceipt(t, e, s)
+		if o := runOK(t, s, "true"); o.Result.ExitCode != 0 {
+			t.Errorf("the next command: exit %d, stderr %q", o.Result.ExitCode, o.Result.Stderr)
+		}
+	})
+}
+
+// TestASentryKilledUnderACommand takes the processes of a gVisor command away:
+// the status that is left is that of the Sentry, and nothing is signed.
+func TestASentryKilledUnderACommand(t *testing.T) {
+	e, _ := newTestEngine(t)
+	if _, ok := e.Backends["gvisor"]; !ok {
+		t.Skip("no runsc in PATH")
+	}
+	s := start(t, e, "gvisor", policy.Default())
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	killed := make(chan error, 1)
+	go func() {
+		started := filepath.Join(s.Sandbox().(*gvisor.Sandbox).Merged(), "workspace", "started")
+		for ctx.Err() == nil {
+			if _, err := os.Stat(started); err == nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		killed <- os.WriteFile(filepath.Join(cgroup.DefaultParent, s.Sandbox().ID()+"-1", "cgroup.kill"), []byte("1"), 0)
+	}()
+	o, err := s.Run(ctx, []string{"sh", "-c", "touch /workspace/started; sleep 60"})
+	cancel()
+	if kerr := <-killed; kerr != nil {
+		t.Fatalf("kill: %v, run: %v", kerr, err)
+	}
+	if err == nil {
+		t.Errorf("no error, exit %d, killed %q, stderr %q", o.Result.ExitCode, o.Result.Killed, o.Result.Stderr)
+	}
+	noReceipt(t, e, s)
+}
+
+func noReceipt(t *testing.T, e *Engine, s *Session) {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(e.ReceiptDir, s.ID+"-*.json"))
+	if err != nil || len(files) != 0 {
+		t.Errorf("receipts written: %v (%v)", files, err)
+	}
 }
 
 func TestReadOnlyRoot(t *testing.T) {
@@ -188,6 +267,42 @@ func TestSnapshotRestore(t *testing.T) {
 		o = runOK(t, s, "sh", "-c", "test -e /workspace/f && echo present || echo absent")
 		if strings.TrimSpace(string(o.Result.Stdout)) != "absent" {
 			t.Fatalf("after restore to image: %q", o.Result.Stdout)
+		}
+	})
+}
+
+// TestTmpWithAWritableRoot holds /tmp to what the rest of a writable root does:
+// what a command writes there is in the diff, in a snapshot and there for the
+// next command.
+func TestTmpWithAWritableRoot(t *testing.T) {
+	e, _ := newTestEngine(t)
+	forEachBackend(t, e, func(t *testing.T, backend string) {
+		p := policy.Default()
+		p.Filesystem.ReadOnlyRoot = false
+		s := start(t, e, backend, p)
+		o := runOK(t, s, "sh", "-c", "echo one > /tmp/kept")
+		listed := false
+		for _, en := range o.Receipt.Diff.Entries {
+			if strings.TrimPrefix(en.Path, "/") == "tmp/kept" {
+				listed = en.Op == "add"
+			}
+		}
+		if !listed {
+			t.Errorf("the diff does not show tmp/kept as added: %+v", o.Receipt.Diff.Entries)
+		}
+		if o = runOK(t, s, "cat", "/tmp/kept"); string(o.Result.Stdout) != "one\n" {
+			t.Fatalf("the next command reads %q, stderr %q", o.Result.Stdout, o.Result.Stderr)
+		}
+		snap, err := s.Snapshot(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runOK(t, s, "sh", "-c", "echo two > /tmp/kept")
+		if err := s.Restore(context.Background(), snap); err != nil {
+			t.Fatal(err)
+		}
+		if o = runOK(t, s, "cat", "/tmp/kept"); string(o.Result.Stdout) != "one\n" {
+			t.Errorf("after restore: %q, stderr %q", o.Result.Stdout, o.Result.Stderr)
 		}
 	})
 }

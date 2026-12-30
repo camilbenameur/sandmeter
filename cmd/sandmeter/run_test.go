@@ -3,12 +3,16 @@ package main
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/camilbenameur/sandmeter/internal/engine"
+	"github.com/camilbenameur/sandmeter/internal/exit"
+	"github.com/camilbenameur/sandmeter/internal/fsx"
 	"github.com/camilbenameur/sandmeter/internal/prototype/sandbox"
 	"github.com/camilbenameur/sandmeter/receipt"
 )
@@ -66,5 +70,40 @@ func TestRunExitsWithTheStatusOfTheCommand(t *testing.T) {
 		if rec.ExitCode != status {
 			t.Errorf("the receipt says exit %d, want %d", rec.ExitCode, status)
 		}
+	}
+}
+
+// Whatever mount namespace the caller of "run" is in, it is not the worker's.
+func TestTheWorkerHasAMountNamespaceOfItsOwn(t *testing.T) {
+	if reflect.ValueOf(startWorker).Pointer() != reflect.ValueOf(fsx.EnterOwnMountNS).Pointer() {
+		t.Error("run does not start its worker with fsx.EnterOwnMountNS")
+	}
+}
+
+// The worker is started from the top of the program, so the process that
+// starts it must not have read or made anything yet.
+func TestRunStartsItsWorkerBeforeItTouchesAnything(t *testing.T) {
+	saved := startWorker
+	t.Cleanup(func() { startWorker = saved })
+	starts := 0
+	startWorker = func() error {
+		starts++
+		return errors.New("no namespace")
+	}
+	home := filepath.Join(t.TempDir(), "home")
+	t.Setenv("SANDMETER_HOME", home)
+
+	code, _, stderr := runCLI("run", "-policy", filepath.Join(t.TempDir(), "missing.toml"), "--", "true")
+	if code != exit.Failure || !strings.Contains(stderr, "no namespace") || starts != 1 {
+		t.Errorf("exit %d after %d starts, stderr %q; want %d, the failure of the worker and not of the policy", code, starts, stderr, exit.Failure)
+	}
+	if _, err := os.Lstat(home); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the state directory: %v, want none", err)
+	}
+	for _, args := range [][]string{{"run"}, {"run", "-nonsense", "--", "true"}, {"run", "-h"}} {
+		runCLI(args...)
+	}
+	if starts != 1 {
+		t.Errorf("a command line that runs nothing started %d workers", starts-1)
 	}
 }

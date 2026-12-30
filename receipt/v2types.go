@@ -713,7 +713,9 @@ type DiffCountsV2 struct {
 	// Exact is true when the whole writable layer was walked: the counts are
 	// then the true numbers, whatever the list holds. It is false when the
 	// walk itself stopped early (DiffReasonScan, DiffReasonCancelled,
-	// DiffError): the counts are then lower bounds.
+	// DiffError) or did not enter a directory (DiffReasonDepth, or an entry of
+	// type TypeDir with Skipped set that is not a delete): the counts are then
+	// lower bounds.
 	Exact    bool  `json:"exact"`
 	Added    int64 `json:"added"`
 	Modified int64 `json:"modified"`

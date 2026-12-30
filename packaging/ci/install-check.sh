@@ -35,7 +35,8 @@ trap 'rm -rf "$work"' EXIT
 # host_state prints one line per thing on this host that belongs to
 # sandmeter, in the vocabulary of packaging/footprint.txt: an absolute path,
 # or "group:NAME". Besides those, lines the footprint can never list: a unit
-# file systemd knows, a unit that is active, the package in dpkg's records.
+# file systemd knows, a unit that is not inactive (a failed one outlives its
+# file), the package in dpkg's records.
 #
 # Paths are found by name, anywhere a package or an administrator's command
 # puts files. Left out: /home and /tmp, where this checkout and the build
@@ -49,7 +50,7 @@ host_state() {
   # Each of the three commands below may exit non-zero when it finds
   # nothing, which is the answer wanted here.
   { systemctl list-unit-files --no-legend --no-pager 'sandmeter*' || true; } | awk '{ print "unit-file:" $1 ":" $2 }'
-  { systemctl list-units --no-legend --no-pager --plain --state=active 'sandmeter*' || true; } | awk '{ print "active-unit:" $1 }'
+  { systemctl list-units --no-legend --no-pager --plain 'sandmeter*' || true; } | awk '{ print "unit:" $1 ":" $3 }'
   { dpkg-query --show --showformat='package:${Package}:${db:Status-Abbrev}\n' sandmeter 2>/dev/null || true; } | tr -d ' '
 }
 
@@ -135,6 +136,51 @@ if [ "$("$here/as-member.sh" id -Gn | tr ' ' '\n' | grep -c -x -F sandmeter)" -n
 fi
 
 # --- who reaches the socket ------------------------------------------------
+if ! "$here/socket-check.sh"; then
+  fail "the socket check failed"
+fi
+
+# --- the checks can fail ---------------------------------------------------
+# A check that passes whatever is installed proves nothing. The installation
+# is broken here on purpose, one way at a time, and the check must exit 1 and
+# name what is wrong. Status 127 of the service check is not a failure to it.
+must_fail() { # WHAT MESSAGE CHECK
+  local status=0
+  "$here/$3" >"$work/broken" 2>&1 || status=$?
+  if [ "$status" -eq 1 ] && grep -q -F "$2" "$work/broken"; then
+    echo "install-check: $3 fails with $1"
+    return
+  fi
+  fail "$3 with $1: status $status, want 1 and \"$2\"; it said:"
+  sed 's/^/  /' "$work/broken" >&2
+}
+restart_socket() {
+  sudo systemctl daemon-reload
+  sudo systemctl stop sandmeter.socket sandmeter.service
+  sudo systemctl reset-failed 'sandmeter.*'
+  sudo systemctl start sandmeter.socket
+}
+# must_fail_with UNIT LINES MESSAGE CHECK: LINES are added to the unit from
+# /run, where they outlive neither this step nor a reboot.
+must_fail_with() {
+  local drop_in=/run/systemd/system/$1.d
+  sudo mkdir -p "$drop_in"
+  printf '%s\n' "$2" | sudo tee "$drop_in/broken.conf" >/dev/null
+  restart_socket
+  must_fail "$1: ${2//$'\n'/ }" "$3" "$4"
+  sudo rm -r "$drop_in"
+  restart_socket
+}
+sudo systemctl disable sandmeter.socket
+must_fail "a socket that is not enabled" "sandmeter.socket is not enabled" socket-check.sh
+sudo systemctl enable sandmeter.socket
+must_fail_with sandmeter.socket $'[Socket]\nSocketMode=0666' "who is not in sandmeter, connected to" socket-check.sh
+must_fail_with sandmeter.socket $'[Socket]\nSocketMode=0600' "who is a member of sandmeter, cannot connect to" socket-check.sh
+must_fail_with sandmeter.service $'[Service]\nExecStart=\nExecStart=/bin/false' "sandmeter.service did not stay up" service-check.sh
+must_fail_with sandmeter.service $'[Service]\nExecStart=\nExecStart=/bin/sleep 600' "has not taken the connection" service-check.sh
+
+# --- whether a service takes a connection to it ------------------------------
+# Last before the removal, which so meets a host where the service has run.
 if ! "$root/scripts/ci/gate.sh" package-service -- "$here/service-check.sh"; then
   fail "the service check failed"
 fi

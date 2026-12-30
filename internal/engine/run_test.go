@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -66,5 +67,36 @@ func TestRunRefusesAnOversizedReceipt(t *testing.T) {
 	}
 	if files, err := os.ReadDir(s.e.ReceiptDir); err != nil || len(files) != 0 {
 		t.Errorf("%d receipts written, error %v", len(files), err)
+	}
+}
+
+// An argument that JSON or execve would change is refused with its position,
+// and nothing runs: the command would act on another name than the one given,
+// and its receipt would sign that name.
+func TestRunRefusesAnArgumentItWouldChange(t *testing.T) {
+	ran := 0
+	s := fakeSession(t, &fakeSandbox{upper: t.TempDir(), exec: func() { ran++ }})
+	for _, arg := range []string{"caf\xe9", "a\x00b"} {
+		if _, err := s.Run(t.Context(), []string{"rm", arg}); err == nil || !strings.Contains(err.Error(), "argv[1]") {
+			t.Errorf("%q: err = %v, want a refusal that names argv[1]", arg, err)
+		}
+	}
+	files, err := os.ReadDir(s.e.ReceiptDir)
+	if ran != 0 || err != nil || len(files) != 0 {
+		t.Errorf("%d commands ran and %d receipts were written (%v)", ran, len(files), err)
+	}
+
+	// Text that is valid UTF-8 is signed as it was given, U+FFFD included.
+	argv := []string{"rm", "café", "caf\ufffd", ""}
+	out, err := s.Run(t.Context(), argv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := receipt.Verify(out.Envelope, s.e.Key.Public().(ed25519.PublicKey))
+	if err != nil || !slices.Equal(r.Argv, argv) || ran != 1 {
+		t.Errorf("signed argv %q (%v) after %d commands, want %q", r.Argv, err, ran, argv)
+	}
+	if got := filepath.Base(out.ReceiptPath); got != "fake-1.json" {
+		t.Errorf("the receipt of the first command is %s", got)
 	}
 }

@@ -61,3 +61,24 @@ func TestDiffUpperOpaque(t *testing.T) {
 		t.Errorf("dir/new missing: %+v", d.Entries)
 	}
 }
+
+// A new owner is a change of a directory even when its mode stays.
+func TestDiffUpperDirectoryOwner(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to give a directory away")
+	}
+	testhost.AssertClean(t)
+	lower, upper := t.TempDir(), t.TempDir()
+	for _, name := range []string{"same", "user", "group"} {
+		mkdir(t, lower, name, 0o755)
+		mkdir(t, upper, name, 0o755)
+	}
+	must(t, os.Chown(filepath.Join(upper, "user"), 1, 0))
+	must(t, os.Chown(filepath.Join(upper, "group"), 0, 1))
+	d, err := DiffUpper(t.Context(), upper, []string{lower}, 0)
+	must(t, err)
+	m := byPath(d)
+	if len(d.Entries) != 2 || m["user|modify"].Mode != 0o755 || m["group|modify"].Mode != 0o755 {
+		t.Errorf("entries = %+v, want user and group", d.Entries)
+	}
+}

@@ -25,6 +25,9 @@ func TestMain(m *testing.M) {
 	if dir := os.Getenv(helperEnv); dir != "" {
 		os.Exit(deepChainHelper(dir))
 	}
+	if mode := os.Getenv(againEnv); mode != "" {
+		os.Exit(runAgainHelper(mode))
+	}
 	os.Exit(m.Run())
 }
 

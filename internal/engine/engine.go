@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 
@@ -33,6 +34,10 @@ import (
 // DiffLimit caps the number of entries in a receipt diff.
 const DiffLimit = 100000
 
+// cancelledDiffTime is how long the diff of a cancelled command may take. A
+// variable so tests can lower it.
+var cancelledDiffTime = 30 * time.Second
+
 // Engine runs sandboxes and signs receipts. Fields must be set before use.
 type Engine struct {
 	Store      *image.Store
@@ -40,6 +45,10 @@ type Engine struct {
 	Key        ed25519.PrivateKey
 	ReceiptDir string
 	Version    string
+
+	// xattrs reads the overlay marks of the layers. Nil means the kernel;
+	// tests replace it.
+	xattrs differ.XattrReader
 
 	mu       sync.Mutex
 	sessions map[string]*Session
@@ -191,8 +200,12 @@ type Output struct {
 	ReceiptPath string
 }
 
-// Run executes argv and writes a signed receipt.
+// Run executes argv and writes a signed receipt. An argument that is not
+// valid UTF-8 or holds a NUL byte is refused before anything runs.
 func (s *Session) Run(ctx context.Context, argv []string) (Output, error) {
+	if err := checkArgv(argv); err != nil {
+		return Output{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.count++
@@ -245,14 +258,17 @@ func (s *Session) receipt(ctx context.Context, argv []string, res sandbox.Result
 		return receipt.Receipt{}, err
 	}
 	var diff receipt.Diff
-	// A command that was cancelled still has its changes listed, within the
-	// walker's budgets: a cancel cuts the diff only when it comes later.
+	// A command that was cancelled still has its changes listed: a cancel cuts
+	// the diff only when it comes later. Nothing can cancel that diff any
+	// more, so it has a time limit of its own.
 	if ctx.Err() != nil {
-		ctx = context.WithoutCancel(ctx)
+		var stop context.CancelFunc
+		ctx, stop = context.WithTimeout(context.WithoutCancel(ctx), cancelledDiffTime)
+		defer stop()
 	}
 	if l, ok := s.sb.(sandbox.Layered); ok {
 		upper, lowers := l.Layers()
-		diff, err = differ.DiffUpper(ctx, upper, lowers, DiffLimit)
+		diff, err = differ.DiffUpperWith(ctx, upper, lowers, DiffLimit, s.e.xattrs)
 		if err != nil {
 			return receipt.Receipt{}, fmt.Errorf("diff: %w", err)
 		}
@@ -348,4 +364,18 @@ func kernel() string {
 		return "unknown"
 	}
 	return unix.ByteSliceToString(u.Sysname[:]) + " " + unix.ByteSliceToString(u.Release[:])
+}
+
+// checkArgv refuses an argument that would not reach the command as it was
+// given. The arguments travel to the backend, and into the receipt, as JSON,
+// where an encoder writes U+FFFD in the place of a byte that is not UTF-8 and
+// says nothing: the command would act on another name, and the receipt would
+// sign that name. A NUL byte ends an argument for execve(2).
+func checkArgv(argv []string) error {
+	for i, a := range argv {
+		if !utf8.ValidString(a) || strings.ContainsRune(a, 0) {
+			return fmt.Errorf("argv[%d] is not valid UTF-8 or holds a NUL byte, so the command was not run", i)
+		}
+	}
+	return nil
 }

@@ -261,14 +261,20 @@ func TestReleaseConfiguration(t *testing.T) {
 		"-X main.version={{ .Version }} -X main.commit={{ .FullCommit }} -X main.date={{ .CommitDate }}",
 		`mod_timestamp: "{{ .CommitTimestamp }}"`,
 		"name_template: checksums.txt", "algorithm: sha256",
-		`signature: "${artifact}.sigstore.json"`, `"--bundle=${signature}"`,
-		"draft: true", "disable: true",
+		// The build publishes nothing, whatever flags it is started with.
+		// Without this block GoReleaser would publish for real.
+		"\nrelease:\n  disable: true\n",
+		"\nchangelog:\n  disable: true\n",
 		"type: config|noreplace",
 		"maintainer: The sandmeter maintainers",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the configuration lacks %q", want)
 		}
+	}
+	// Nor does it sign: the workflow signs what was checked after the build.
+	if strings.Contains(text, "\nsigns:") {
+		t.Error("the configuration signs: the build would sign files that nothing has checked yet")
 	}
 	// Every file the package installs is in the list the build and the
 	// install check hold it to, and nothing else is.
