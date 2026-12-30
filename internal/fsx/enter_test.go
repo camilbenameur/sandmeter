@@ -141,7 +141,7 @@ func runAgainHelper(mode string) int {
 	}
 	got := make(chan os.Signal, 1)
 	if mode == "catch" {
-		signal.Notify(got, syscall.SIGINT, syscall.SIGTERM)
+		signal.Notify(got, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM)
 	}
 	fmt.Printf("ready hup-ignored=%v leader=%v\n", signal.Ignored(syscall.SIGHUP), syscall.Getpgrp() == os.Getpid())
 	select {
@@ -203,8 +203,12 @@ func TestASignalReachesTheNewProcess(t *testing.T) {
 			t.Errorf("%v: status %d, want %d", sig, code, 128+int(sig))
 		}
 	}
-	if out, code := startRunAgain(t, "catch", ready).send(t, syscall.SIGINT); out != "got interrupt" || code != 7 {
-		t.Errorf("a caught interrupt: %q, status %d, want the signal and 7", out, code)
+	// SIGQUIT is only sent to a process that catches it: left alone, it makes a
+	// Go program print its goroutines.
+	for sig, want := range map[syscall.Signal]string{syscall.SIGINT: "got interrupt", syscall.SIGQUIT: "got quit"} {
+		if out, code := startRunAgain(t, "catch", ready).send(t, sig); out != want || code != 7 {
+			t.Errorf("a caught %v: %q, status %d, want the signal and 7", sig, out, code)
+		}
 	}
 }
 
