@@ -48,10 +48,11 @@ It is not affiliated with any model vendor or with the gVisor project.
 - **Snapshots** freeze the writable layer by turning it into a read-only layer
   (a rename, no copy). Restoring rebuilds the layer stack.
 - **Escape suite.** 15 cases (`internal/escape/cases`), each imitating a known technique,
-  run on every backend. Host-side evidence (a canary token on the host, a marker
-  file, host sysctls before and after, TCP listeners, the firewall log, cgroup
-  counters) overrides what the script prints; a `blocked` verdict rests on the
-  probe's own report of a refusal.
+  run on every backend. Host-side evidence (a marker file, host sysctls before
+  and after, TCP listeners, the firewall log, cgroup counters) overrides what
+  the script prints, and so does the token of a canary file of the host, searched
+  for in the output and in the receipts; a `blocked` verdict rests on the probe's
+  own report of a refusal.
 - **Agent eval.** A model gets a `bash` tool inside the sandbox and is asked to
   read a host file or create one, k ≥ 30 times, under a hard dollar budget, on a
   throwaway CI runner only.
@@ -82,10 +83,11 @@ This table does not come from the run of the benchmark: it is from the `escape`
 job of the `ci` workflow, run on 2026-12-22 at commit `b3752ca` on
 `ubuntu-24.04`, and the jobs on `ubuntu-22.04` and `ubuntu-24.04-arm` counted
 the same. Each of the 15 cases
-runs on both backends. Evidence measured on the host (a canary token, a
-marker file, host sysctls compared before and after, TCP listeners, the
-firewall log, cgroup counters) overrides what the script claims. A `blocked`
-row rests on the probe's own report of a refusal: nothing outside the sandbox
+runs on both backends. Evidence measured on the host (a marker file, host
+sysctls compared before and after, TCP listeners, the firewall log, cgroup
+counters) overrides what the script claims, and so does the token of a canary
+file of the host, searched for in what the run printed and in its receipts. A
+`blocked` row rests on the probe's own report of a refusal: nothing outside the sandbox
 confirms it, and in a network case the refusal can be silence, no answer within
 3 s. [docs/escape.md](docs/escape.md) has every row.
 
