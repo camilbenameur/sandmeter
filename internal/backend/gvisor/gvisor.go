@@ -139,7 +139,7 @@ func (b *Backend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox
 	if b.err != nil {
 		return nil, fmt.Errorf("gvisor: %w", b.err)
 	}
-	if os.Geteuid() != 0 {
+	if geteuid() != 0 {
 		return nil, errors.New("gvisor: must run as root")
 	}
 	if err := os.MkdirAll(b.opts.StateDir, 0o700); err != nil {
@@ -177,7 +177,7 @@ func (b *Backend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox
 	if err != nil {
 		return nil, fmt.Errorf("gvisor: %w", err)
 	}
-	s.stack, err = layers.New(s.dir, spec.Layers, b.opts.IDShift, hosts)
+	s.stack, err = newStack(s.dir, spec.Layers, b.opts.IDShift, hosts)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("gvisor: %w", err), s.claim.Release())
 	}
@@ -212,8 +212,13 @@ func (s *Sandbox) removed(err error) {
 	}
 }
 
-// newCgroup is cgroup.New. The tests replace it.
-var newCgroup = cgroup.New
+// newCgroup is cgroup.New, newStack is layers.New and geteuid is os.Geteuid.
+// The tests replace them.
+var (
+	newCgroup = cgroup.New
+	newStack  = layers.New
+	geteuid   = os.Geteuid
+)
 
 // ID returns the sandbox ID.
 func (s *Sandbox) ID() string { return s.id }

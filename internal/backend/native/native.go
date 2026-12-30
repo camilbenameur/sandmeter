@@ -167,7 +167,7 @@ func (b *Backend) Start(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox
 	if err != nil {
 		return nil, fmt.Errorf("native: %w", err)
 	}
-	s.stack, err = layers.New(s.dir, spec.Layers, b.opts.IDShift, hosts)
+	s.stack, err = newStack(s.dir, spec.Layers, b.opts.IDShift, hosts)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("native: %w", err), s.claim.Release())
 	}
@@ -240,8 +240,11 @@ func (s *Sandbox) removed(err error) {
 	}
 }
 
-// newCgroup is cgroup.New. The tests replace it.
-var newCgroup = cgroup.New
+// newCgroup is cgroup.New and newStack is layers.New. The tests replace them.
+var (
+	newCgroup = cgroup.New
+	newStack  = layers.New
+)
 
 // ID returns the sandbox ID.
 func (s *Sandbox) ID() string { return s.id }
