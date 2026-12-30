@@ -18,6 +18,8 @@ const module = "github.com/camilbenameur/sandmeter/"
 // pkg is what the go command says about one package of the module.
 type pkg struct {
 	ImportPath   string
+	GoFiles      []string
+	CgoFiles     []string
 	Imports      []string
 	Deps         []string
 	TestImports  []string
@@ -46,7 +48,7 @@ func graph(t *testing.T, tags string) map[string]pkg {
 	t.Helper()
 	g := graphs[tags]
 	g.once.Do(func() {
-		args := []string{"list", "-json=ImportPath,Imports,Deps,TestImports,XTestImports"}
+		args := []string{"list", "-json=ImportPath,GoFiles,CgoFiles,Imports,Deps,TestImports,XTestImports"}
 		if tags != "" {
 			args = append(args, "-tags", tags)
 		}
@@ -147,6 +149,8 @@ func checkImportablePackagesStandAlone(t *testing.T, g map[string]pkg) {
 		case path == "policy", path == "receipt", under(path, "internal"), under(path, "cmd"):
 		case path == "packaging":
 			// Tests only: the package has no code to import.
+		case path == "test/e2e" && len(g[path].GoFiles)+len(g[path].CgoFiles) == 0:
+			// Tests only: a file that is not a test would be code to import.
 		default:
 			t.Errorf("package %s can be imported from outside the module: only policy and receipt may", path)
 		}

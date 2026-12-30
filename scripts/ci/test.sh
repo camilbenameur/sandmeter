@@ -508,6 +508,7 @@ expect "fuzz: usage" 2 "usage" "$here/fuzz.sh"
 expect "fuzz: the time is a number of seconds" 2 "usage" "$here/fuzz.sh" 30s
 expect "setup-host: refuses to change a machine that is not a CI runner" 1 "refusing to run outside CI" env -u CI "$here/setup-host.sh"
 expect "kill-tests: refuses to run outside CI" 1 "refusing to run outside CI" env -u CI "$here/kill-tests.sh"
+expect "e2e: refuses to run outside CI" 1 "refusing to run outside CI" env -u CI "$repo/test/e2e/ci.sh"
 
 # fuzz.sh on modules of its own: a target that runs, no target at all, and a
 # target whose file a build tag excludes (go test then says only that the

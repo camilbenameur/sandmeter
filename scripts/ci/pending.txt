@@ -12,7 +12,6 @@
 # or a moving runner image).
 
 quickstart       # until the quick start of the documents can be extracted (internal/doctest/cmd/quickstart) and the service answers an unprivileged user
-e2e              # until test/e2e/ci.sh exists
 package-service  # until the package holds the service and its socket unit is enabled by the install
 
 leak:internal/netpolicy  # until the package is deleted with the routed network mode
