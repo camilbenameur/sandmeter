@@ -20,6 +20,8 @@ sandmeter has not been audited by a third party.
   It can run beside live sandboxes. What 0.1.0-alpha.1 left is named and not
   removed, because nothing says whether it is in use: a restart of the host
   removes it.
+- `docs/install.md`: the commands that install and remove the Debian package,
+  and what the removal leaves, a private key included.
 
 ### Changed
 

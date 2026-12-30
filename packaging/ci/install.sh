@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Installs the snapshot package on a CI runner exactly the way the
-# installation page tells an administrator to: the five commands that start
-# at the left margin below, in this order, and nothing else. The page is
-# built from this file, so that what is documented is what is tested.
+# installation page (docs/install.md) tells an administrator to: the five
+# commands that start at the left margin below, in this order, and nothing
+# else. A test holds the page to this file, so that what is documented is
+# what is tested.
 #
 #   packaging/ci/install.sh DIST
 #

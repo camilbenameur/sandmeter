@@ -262,7 +262,8 @@ Then install either way. With the archive, put the three binaries in your
 `PATH` (for instance `/usr/local/bin`); with the package,
 `sudo apt install ./sandmeter_<version>_linux_<arch>.deb`. Either way,
 creating the `sandmeter` group and enabling the socket are steps you take
-yourself: the package does neither. In this alpha the `sandmeterd` service
+yourself: the package does neither, and [docs/install.md](docs/install.md) has
+the commands, with those that remove it. In this alpha the `sandmeterd` service
 is a skeleton, so `sudo sandmeter run` is the way to use it (next section).
 
 ## Quick start
@@ -337,7 +338,7 @@ The policy these commands read is schema version 1, as in
 | `internal/bench/` | benchmark |
 | `internal/agenteval/` | the agent escape eval |
 | `internal/mcpserver/`, `skill/` | MCP server and agent skill |
-| `docs/` | threat model, KVM verdict, MCP setup |
+| `docs/` | installation, threat model, KVM verdict, MCP setup |
 
 Only `policy/` and `receipt/` can be imported from another module.
 

@@ -10,7 +10,9 @@
 //   - ci/ is what the continuous integration runs: snapshot.sh builds every
 //     archive and package and checks them; install.sh and uninstall.sh are
 //     the documented installation and removal, command for command;
-//     install-check.sh holds a host to them and to footprint.txt.
+//     install-check.sh holds a host to them and to footprint.txt, with
+//     socket-check.sh for who reaches the socket and service-check.sh for
+//     the service behind it.
 //   - notices/ generates THIRD_PARTY_NOTICES and refuses a dependency whose
 //     licence nobody reviewed.
 //   - verify/ holds the commands a user runs to verify a download.
