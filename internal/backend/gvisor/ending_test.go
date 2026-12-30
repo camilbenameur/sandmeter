@@ -188,3 +188,51 @@ func TestTheLastOutputIsQuotedPastTheOutputLimit(t *testing.T) {
 		t.Errorf("stderr: %d bytes, truncated %v", len(res.Stderr), res.StderrTruncated)
 	}
 }
+
+// The debug log is the one of "runsc run" alone: the Sentry writes to its own
+// as long as the command makes it work.
+func TestTheDebugLogIsThatOfRunscRunAlone(t *testing.T) {
+	fake, _, err := startFake(t, t.Context(), `ends 0; exit 0`, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args, err := os.ReadFile(fake + ".run")
+	if err != nil || !strings.Contains(string(args), "--debug-command run ") {
+		t.Errorf("runsc run was given %q (%v)", args, err)
+	}
+}
+
+func TestTheEndOfALongDebugLogIsRead(t *testing.T) {
+	const body = `head -c 200000 /dev/zero | tr '\0' x >> "$debug"; echo >> "$debug"; ends 768; exit 3`
+	_, res, err := startFake(t, t.Context(), body, 0, nil)
+	if err != nil || res.ExitCode != 3 {
+		t.Errorf("exit %d, error %v, want exit 3", res.ExitCode, err)
+	}
+}
+
+func TestNoMoreThan64KiBOfALogIsRead(t *testing.T) {
+	bundle := t.TempDir()
+	data := "first" + strings.Repeat("x", 100<<10) + "last"
+	if err := os.WriteFile(filepath.Join(bundle, debugLog), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, end := range []bool{false, true} {
+		got, err := readPart(bundle, debugLog, end)
+		if err != nil || len(got) != 64<<10 {
+			t.Errorf("end %v: %d bytes, error %v", end, len(got), err)
+		}
+	}
+}
+
+func TestAMessageOfRunscIsOneShortLine(t *testing.T) {
+	// The \n and \u001b are for the JSON of the log to decode.
+	const body = `fails 'first\nsecond\u001b[31m'"$(head -c 5000 /dev/zero | tr '\0' x)"; exit 128`
+	_, _, err := startFake(t, t.Context(), body, 0, nil)
+	if err == nil {
+		t.Fatal("no error")
+	}
+	msg := err.Error()
+	if len(msg) > 1100 || strings.ContainsAny(msg, "\n\x1b") || !strings.Contains(msg, "first second [31m") {
+		t.Errorf("error of %d bytes: %.80q", len(msg), msg)
+	}
+}
