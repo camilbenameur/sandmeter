@@ -7,10 +7,11 @@ by a third party, and `sandmeter run` works as root: use a throwaway VM.
 ## What this version does with the package
 
 The service is not built yet. The package holds its systemd units and a
-`sandmeterd` that says so and ends. The first command below is therefore all
-you need today, and `sudo sandmeter run` is the way to use sandmeter. Leave the
-socket disabled: on the first connection systemd starts the program a few
-times, gives up, and closes the socket until it is started again.
+`sandmeterd` that, started as the service, says so and ends. The first command
+below is therefore all you need today, and `sudo sandmeter run` is the way to
+use sandmeter. Leave the socket disabled: on the first connection systemd
+starts the program a few times, gives up, and closes the socket until it is
+started again.
 
 The commands of this page are those of
 [`packaging/ci/install.sh`](../packaging/ci/install.sh) and

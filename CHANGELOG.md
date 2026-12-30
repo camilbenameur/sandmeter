@@ -43,10 +43,10 @@ not production-ready and has not been audited by a third party.
   a download
   (`packaging/verify/verify-release.sh`).
 - **`sandmeterd`**, the program that will hold everything that runs as
-  root. In this tree it is a skeleton: it answers only to the internal
-  entry points the root side starts itself, each of which refuses to run
-  without a handshake with its parent and with any environment variable
-  its parent did not set. The service is not built yet.
+  root. In this tree it is a skeleton: it has the `gc` command and
+  the internal entry points the root side starts itself, each of which
+  refuses to run without a handshake with its parent and with any
+  environment variable its parent did not set. The service is not built yet.
 - **Units, group and operator file** for that service: a socket unit
   (`root:sandmeter`, mode 0660), a hardened service unit, a slice that
   bounds all sandboxes together in memory and tasks (an operator changes
