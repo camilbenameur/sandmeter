@@ -199,6 +199,39 @@ func TestAMarkedBlockThatIsNotTaken(t *testing.T) {
 	}
 }
 
+// TestAMarkedBlockInAComment: the page does not show what an HTML comment
+// holds, so a block that was commented out is one that vanished.
+func TestAMarkedBlockInAComment(t *testing.T) {
+	for _, tc := range []struct{ name, more string }{
+		{"commented out", "<!--\n```sh quickstart:more\ntool\n```\n-->\n"},
+		{"after other words of the comment", "  <!-- Not yet.\n\n```sh quickstart:more\ntool\n``` -->\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, stderr, scripts := extract(t, tree(t, map[string]string{"README.md": readme, "docs/ci.md": guide + tc.more}))
+			if status != statusRefused || !strings.Contains(stderr, "a marked block inside the comment of line 6 is not run") || len(scripts) != 0 {
+				t.Errorf("status %d, stderr %q, scripts %q", status, stderr, scripts)
+			}
+		})
+	}
+}
+
+// TestAfterAComment: a comment that is closed, and the signs of one in code,
+// hide nothing of what follows.
+func TestAfterAComment(t *testing.T) {
+	for _, before := range []string{
+		"<!-- one line -->\n",
+		"<!--\n```sh\ntool\n```\n-->\n",
+		"```html\n<!--\n```\n",
+		"A comment begins with `<!--`.\n",
+	} {
+		page := before + "```sh quickstart:ci\ntool\n```\n"
+		status, stderr, scripts := extract(t, tree(t, map[string]string{"README.md": readme, "docs/ci.md": page}))
+		if status != statusWritten || len(scripts) != 2 {
+			t.Errorf("%q: status %d, stderr %q, scripts %q", before, status, stderr, scripts)
+		}
+	}
+}
+
 // TestABlockThatItsListItemEnds: the page shows such a block cut short, and
 // takes the fence that was to close it for one that opens a block. What the
 // reader sees is not what would run.

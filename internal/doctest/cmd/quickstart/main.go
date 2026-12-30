@@ -12,7 +12,8 @@
 // refused, and then no file is written: a block that vanished or a marker
 // with a typing error must not pass as a quick start that works. A marked
 // block must therefore stand where every reader of the page finds a block: one
-// that is shown inside another, quoted, or indented as text is refused too.
+// that is shown inside another, quoted, indented as text or held by an HTML
+// comment is refused too.
 //
 // The exit status is 0 when the scripts were written, 1 when the documents
 // were refused, 2 when the command could not do its work and 3 when there is
@@ -53,6 +54,8 @@ var (
 	// line is a fence or text.
 	opening = regexp.MustCompile("^( {0,3}(?:(?:[-*+]|[0-9]{1,9}[.)]) {1,4})*)(`{3,}|~{3,})(.*)$")
 	closing = regexp.MustCompile("^( *)(`{3,}|~{3,})(.*)$")
+	// The first line of an HTML comment that may go over several.
+	commented = regexp.MustCompile("^ {0,3}<!--")
 	// What looks like a marked block, wherever it is on its line.
 	marked = regexp.MustCompile("(?i)(?:`{3,}|~{3,})[^`]*quickstart")
 	marker = regexp.MustCompile(`^sh quickstart:([a-z0-9][a-z0-9-]*)$`)
@@ -139,6 +142,7 @@ func scan(file, text string) (blocks []block, problems []string) {
 		open           bool
 		current        block
 		indent, border string
+		comment        int // the line that opened the comment, 0 outside one
 	)
 	for i, line := range strings.Split(text, "\n") {
 		if open {
@@ -160,6 +164,19 @@ func scan(file, text string) (blocks []block, problems []string) {
 				problems = append(problems, fmt.Sprintf("%s:%d: a marked block inside the block of line %d is not run", file, i+1, current.line))
 			}
 			current.lines = append(current.lines, unindent(line, len(indent)))
+			continue
+		}
+		// What an HTML comment holds is not on the page, fences included.
+		if comment == 0 && commented.MatchString(line) {
+			comment = i + 1
+		}
+		if comment != 0 {
+			if marked.MatchString(line) {
+				problems = append(problems, fmt.Sprintf("%s:%d: a marked block inside the comment of line %d is not run", file, i+1, comment))
+			}
+			if strings.Contains(line, "-->") {
+				comment = 0
+			}
 			continue
 		}
 		m := opening.FindStringSubmatch(line)
