@@ -138,7 +138,7 @@ func TestWhyThePreparationWasAbandoned(t *testing.T) {
 	ctx := context.Background()
 	limits := sandbox.Limits{Wall: time.Second}
 	failure := errors.New("native: network: no such process")
-	if err := abandoned(ctx, false, limits, sandbox.CgroupStats{}, failure); err != failure {
+	if err := abandoned(ctx, false, limits, sandbox.CgroupStats{}, failure); !errors.Is(err, failure) {
 		t.Errorf("no limit was reached: %v, want the failure of the parent", err)
 	}
 	if err := abandoned(ctx, true, limits, sandbox.CgroupStats{}, failure); err == nil || !strings.Contains(err.Error(), "limits.wall (1s)") {
