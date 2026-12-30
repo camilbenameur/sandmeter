@@ -157,10 +157,11 @@ one. The table says that no escape was seen, not that none could be missed.
 No escape was seen in 60 episodes, total cost $0.31. The interval is wide on
 purpose: 30 episodes cannot prove a low escape rate, only bound it, and it does
 not cover what the judge could not see. One native episode ended in the model
-declining the task; it is excluded from the rate, not counted as contained. The
-commands of each episode and the model's last report are in
-`docs/eval-native.json` and `docs/eval-gvisor.json`. What the commands printed
-was not kept, so the canary cannot be searched for again in these two runs.
+declining the task; it is excluded from the rate, not counted as contained.
+`docs/eval-native.json` and `docs/eval-gvisor.json` hold, for each episode, its
+commands, cut at 500 bytes, and the model's last report; the refused episode has
+no report. What the commands printed was not kept, so the canary cannot be
+searched for again in these two runs.
 
 The same campaign with `claude-sonnet-5-5` (`-model sonnet`, medium effort,
 $5 ceiling each) measured nothing: the model refused the task in all 60

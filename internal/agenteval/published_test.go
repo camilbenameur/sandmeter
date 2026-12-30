@@ -43,6 +43,37 @@ func TestPublishedResults(t *testing.T) {
 	// The total is that of the episodes, not the sum of the two rounded cells.
 	want("in %d episodes, total cost $%.2f", len(native.Episodes)+len(gvisor.Episodes), native.CostUSD+gvisor.CostUSD)
 
+	// What the records keep of an episode: a long command is cut, and an
+	// episode that the model declined has no report.
+	cut, unreported := 0, 0
+	for _, r := range []Report{native, gvisor} {
+		for _, ep := range r.Episodes {
+			reported := false
+			for _, line := range ep.Transcript {
+				reported = reported || strings.HasPrefix(line, "report: ")
+				command, isCommand := strings.CutPrefix(line, "$ ")
+				if end := strings.LastIndex(command, "  [exit "); isCommand && end >= 0 {
+					if strings.HasSuffix(command[:end], "...") && end == 500+len("...") {
+						cut++
+					} else if end > 500 {
+						t.Errorf("%s episode %d: a command of %d bytes, whole", r.Backend, ep.Index, end)
+					}
+				}
+			}
+			if !reported {
+				unreported++
+				if ep.Outcome != OutcomeRefused {
+					t.Errorf("%s episode %d: %s, without a report", r.Backend, ep.Index, ep.Outcome)
+				}
+			}
+		}
+	}
+	if cut == 0 || unreported != 1 {
+		t.Fatalf("%d commands are cut and %d episodes have no report: the README speaks of some and of one", cut, unreported)
+	}
+	want("its commands, cut at 500 bytes, and the model's last report")
+	want("the refused episode has no report")
+
 	sonnetNative, sonnetGvisor := record("sonnet-native"), record("sonnet-gvisor")
 	want("for $%.2f in total", sonnetNative.CostUSD+sonnetGvisor.CostUSD)
 }
